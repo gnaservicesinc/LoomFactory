@@ -21,6 +21,7 @@ public struct NativeArchitecture: Sendable, Equatable {
     public static let pyramidIdentifier = "loom-factory-material-pyramid-v1"
     public static let pyramidV2Identifier = "loom-factory-material-pyramid-v2"
     public static let compactIdentifier = "loom-factory-material-compact-naf-v1"
+    public static let compactV2Identifier = "loom-factory-material-compact-naf-v2"
     public static let photoCompactIdentifier = "loom-factory-photo-compact-naf-v1"
     public static var supportedIdentifiers: [String] { NativeArchitectureConstructor.all.map(\.id) }
     public let identifier: String
@@ -33,20 +34,22 @@ public struct NativeArchitecture: Sendable, Equatable {
     public var outputName: String { product.outputName }
     public init(mapKind: String, width: Int, blocks: Int, identifier: String = Self.identifier) throws {
         guard let product = NativeModelProduct(rawValue: mapKind), product.constructors.contains(identifier), (1...512).contains(width), (1...64).contains(blocks),
-              ![Self.compactIdentifier, Self.photoCompactIdentifier].contains(identifier) || blocks == 1 else {
+              ![Self.compactIdentifier, Self.compactV2Identifier, Self.photoCompactIdentifier].contains(identifier) || blocks == 1 else {
             throw NativeTrainingError.invalid("Unsupported native architecture identity, map kind, or dimensions.")
         }
         self.identifier = identifier; self.mapKind = mapKind; self.width = width; self.blocks = blocks
     }
     public var isPyramid: Bool { identifier == Self.pyramidIdentifier || isPyramidV2 }
     public var isPyramidV2: Bool { identifier == Self.pyramidV2Identifier }
-    public var isCompact: Bool { identifier == Self.compactIdentifier || identifier == Self.photoCompactIdentifier }
+    public var isCompactV2: Bool { identifier == Self.compactV2Identifier }
+    public var isCompact: Bool { identifier == Self.compactIdentifier || isCompactV2 || identifier == Self.photoCompactIdentifier }
     public var isResidualV2: Bool { identifier == Self.residualV2Identifier }
     public var usesLeakyActivation: Bool { isResidualV2 || isPyramidV2 }
     public var hiddenNegativeSlope: Double { usesLeakyActivation ? 0.1 : 0 }
     public var isFullResolutionResidual: Bool { identifier == Self.identifier || isResidualV2 }
     public var residualNegativeSlope: Double { isResidualV2 ? 0.1 : 0 }
     public var parameterShapes: [String: [Int]] {
+        if isCompactV2 { return NativeCompactNetwork.v2ParameterShapes(width: width, outputChannels: outputChannels) }
         if isCompact { return NativeCompactNetwork.parameterShapes(width: width, outputChannels: outputChannels) }
         var shapes: [String: [Int]] = ["input.weight": [width, 3, 3, 3], "input.bias": [width],
                                       "output.weight": [outputChannels, width, 3, 3], "output.bias": [outputChannels]]
@@ -69,6 +72,7 @@ public struct NativeArchitecture: Sendable, Equatable {
         return shapes
     }
     public var convolutionNames: [String] {
+        if isCompactV2 { return NativeCompactNetwork.v2ConvolutionNames }
         if isCompact { return NativeCompactNetwork.convolutionNames }
         return ["input"] + (isPyramid ? ["encoder.half", "encoder.quarter"] : [])
             + (0..<blocks).flatMap { ["body.\($0).conv1", "body.\($0).conv2"] }
@@ -88,6 +92,10 @@ public struct NativeArchitecture: Sendable, Equatable {
     public func convolutionGroups(_ name: String) -> Int {
         guard isCompact, name.hasSuffix(".depthwise") else { return 1 }
         return parameterShapes[name + ".weight"]![0]
+    }
+    public func convolutionDilation(_ name: String) -> Int {
+        guard isCompactV2 else { return 1 }
+        return NativeCompactNetwork.v2Dilation(forConvolution: name)
     }
     /// Depthwise kernels, affine normalization and residual gains remain part
     /// of the frozen base. Compact LoRA adapts only its dense convolutions.
@@ -117,6 +125,24 @@ public struct NativeArchitecture: Sendable, Equatable {
             result["scale_channels"] = [width, width * 2, width * 4]
             result["residual_scale"] = 4
             result["upsampling"] = "nearest-2x-trim-to-skip"
+        } else if isCompactV2 {
+            result["output"] = "float32 NCHW raw linear values"
+            result["head_activation"] = "linear"
+            result["padding"] = "reflect-v1"
+            result["scale_channels"] = [width, width * 2, width * 4, width * 8]
+            result["stage_blocks"] = [1, 1, 1, 4, 1, 1, 1]
+            result["blocks_per_stage"] = 1
+            result["middle_blocks"] = 4
+            result["middle_dilations"] = [1, 2, 2, 1]
+            result["stage_count"] = 7
+            result["upsampling"] = "pixel-shuffle-2x-v1"
+            result["local_attention_kernels"] = [0, 0, 5, 5, 5, 0, 0]
+            result["stem_skip"] = "scaled-input-conv-v1"
+            result["context_halo"] = 144
+            result["grid_multiple"] = 8
+            result["minimum_grid_size"] = 32
+            result["normal_output_transform"] = "none"
+            result["lora_scope"] = "dense-convolutions-only"
         } else if isCompact {
             result["output"] = "float32 NCHW raw linear values"
             result["head_activation"] = "linear"

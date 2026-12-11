@@ -78,6 +78,10 @@ struct TrainingProgressView: View {
             VStack(alignment: .leading, spacing: 5) {
                 metric("Last cycle", values.lastCycle, identifier: "lastCycle")
                 metric("Average cycle", values.averageCycle, identifier: "averageCycle")
+                if let rolling = values.rollingLoss { metric("Rolling loss", rolling, identifier: "rollingLoss") }
+                if let norm = values.gradientNorm { metric("Latest grad norm", norm, identifier: "gradientNorm") }
+                if let gpu = values.lastGpu { metric("Last GPU step", gpu, identifier: "lastGpu") }
+                if let wait = values.lastWait { metric("Last prep wait", wait, identifier: "lastWait") }
                 metric(values.epochRemainingTitle, values.epochRemaining, identifier: "epochRemaining")
                 metric(values.totalRemainingTitle, values.totalRemaining, identifier: "totalRemaining")
                 if progress.epoch > 0 {
@@ -144,6 +148,20 @@ struct TrainingProgressPresentation {
     var stageElapsed: String { Self.duration(progress.stageElapsedSeconds + age) }
     var lastCycle: String { Self.cycle(progress.lastCycleSeconds) }
     var averageCycle: String { Self.cycle(progress.averageCycleSeconds) }
+    var rollingLoss: String? {
+        guard let v = progress.rollingLoss, v.isFinite else { return nil }
+        return v.formatted(.number.precision(.significantDigits(5)))
+    }
+    var gradientNorm: String? {
+        guard let v = progress.latestGradientNorm, v.isFinite else { return nil }
+        return v.formatted(.number.precision(.significantDigits(4)))
+    }
+    var lastGpu: String? { Self.secondsLabel(progress.lastGpuSeconds) }
+    var lastWait: String? { Self.secondsLabel(progress.lastWaitSeconds) }
+    private static func secondsLabel(_ seconds: Double?) -> String? {
+        guard let seconds, seconds.isFinite, seconds >= 0 else { return nil }
+        return "\(seconds.formatted(.number.precision(.fractionLength(2)))) s"
+    }
     var epochRemaining: String { remaining(progress.epochRemainingSeconds) }
     var totalRemaining: String { remaining(progress.totalRemainingSeconds) }
     var estimatesCoverStages: Bool {

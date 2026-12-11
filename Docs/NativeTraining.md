@@ -189,3 +189,23 @@ its conservative budget without resampling. Raw finite Float32 scalar/normal
 output is preserved through EXR and deployment, with clamping confined to previews.
 See `Docs/Validation/compact-naf-2026-10-14.md` for exact historical pixel parity,
 measured 0.474-second real 1K updates, memory receipts and validation limits.
+
+Compact NAF training and evaluation optimizations preserve strict Float32 NCHW
+execution and strictly synchronous single-in-flight GPU command buffers to fit
+safely within 64 GiB unified memory: NCHW `depthwiseConvolution2D`, single-op
+`split` gating, `reciprocalSquareRoot` normalization, `resize(.nearest)`
+upsampling for v1, forward-only `NativeEvaluationGraph` for predict/evaluate,
+and a single fused `NativeFusedStepGraph` (`trainStep`) when
+`gradientAccumulationSteps == 1`. Additional training controls include GPU-resident
+EMA weights (`useEMA`, `emaDecay`, `exportEMAWeights`), selective weight decay
+excluding biases/norms/residual scales/depthwise filters
+(`excludeNormAndBiasFromWeightDecay`), overflow-safe global L2 gradient norm
+calculation, step-based `warmupUpdates`, `wsd` (Warmup-Stable-Decay) and
+`cosine_restarts` learning-rate schedules, `cropsPerHighResImage` (distinct
+random crops per epoch for 2K–16K sources while keeping 1K sources once per
+epoch), and deterministic prefetched `validationCropsPerImage`.
+
+`loom-factory-material-compact-naf-v2` pairs these optimizations with local
+5×5 reflect-padded `LSCA`, 4 dilated middle blocks `[1, 2, 2, 1]`,
+`PixelShuffle(2x)` + ICNR initialization, a scaled stem skip, and `sharp-detail-v2`
+loss, supporting exact context-tiled 2K–16K test inference (`halo=144, phase=8`).

@@ -123,6 +123,8 @@ public enum NativeImages {
         return NativeImage(width: image.width, height: image.height, channels: channels, values: result)
     }
 
+    private static let u8ToFloatLUT: [Float] = (0..<256).map { Float($0) / 255.0 }
+
     /// Reads only the selected native region into Float32 training storage.
     /// The cache stores original numeric codes, rather than full-size HWC floats.
     public static func pair(inputURL: URL, targetURL: URL, transform: NativeCropTransform,
@@ -136,6 +138,20 @@ public enum NativeImages {
         }
         try validateStoredPixels(inputStorage, url: inputURL, role: "rgb", cancellation: cancellation, imageCache: cache)
         try validateStoredPixels(targetStorage, url: targetURL, role: mapKind, cancellation: cancellation, imageCache: cache)
+        if transform.quarterTurns == 0 && !exaggerate
+            && !inputStorage.premultiplied && !targetStorage.premultiplied
+            && ["depth", "roughness", "normal"].contains(mapKind) {
+            if let fastInput = try fastCropNCHW(inputStorage, transform: transform, role: "rgb",
+                                                url: inputURL, normalConvention: "OpenGL", cancellation: cancellation),
+               let fastTarget = try fastCropNCHW(targetStorage, transform: transform, role: mapKind,
+                                                 url: targetURL, normalConvention: normalConvention, cancellation: cancellation) {
+                let targetChannels = mapKind == "normal" ? 3 : 1
+                return NativeImagePair(
+                    input: NativeTensor(shape: [1, 3, transform.size, transform.size], values: fastInput),
+                    target: NativeTensor(shape: [1, targetChannels, transform.size, transform.size], values: fastTarget),
+                    crop: transform)
+            }
+        }
         let input = try rgb(numericPixels(inputStorage, region: transform, url: inputURL, cancellation: cancellation),
                             url: inputURL, cancellation: cancellation)
         let teaching = try target(numericPixels(targetStorage, region: transform, url: targetURL, cancellation: cancellation),
@@ -145,6 +161,218 @@ public enum NativeImages {
         let prepared = try pair(input: input, target: teaching, transform: local, mapKind: mapKind,
                                 exaggerate: exaggerate, cancellation: cancellation)
         return NativeImagePair(input: prepared.input, target: prepared.target, crop: transform)
+    }
+
+    /// Fused single-pass crop + flip + conversion directly from cached raw
+    /// pixel bytes to NCHW Float32, eliminating intermediate HWC allocations.
+    private static func fastCropNCHW(_ image: NativeRawPixels, transform: NativeCropTransform, role: String,
+                                     url: URL, normalConvention: String, cancellation: NativeCancellation?) throws -> [Float]? {
+        let size = transform.size, offsetX = transform.x, offsetY = transform.y
+        guard size > 0, offsetX >= 0, offsetY >= 0,
+              offsetX <= image.width - size, offsetY <= image.height - size else {
+            throw NativeIOError.invalid("The selected exact crop is outside the native image: \(url.lastPathComponent).")
+        }
+        let isRGB = role == "rgb"
+        let isNormal = role == "normal"
+        if isNormal && image.channels < 3 {
+            throw NativeIOError.invalid("Normal targets need three color channels: \(url.lastPathComponent).")
+        }
+        let byteOrder = image.bitmapInfo & CGBitmapInfo.byteOrderMask.rawValue
+        let littleEndian = byteOrder == CGBitmapInfo.byteOrder16Little.rawValue || byteOrder == CGBitmapInfo.byteOrder32Little.rawValue
+        let reversedBytes = image.bits == 8 && image.components == 4 && byteOrder == CGBitmapInfo.byteOrder32Little.rawValue
+        if reversedBytes { return nil }
+        let outChannels = (isRGB || isNormal) ? 3 : 1
+        let plane = size * size
+        let bppBytes = image.bitsPerPixel / 8
+        let rowBytes = image.bytesPerRow
+        let chOffset = image.leadingAlpha ? 1 : 0
+        let hFlip = transform.horizontalFlip
+        let vFlip = transform.verticalFlip
+        let directX = isNormal && normalConvention.lowercased() == "directx"
+        let linearEXR = isRGB && url.pathExtension.lowercased() == "exr"
+        let bits = image.bits
+        let floating = image.floating
+        let srcChannels = image.channels
+        let checkScalarRGBMatch = !isRGB && !isNormal && srcChannels >= 3
+
+        guard [8, 16, 32].contains(bits) else { return nil }
+
+        return try [Float](unsafeUninitializedCapacity: plane * outChannels) { dstBuf, initializedCount in
+            initializedCount = 0
+            guard let dst = dstBuf.baseAddress else { return }
+            try image.storage.withUnsafeBytes { rawBuf in
+                guard let basePtr = rawBuf.baseAddress else { return }
+                let u8Base = basePtr.assumingMemoryBound(to: UInt8.self)
+                let inv65535: Float = 1.0 / 65535.0
+                let int32Max = Double(UInt32.max)
+
+                @inline(__always) func toSRGB(_ rawVal: Float) -> Float {
+                    let clamped = min(1, max(0, rawVal))
+                    guard linearEXR else { return clamped }
+                    return clamped <= 0.0031308 ? clamped * 12.92 : 1.055 * pow(clamped, 1 / 2.4) - 0.055
+                }
+
+                @inline(__always) func readComponent(_ pixelBase: Int, _ compIndex: Int) -> Float {
+                    let byteOff = pixelBase + compIndex * (bits / 8)
+                    if bits == 8 { return u8ToFloatLUT[Int(u8Base[byteOff])] }
+                    if bits == 16 {
+                        let raw = rawBuf.loadUnaligned(fromByteOffset: byteOff, as: UInt16.self)
+                        let code = littleEndian ? UInt16(littleEndian: raw) : UInt16(bigEndian: raw)
+                        return floating ? Float(Float16(bitPattern: code)) : Float(code) * inv65535
+                    }
+                    let raw = rawBuf.loadUnaligned(fromByteOffset: byteOff, as: UInt32.self)
+                    let code = littleEndian ? UInt32(littleEndian: raw) : UInt32(bigEndian: raw)
+                    return floating ? Float(bitPattern: code) : Float(Double(code) / int32Max)
+                }
+
+                // Specialized ultra-fast loops for common 8-bit and 16-bit integer formats
+                if bits == 8 && !floating && !linearEXR {
+                    try u8ToFloatLUT.withUnsafeBufferPointer { lut in
+                        let lutPtr = lut.baseAddress!
+                        for outY in 0..<size {
+                            if outY % 16 == 0 { try cancellation?.check() }
+                            let sy = offsetY + (vFlip ? (size - 1 - outY) : outY)
+                            let rowStart = sy * rowBytes + offsetX * bppBytes
+                            let dR = dst.advanced(by: outY * size)
+                            if outChannels == 3 {
+                                let dG = dst.advanced(by: plane + outY * size)
+                                let dB = dst.advanced(by: 2 * plane + outY * size)
+                                for outX in 0..<size {
+                                    let sx = hFlip ? (size - 1 - outX) : outX
+                                    let p = u8Base.advanced(by: rowStart + sx * bppBytes + chOffset)
+                                    var r = lutPtr[Int(p[0])]
+                                    var g = lutPtr[Int(srcChannels >= 3 ? p[1] : p[0])]
+                                    let b = lutPtr[Int(srcChannels >= 3 ? p[2] : p[0])]
+                                    if directX { g = 1 - g }
+                                    if isNormal {
+                                        if hFlip { r = 1 - r }
+                                        if vFlip { g = 1 - g }
+                                    }
+                                    dR[outX] = r; dG[outX] = g; dB[outX] = b
+                                }
+                            } else {
+                                for outX in 0..<size {
+                                    let sx = hFlip ? (size - 1 - outX) : outX
+                                    let p = u8Base.advanced(by: rowStart + sx * bppBytes + chOffset)
+                                    if checkScalarRGBMatch && (p[0] != p[1] || p[0] != p[2]) {
+                                        throw NativeIOError.invalid("Scalar target has different color channels: \(url.lastPathComponent).")
+                                    }
+                                    dR[outX] = lutPtr[Int(p[0])]
+                                }
+                            }
+                        }
+                    }
+                    return
+                }
+
+                if bits == 16 && !floating && !linearEXR {
+                    for outY in 0..<size {
+                        if outY % 16 == 0 { try cancellation?.check() }
+                        let sy = offsetY + (vFlip ? (size - 1 - outY) : outY)
+                        let rowStart = sy * rowBytes + offsetX * bppBytes
+                        let dR = dst.advanced(by: outY * size)
+                        if outChannels == 3 {
+                            let dG = dst.advanced(by: plane + outY * size)
+                            let dB = dst.advanced(by: 2 * plane + outY * size)
+                            for outX in 0..<size {
+                                let sx = hFlip ? (size - 1 - outX) : outX
+                                let pOff = rowStart + sx * bppBytes + chOffset * 2
+                                let rRaw = rawBuf.loadUnaligned(fromByteOffset: pOff, as: UInt16.self)
+                                let gRaw = srcChannels >= 3 ? rawBuf.loadUnaligned(fromByteOffset: pOff + 2, as: UInt16.self) : rRaw
+                                let bRaw = srcChannels >= 3 ? rawBuf.loadUnaligned(fromByteOffset: pOff + 4, as: UInt16.self) : rRaw
+                                var r = Float(littleEndian ? UInt16(littleEndian: rRaw) : UInt16(bigEndian: rRaw)) * inv65535
+                                var g = Float(littleEndian ? UInt16(littleEndian: gRaw) : UInt16(bigEndian: gRaw)) * inv65535
+                                let b = Float(littleEndian ? UInt16(littleEndian: bRaw) : UInt16(bigEndian: bRaw)) * inv65535
+                                if directX { g = 1 - g }
+                                if isNormal {
+                                    if hFlip { r = 1 - r }
+                                    if vFlip { g = 1 - g }
+                                }
+                                dR[outX] = r; dG[outX] = g; dB[outX] = b
+                            }
+                        } else {
+                            for outX in 0..<size {
+                                let sx = hFlip ? (size - 1 - outX) : outX
+                                let pOff = rowStart + sx * bppBytes + chOffset * 2
+                                let rRaw = rawBuf.loadUnaligned(fromByteOffset: pOff, as: UInt16.self)
+                                if checkScalarRGBMatch {
+                                    let gRaw = rawBuf.loadUnaligned(fromByteOffset: pOff + 2, as: UInt16.self)
+                                    let bRaw = rawBuf.loadUnaligned(fromByteOffset: pOff + 4, as: UInt16.self)
+                                    if rRaw != gRaw || rRaw != bRaw {
+                                        throw NativeIOError.invalid("Scalar target has different color channels: \(url.lastPathComponent).")
+                                    }
+                                }
+                                let code = littleEndian ? UInt16(littleEndian: rRaw) : UInt16(bigEndian: rRaw)
+                                dR[outX] = Float(code) * inv65535
+                            }
+                        }
+                    }
+                    return
+                }
+
+                // General fused path (Float16, Float32 EXR, 32-bit int, linear EXR RGB)
+                for outY in 0..<size {
+                    if outY % 16 == 0 { try cancellation?.check() }
+                    let sy = offsetY + (vFlip ? (size - 1 - outY) : outY)
+                    let rowStart = sy * rowBytes + offsetX * bppBytes
+                    let dR = dst.advanced(by: outY * size)
+                    if outChannels == 3 {
+                        let dG = dst.advanced(by: plane + outY * size)
+                        let dB = dst.advanced(by: 2 * plane + outY * size)
+                        for outX in 0..<size {
+                            let sx = hFlip ? (size - 1 - outX) : outX
+                            let pOff = rowStart + sx * bppBytes
+                            var r = readComponent(pOff, chOffset)
+                            var g = readComponent(pOff, chOffset + (srcChannels >= 3 ? 1 : 0))
+                            var b = readComponent(pOff, chOffset + (srcChannels >= 3 ? 2 : 0))
+                            guard r.isFinite && g.isFinite && b.isFinite else {
+                                throw NativeIOError.invalid("The image contains non-finite numeric pixels: \(url.lastPathComponent).")
+                            }
+                            if isRGB {
+                                r = toSRGB(r); g = toSRGB(g); b = toSRGB(b)
+                            } else {
+                                guard r >= 0 && r <= 1 && g >= 0 && g <= 1 && b >= 0 && b <= 1 else {
+                                    throw NativeIOError.invalid("Target numeric pixels must be in [0,1]: \(url.lastPathComponent).")
+                                }
+                                if directX { g = 1 - g }
+                                if isNormal {
+                                    if hFlip { r = 1 - r }
+                                    if vFlip { g = 1 - g }
+                                }
+                            }
+                            dR[outX] = r; dG[outX] = g; dB[outX] = b
+                        }
+                    } else {
+                        for outX in 0..<size {
+                            let sx = hFlip ? (size - 1 - outX) : outX
+                            let pOff = rowStart + sx * bppBytes
+                            let r = readComponent(pOff, chOffset)
+                            guard r.isFinite else {
+                                throw NativeIOError.invalid("The image contains non-finite numeric pixels: \(url.lastPathComponent).")
+                            }
+                            guard r >= 0 && r <= 1 else {
+                                throw NativeIOError.invalid("Target numeric pixels must be in [0,1]: \(url.lastPathComponent).")
+                            }
+                            if checkScalarRGBMatch {
+                                let g = readComponent(pOff, chOffset + 1)
+                                let b = readComponent(pOff, chOffset + 2)
+                                guard g.isFinite && b.isFinite else {
+                                    throw NativeIOError.invalid("The image contains non-finite numeric pixels: \(url.lastPathComponent).")
+                                }
+                                guard g >= 0 && g <= 1 && b >= 0 && b <= 1 else {
+                                    throw NativeIOError.invalid("Target numeric pixels must be in [0,1]: \(url.lastPathComponent).")
+                                }
+                                if r != g || r != b {
+                                    throw NativeIOError.invalid("Scalar target has different color channels: \(url.lastPathComponent).")
+                                }
+                            }
+                            dR[outX] = r
+                        }
+                    }
+                }
+            }
+            initializedCount = plane * outChannels
+        }
     }
 
     public static func pair(input: NativeImage, target: NativeImage, transform: NativeCropTransform,
@@ -218,62 +446,65 @@ public enum NativeImages {
         try cancellation?.check()
         let rawPixelCache = (imageCache ?? defaultImageCache).rawPixels
         let key = try NativeRawPixelKey(url)
-        if let stored = rawPixelCache.read(key) { return stored }
-        let supported = ["png", "jpg", "jpeg", "tif", "tiff", "exr", "heic", "heif", "bmp", "webp"]
-        guard supported.contains(url.pathExtension.lowercased()) else {
-            throw NativeIOError.unsupported("The native image decoder does not support \(url.pathExtension) texture sources.")
-        }
-        let options: [CFString: Any] = [kCGImageSourceShouldCache: false, kCGImageSourceShouldAllowFloat: true]
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, options as CFDictionary),
-              let decoded = CGImageSourceCreateImageAtIndex(source, 0, options as CFDictionary) else {
-            throw NativeIOError.invalid("The native image decoder cannot read \(url.lastPathComponent). Deep or multipart EXR files may require conversion to a flat texture map.")
-        }
-        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
-        if let storedDepth = (properties?[kCGImagePropertyDepth] as? NSNumber)?.intValue,
-           storedDepth > decoded.bitsPerComponent {
-            throw NativeIOError.unsupported("ImageIO cannot preserve the stored \(storedDepth)-bit precision of \(url.lastPathComponent); it returned \(decoded.bitsPerComponent)-bit pixels.")
-        }
-        let image: CGImage
-        if decoded.colorSpace?.model == .indexed || decoded.colorSpace?.model == .cmyk {
-            // Palette/CMYK low-bit images require a standard RGB interpretation.
-            // No gamma conversion or drawing is used for native gray/RGB data.
-            guard decoded.bitsPerComponent <= 8,
-                  let context = CGContext(data: nil, width: decoded.width, height: decoded.height,
-                                          bitsPerComponent: 8, bytesPerRow: decoded.width * 4,
-                                          space: CGColorSpaceCreateDeviceRGB(),
-                                          bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
-                throw NativeIOError.unsupported("Unsupported high precision image color model: \(url.lastPathComponent).")
+        return try rawPixelCache.loadOrDecode(key, cancellation: cancellation) {
+            try autoreleasepool {
+                try cancellation?.check()
+                let supported = ["png", "jpg", "jpeg", "tif", "tiff", "exr", "heic", "heif", "bmp", "webp"]
+                guard supported.contains(url.pathExtension.lowercased()) else {
+                    throw NativeIOError.unsupported("The native image decoder does not support \(url.pathExtension) texture sources.")
+                }
+                let options: [CFString: Any] = [kCGImageSourceShouldCache: false, kCGImageSourceShouldAllowFloat: true]
+                guard let source = CGImageSourceCreateWithURL(url as CFURL, options as CFDictionary),
+                      let decoded = CGImageSourceCreateImageAtIndex(source, 0, options as CFDictionary) else {
+                    throw NativeIOError.invalid("The native image decoder cannot read \(url.lastPathComponent). Deep or multipart EXR files may require conversion to a flat texture map.")
+                }
+                let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+                if let storedDepth = (properties?[kCGImagePropertyDepth] as? NSNumber)?.intValue,
+                   storedDepth > decoded.bitsPerComponent {
+                    throw NativeIOError.unsupported("ImageIO cannot preserve the stored \(storedDepth)-bit precision of \(url.lastPathComponent); it returned \(decoded.bitsPerComponent)-bit pixels.")
+                }
+                let image: CGImage
+                if decoded.colorSpace?.model == .indexed || decoded.colorSpace?.model == .cmyk {
+                    // Palette/CMYK low-bit images require a standard RGB interpretation.
+                    // No gamma conversion or drawing is used for native gray/RGB data.
+                    guard decoded.bitsPerComponent <= 8,
+                          let context = CGContext(data: nil, width: decoded.width, height: decoded.height,
+                                                  bitsPerComponent: 8, bytesPerRow: decoded.width * 4,
+                                                  space: CGColorSpaceCreateDeviceRGB(),
+                                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
+                        throw NativeIOError.unsupported("Unsupported high precision image color model: \(url.lastPathComponent).")
+                    }
+                    context.draw(decoded, in: CGRect(x: 0, y: 0, width: decoded.width, height: decoded.height))
+                    guard let converted = context.makeImage() else { throw NativeIOError.invalid("Cannot interpret image palette.") }
+                    image = converted
+                } else { image = decoded }
+                guard let data = image.dataProvider?.data else { throw NativeIOError.invalid("The decoded image has no pixel storage.") }
+                try cancellation?.check()
+                let bits = image.bitsPerComponent
+                let floating = image.bitmapInfo.contains(.floatComponents)
+                guard [8, 16, 32].contains(bits), (!floating || bits != 8), image.bitsPerPixel % bits == 0,
+                      image.colorSpace?.model == .rgb || image.colorSpace?.model == .monochrome else {
+                    throw NativeIOError.unsupported("Unsupported native pixel layout in \(url.lastPathComponent): \(bits)-bit components.")
+                }
+                let components = image.bitsPerPixel / bits
+                let channels = image.colorSpace?.model == .rgb ? 3 : 1
+                let alpha = image.alphaInfo
+                let leadingAlpha = alpha == .first || alpha == .premultipliedFirst || alpha == .noneSkipFirst
+                let premultiplied = alpha == .premultipliedFirst || alpha == .premultipliedLast
+                let hasAlpha = alpha != .none && alpha != .noneSkipFirst && alpha != .noneSkipLast
+                guard components >= channels + (hasAlpha ? 1 : 0), components <= 4 else {
+                    throw NativeIOError.unsupported("Unsupported native channel layout in \(url.lastPathComponent).")
+                }
+                let storage = data as Data
+                guard storage.count >= image.bytesPerRow * image.height else { throw NativeIOError.invalid("Decoded image pixels are truncated.") }
+                let stored = NativeRawPixels(key: key, width: image.width, height: image.height, channels: channels,
+                    bits: bits, components: components, bitsPerPixel: image.bitsPerPixel, bytesPerRow: image.bytesPerRow,
+                    bitmapInfo: image.bitmapInfo.rawValue, floating: floating, leadingAlpha: leadingAlpha,
+                    premultiplied: premultiplied, hasAlpha: hasAlpha, storage: storage)
+                guard try NativeRawPixelKey(url) == key else { throw NativeIOError.invalid("Source pixels changed while decoding \(url.lastPathComponent).") }
+                return stored
             }
-            context.draw(decoded, in: CGRect(x: 0, y: 0, width: decoded.width, height: decoded.height))
-            guard let converted = context.makeImage() else { throw NativeIOError.invalid("Cannot interpret image palette.") }
-            image = converted
-        } else { image = decoded }
-        guard let data = image.dataProvider?.data else { throw NativeIOError.invalid("The decoded image has no pixel storage.") }
-        try cancellation?.check()
-        let bits = image.bitsPerComponent
-        let floating = image.bitmapInfo.contains(.floatComponents)
-        guard [8, 16, 32].contains(bits), (!floating || bits != 8), image.bitsPerPixel % bits == 0,
-              image.colorSpace?.model == .rgb || image.colorSpace?.model == .monochrome else {
-            throw NativeIOError.unsupported("Unsupported native pixel layout in \(url.lastPathComponent): \(bits)-bit components.")
         }
-        let components = image.bitsPerPixel / bits
-        let channels = image.colorSpace?.model == .rgb ? 3 : 1
-        let alpha = image.alphaInfo
-        let leadingAlpha = alpha == .first || alpha == .premultipliedFirst || alpha == .noneSkipFirst
-        let premultiplied = alpha == .premultipliedFirst || alpha == .premultipliedLast
-        let hasAlpha = alpha != .none && alpha != .noneSkipFirst && alpha != .noneSkipLast
-        guard components >= channels + (hasAlpha ? 1 : 0), components <= 4 else {
-            throw NativeIOError.unsupported("Unsupported native channel layout in \(url.lastPathComponent).")
-        }
-        let storage = data as Data
-        guard storage.count >= image.bytesPerRow * image.height else { throw NativeIOError.invalid("Decoded image pixels are truncated.") }
-        let stored = NativeRawPixels(key: key, width: image.width, height: image.height, channels: channels,
-            bits: bits, components: components, bitsPerPixel: image.bitsPerPixel, bytesPerRow: image.bytesPerRow,
-            bitmapInfo: image.bitmapInfo.rawValue, floating: floating, leadingAlpha: leadingAlpha,
-            premultiplied: premultiplied, hasAlpha: hasAlpha, storage: storage)
-        guard try NativeRawPixelKey(url) == key else { throw NativeIOError.invalid("Source pixels changed while decoding \(url.lastPathComponent).") }
-        rawPixelCache.insert(stored)
-        return stored
     }
 
     private static func numericPixels(_ image: NativeRawPixels, region: NativeCropTransform?, url: URL,
@@ -290,7 +521,8 @@ public enum NativeImages {
         let byteOrder = image.bitmapInfo & CGBitmapInfo.byteOrderMask.rawValue
         let littleEndian = byteOrder == CGBitmapInfo.byteOrder16Little.rawValue || byteOrder == CGBitmapInfo.byteOrder32Little.rawValue
         let reversedBytes = bits == 8 && components == 4 && byteOrder == CGBitmapInfo.byteOrder32Little.rawValue
-        let integerMax = Float(pow(2.0, Double(bits)) - 1)
+        let integerMaxDouble = pow(2.0, Double(bits)) - 1.0
+        let integerMaxFloat = Float(integerMaxDouble)
         var values = [Float](repeating: 0, count: width * height * channels)
         try image.storage.withUnsafeBytes { bytes in
             func sample(_ offset: Int) -> Float {
@@ -298,11 +530,11 @@ public enum NativeImages {
                 if bits == 16 {
                     let raw = bytes.loadUnaligned(fromByteOffset: offset, as: UInt16.self)
                     let code = littleEndian ? UInt16(littleEndian: raw) : UInt16(bigEndian: raw)
-                    return floating ? Float(Float16(bitPattern: code)) : Float(code) / integerMax
+                    return floating ? Float(Float16(bitPattern: code)) : Float(code) / integerMaxFloat
                 }
                 let raw = bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self)
                 let code = littleEndian ? UInt32(littleEndian: raw) : UInt32(bigEndian: raw)
-                return floating ? Float(bitPattern: code) : Float(code) / integerMax
+                return floating ? Float(bitPattern: code) : Float(Double(code) / integerMaxDouble)
             }
             func component(_ base: Int, _ index: Int) -> Float {
                 sample(base + (reversedBytes ? components - 1 - index : index) * bits / 8)
@@ -329,34 +561,142 @@ public enum NativeImages {
         let rawPixelCache = imageCache.rawPixels
         guard ["rgb", "depth", "roughness", "normal"].contains(role) else { throw NativeIOError.invalid("Unknown image role: \(role).") }
         if role == "normal", image.channels < 3 { throw NativeIOError.invalid("Normal targets need three color channels.") }
-        if rawPixelCache.isValidated(image.key, role: role) { return }
-        // Integer gray and normal codes are always finite and within their code
-        // range. Float maps and scalar RGB agreement are checked once over the
-        // entire unchanged source, preserving the full-image validation contract.
-        if image.floating || (role != "rgb" && role != "normal" && image.channels >= 3) {
-            for top in stride(from: 0, to: image.height, by: 16) {
-                try cancellation?.check()
-                let rows = min(16, image.height - top)
-                let region = try numericRectangle(image, x: 0, y: top, width: image.width, height: rows,
-                                                  url: url, cancellation: cancellation)
-                if role != "rgb" { _ = try target(region, url: url, mapKind: role, normalConvention: "OpenGL", cancellation: cancellation) }
-            }
+        let needsScan = image.floating || (role != "rgb" && role != "normal" && image.channels >= 3)
+        if !needsScan {
+            rawPixelCache.markValidated(image.key, role: role)
+            return
         }
-        rawPixelCache.markValidated(image.key, role: role)
+        try rawPixelCache.ensureValidated(image.key, role: role, cancellation: cancellation) {
+            try scanStoredPixels(image, url: url, role: role, cancellation: cancellation)
+        }
     }
 
-    private static func numericRectangle(_ image: NativeRawPixels, x: Int, y: Int, width: Int, height: Int,
-                                         url: URL, cancellation: NativeCancellation?) throws -> NativeImage {
-        // Retain the original row stride and bit layout while restricting the
-        // storage view. This creates at most sixteen rows of temporary floats.
-        let start = y * image.bytesPerRow + x * image.bitsPerPixel / 8
-        let end = start + (height - 1) * image.bytesPerRow + width * image.bitsPerPixel / 8
-        let slice = image.storage.subdata(in: start..<end)
-        let rectangle = NativeRawPixels(key: image.key, width: width, height: height, channels: image.channels,
-            bits: image.bits, components: image.components, bitsPerPixel: image.bitsPerPixel, bytesPerRow: image.bytesPerRow,
-            bitmapInfo: image.bitmapInfo, floating: image.floating, leadingAlpha: image.leadingAlpha,
-            premultiplied: image.premultiplied, hasAlpha: image.hasAlpha, storage: slice)
-        return try numericPixels(rectangle, region: nil, url: url, cancellation: cancellation)
+    private static func scanStoredPixels(_ image: NativeRawPixels, url: URL, role: String,
+                                         cancellation: NativeCancellation?) throws {
+        let width = image.width, height = image.height
+        let bits = image.bits, components = image.components, channels = image.channels
+        let floating = image.floating, hasAlpha = image.hasAlpha, leadingAlpha = image.leadingAlpha
+        let premultiplied = image.premultiplied
+        let byteOrder = image.bitmapInfo & CGBitmapInfo.byteOrderMask.rawValue
+        let littleEndian = byteOrder == CGBitmapInfo.byteOrder16Little.rawValue || byteOrder == CGBitmapInfo.byteOrder32Little.rawValue
+        let reversedBytes = bits == 8 && components == 4 && byteOrder == CGBitmapInfo.byteOrder32Little.rawValue
+        let bppBytes = image.bitsPerPixel / 8
+        let rowBytes = image.bytesPerRow
+        let chOffset = leadingAlpha ? 1 : 0
+        let checkRange = role != "rgb"
+        let checkScalarRGB = role != "rgb" && role != "normal" && channels >= 3
+
+        // Zero-copy direct byte scan over image.storage without subdata allocations.
+        try image.storage.withUnsafeBytes { bytes in
+            guard let basePtr = bytes.baseAddress else { return }
+
+            // Fast path 1: non-floating 8-bit or 16-bit integer RGB scalar agreement
+            if !floating && !premultiplied && !reversedBytes && checkScalarRGB && (bits == 8 || bits == 16) {
+                let u8 = basePtr.assumingMemoryBound(to: UInt8.self)
+                for y in 0..<height {
+                    if y % 16 == 0 { try cancellation?.check() }
+                    let rowStart = y * rowBytes
+                    if bits == 8 {
+                        for x in 0..<width {
+                            let p = u8.advanced(by: rowStart + x * bppBytes + chOffset)
+                            if p[0] != p[1] || p[0] != p[2] {
+                                throw NativeIOError.invalid("Scalar target has different color channels: \(url.lastPathComponent).")
+                            }
+                        }
+                    } else {
+                        for x in 0..<width {
+                            let off = rowStart + x * bppBytes + chOffset * 2
+                            let r = bytes.loadUnaligned(fromByteOffset: off, as: UInt16.self)
+                            let g = bytes.loadUnaligned(fromByteOffset: off + 2, as: UInt16.self)
+                            let b = bytes.loadUnaligned(fromByteOffset: off + 4, as: UInt16.self)
+                            if r != g || r != b {
+                                throw NativeIOError.invalid("Scalar target has different color channels: \(url.lastPathComponent).")
+                            }
+                        }
+                    }
+                }
+                return
+            }
+
+            // Fast path 2: contiguous little-endian Float32 1-channel EXR scalar target
+            if floating && bits == 32 && littleEndian && !premultiplied && channels == 1 && components == 1 {
+                let zero = SIMD8<Float>(repeating: 0)
+                let one = SIMD8<Float>(repeating: 1)
+                let allTrue = SIMDMask<SIMD8<Int32>>(repeating: true)
+                let expMask = SIMD8<UInt32>(repeating: 0x7f80_0000)
+                for y in 0..<height {
+                    if y % 16 == 0 { try cancellation?.check() }
+                    let rowStart = y * rowBytes
+                    var x = 0
+                    while x + 8 <= width {
+                        let off = rowStart + x * 4
+                        let u32 = basePtr.advanced(by: off).loadUnaligned(as: SIMD8<UInt32>.self)
+                        if any((u32 & expMask) .== expMask) {
+                            throw NativeIOError.invalid("The image contains non-finite numeric pixels: \(url.lastPathComponent).")
+                        }
+                        if checkRange {
+                            let fv = basePtr.advanced(by: off).loadUnaligned(as: SIMD8<Float>.self)
+                            if ((fv .>= zero) .& (fv .<= one)) != allTrue {
+                                throw NativeIOError.invalid("Target numeric pixels must be in [0,1]: \(url.lastPathComponent).")
+                            }
+                        }
+                        x += 8
+                    }
+                    while x < width {
+                        let v = bytes.loadUnaligned(fromByteOffset: rowStart + x * 4, as: Float.self)
+                        guard v.isFinite else {
+                            throw NativeIOError.invalid("The image contains non-finite numeric pixels: \(url.lastPathComponent).")
+                        }
+                        if checkRange && !(v >= 0 && v <= 1) {
+                            throw NativeIOError.invalid("Target numeric pixels must be in [0,1]: \(url.lastPathComponent).")
+                        }
+                        x += 1
+                    }
+                }
+                return
+            }
+
+            // General zero-copy scan (Float16, premultiplied, multi-channel float, 32-bit int, BGRA)
+            let integerMaxDouble = pow(2.0, Double(bits)) - 1.0
+            let integerMaxFloat = Float(integerMaxDouble)
+            @inline(__always) func sample(_ offset: Int) -> Float {
+                if bits == 8 { return Float(bytes[offset]) / 255 }
+                if bits == 16 {
+                    let raw = bytes.loadUnaligned(fromByteOffset: offset, as: UInt16.self)
+                    let code = littleEndian ? UInt16(littleEndian: raw) : UInt16(bigEndian: raw)
+                    return floating ? Float(Float16(bitPattern: code)) : Float(code) / integerMaxFloat
+                }
+                let raw = bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self)
+                let code = littleEndian ? UInt32(littleEndian: raw) : UInt32(bigEndian: raw)
+                return floating ? Float(bitPattern: code) : Float(Double(code) / integerMaxDouble)
+            }
+            @inline(__always) func component(_ base: Int, _ index: Int) -> Float {
+                sample(base + (reversedBytes ? components - 1 - index : index) * bits / 8)
+            }
+            for y in 0..<height {
+                if y % 16 == 0 { try cancellation?.check() }
+                let rowStart = y * rowBytes
+                for x in 0..<width {
+                    let base = rowStart + x * bppBytes
+                    let opacity = hasAlpha ? component(base, leadingAlpha ? 0 : components - 1) : 1
+                    var firstValue: Float = 0
+                    for channel in 0..<channels {
+                        var value = component(base, channel + chOffset)
+                        if premultiplied && opacity > 0 { value /= opacity }
+                        guard value.isFinite else {
+                            throw NativeIOError.invalid("The image contains non-finite numeric pixels: \(url.lastPathComponent).")
+                        }
+                        if checkRange && !(value >= 0 && value <= 1) {
+                            throw NativeIOError.invalid("Target numeric pixels must be in [0,1]: \(url.lastPathComponent).")
+                        }
+                        if channel == 0 { firstValue = value }
+                        else if checkScalarRGB && value != firstValue {
+                            throw NativeIOError.invalid("Scalar target has different color channels: \(url.lastPathComponent).")
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -384,55 +724,164 @@ struct NativeRawPixels: Sendable {
 }
 
 final class NativeRawPixelCache: @unchecked Sendable {
-    private let lock = NSLock()
+    private struct ValidationKey: Hashable {
+        let key: NativeRawPixelKey
+        let role: String
+    }
+    private final class DecodeSlot {
+        var result: Result<NativeRawPixels, Error>?
+        var remaining = 1
+    }
+    private final class ValidationSlot {
+        var result: Result<Void, Error>?
+        var remaining = 1
+    }
+    private let condition = NSCondition()
     private let limit: Int
     private var storage: [NativeRawPixelKey: NativeRawPixels] = [:]
     private var order: [NativeRawPixelKey] = []
+    private var inFlightDecodes: [NativeRawPixelKey: DecodeSlot] = [:]
     private var validation: [NativeRawPixelKey: Set<String>] = [:]
     private var validationOrder: [NativeRawPixelKey] = []
+    private var inFlightValidations: [ValidationKey: ValidationSlot] = [:]
     private let validationLimit: Int
     private var bytes = 0
     init(limit: Int, validationLimit: Int = 4096) {
         self.limit = max(0, limit); self.validationLimit = max(1, validationLimit)
     }
-    var retainedByteCount: Int { lock.withLock { bytes } }
-    func clear() { lock.withLock {
+    var retainedByteCount: Int {
+        condition.lock(); defer { condition.unlock() }
+        return bytes
+    }
+    func clear() {
+        condition.lock()
         storage.removeAll(); order.removeAll(); validation.removeAll(); validationOrder.removeAll(); bytes = 0
-    } }
+        condition.broadcast()
+        condition.unlock()
+    }
     func read(_ key: NativeRawPixelKey) -> NativeRawPixels? {
-        lock.withLock {
-            guard let value = storage[key] else { return nil }
-            order.removeAll { $0 == key }; order.append(key)
-            return value
-        }
+        condition.lock(); defer { condition.unlock() }
+        guard let value = storage[key] else { return nil }
+        order.removeAll { $0 == key }; order.append(key)
+        return value
     }
     func insert(_ value: NativeRawPixels) {
-        lock.withLock {
-            guard value.storage.count <= limit else { return }
-            if let previous = storage.removeValue(forKey: value.key) { bytes -= previous.storage.count }
-            order.removeAll { $0 == value.key }
-            while bytes + value.storage.count > limit, let old = order.first {
-                if let removed = storage.removeValue(forKey: old) { bytes -= removed.storage.count }
-                order.removeFirst()
-            }
-            storage[value.key] = value; order.append(value.key); bytes += value.storage.count
-        }
+        condition.lock(); defer { condition.unlock() }
+        insertUnlocked(value)
     }
-    func isValidated(_ key: NativeRawPixelKey, role: String) -> Bool { lock.withLock { validation[key]?.contains(role) == true } }
-    func markValidated(_ key: NativeRawPixelKey, role: String) {
-        lock.withLock {
-            // Pixel storage can exceed the cache or be evicted between epochs.
-            // Its successful whole-image validation still applies to this exact
-            // unchanged file identity. Keep these small records independently
-            // bounded so large float/RGB targets are not rescanned each visit.
-            if validation[key] == nil {
-                while validationOrder.count >= validationLimit {
-                    validation.removeValue(forKey: validationOrder.removeFirst())
-                }
-                validationOrder.append(key)
-            }
-            validation[key, default: []].insert(role)
+    private func insertUnlocked(_ value: NativeRawPixels) {
+        guard value.storage.count <= limit else { return }
+        if let previous = storage.removeValue(forKey: value.key) { bytes -= previous.storage.count }
+        order.removeAll { $0 == value.key }
+        while bytes + value.storage.count > limit, let old = order.first {
+            if let removed = storage.removeValue(forKey: old) { bytes -= removed.storage.count }
+            order.removeFirst()
         }
+        storage[value.key] = value; order.append(value.key); bytes += value.storage.count
+    }
+    /// Coalesces concurrent decodes of the same unchanged file (e.g. shared
+    /// 8K/16K target maps across diffuse variants), avoiding duplicate spikes.
+    func loadOrDecode(_ key: NativeRawPixelKey, cancellation: NativeCancellation?,
+                      work: () throws -> NativeRawPixels) throws -> NativeRawPixels {
+        condition.lock()
+        if let cached = storage[key] {
+            order.removeAll { $0 == key }; order.append(key)
+            condition.unlock()
+            return cached
+        }
+        if let existing = inFlightDecodes[key] {
+            existing.remaining += 1
+            while existing.result == nil {
+                if cancellation?.isCancelled == true {
+                    existing.remaining -= 1
+                    if existing.remaining == 0, inFlightDecodes[key] === existing { inFlightDecodes.removeValue(forKey: key) }
+                    condition.unlock()
+                    throw CancellationError()
+                }
+                _ = condition.wait(until: Date(timeIntervalSinceNow: 0.05))
+            }
+            let result = existing.result!
+            existing.remaining -= 1
+            if existing.remaining == 0, inFlightDecodes[key] === existing { inFlightDecodes.removeValue(forKey: key) }
+            condition.unlock()
+            try cancellation?.check()
+            return try result.get()
+        }
+        let slot = DecodeSlot()
+        inFlightDecodes[key] = slot
+        condition.unlock()
+
+        let result = Result { try work() }
+        condition.lock()
+        slot.result = result
+        if case .success(let value) = result {
+            insertUnlocked(value)
+        }
+        slot.remaining -= 1
+        if slot.remaining == 0, inFlightDecodes[key] === slot { inFlightDecodes.removeValue(forKey: key) }
+        condition.broadcast()
+        condition.unlock()
+        return try result.get()
+    }
+    func isValidated(_ key: NativeRawPixelKey, role: String) -> Bool {
+        condition.lock(); defer { condition.unlock() }
+        return validation[key]?.contains(role) == true
+    }
+    func markValidated(_ key: NativeRawPixelKey, role: String) {
+        condition.lock(); defer { condition.unlock() }
+        markValidatedUnlocked(key, role: role)
+    }
+    private func markValidatedUnlocked(_ key: NativeRawPixelKey, role: String) {
+        if validation[key] == nil {
+            while validationOrder.count >= validationLimit {
+                validation.removeValue(forKey: validationOrder.removeFirst())
+            }
+            validationOrder.append(key)
+        }
+        validation[key, default: []].insert(role)
+    }
+    func ensureValidated(_ key: NativeRawPixelKey, role: String, cancellation: NativeCancellation?,
+                         work: () throws -> Void) throws {
+        let validationKey = ValidationKey(key: key, role: role)
+        condition.lock()
+        if validation[key]?.contains(role) == true {
+            condition.unlock()
+            return
+        }
+        if let existing = inFlightValidations[validationKey] {
+            existing.remaining += 1
+            while existing.result == nil {
+                if cancellation?.isCancelled == true {
+                    existing.remaining -= 1
+                    if existing.remaining == 0, inFlightValidations[validationKey] === existing { inFlightValidations.removeValue(forKey: validationKey) }
+                    condition.unlock()
+                    throw CancellationError()
+                }
+                _ = condition.wait(until: Date(timeIntervalSinceNow: 0.05))
+            }
+            let result = existing.result!
+            existing.remaining -= 1
+            if existing.remaining == 0, inFlightValidations[validationKey] === existing { inFlightValidations.removeValue(forKey: validationKey) }
+            condition.unlock()
+            try cancellation?.check()
+            try result.get()
+            return
+        }
+        let slot = ValidationSlot()
+        inFlightValidations[validationKey] = slot
+        condition.unlock()
+
+        let result = Result { try work() }
+        condition.lock()
+        slot.result = result
+        if case .success = result {
+            markValidatedUnlocked(key, role: role)
+        }
+        slot.remaining -= 1
+        if slot.remaining == 0, inFlightValidations[validationKey] === slot { inFlightValidations.removeValue(forKey: validationKey) }
+        condition.broadcast()
+        condition.unlock()
+        try result.get()
     }
 }
 
@@ -447,26 +896,46 @@ public struct NativeAugmentationPlan: Codable, Sendable {
     // origins so an epoch cannot accidentally reuse a previous crop.
     private var cropSamplerVersion: Int? = 2
     private var cropVisits: [String: Int]? = [:]
+    private var epochOffset: Int? = 0
     public init(seed: Int, cropRefresh: String, augmentationRefresh: String) {
         self.seed = seed; self.cropRefresh = cropRefresh; self.augmentationRefresh = augmentationRefresh
     }
+    /// Advances per-epoch crop/flip streams when continuing a fixed-seed run
+    /// with a fresh schedule so earlier epochs' crops are not replayed.
+    public mutating func setContinuationEpochOffset(_ offset: Int) {
+        epochOffset = max(0, offset)
+    }
     public mutating func transform(sampleID: String, epoch: Int, width: Int, height: Int, size: Int,
-                                   flip: Bool, rotate: Bool, centerCrop: Bool = false) throws -> NativeCropTransform {
+                                   flip: Bool, rotate: Bool, centerCrop: Bool = false,
+                                   repeatIndex: Int = 0, repeatsPerEpoch: Int = 1) throws -> NativeCropTransform {
         guard ["per_run", "per_epoch", "per_sample"].contains(cropRefresh),
               ["per_run", "per_epoch", "per_sample"].contains(augmentationRefresh),
               size > 0, width >= size, height >= size else {
             throw NativeIOError.invalid("Source is smaller than the selected exact crop, or augmentation refresh is invalid.")
         }
-        var crop = generator(stream: "crop", refresh: cropRefresh, sampleID: sampleID, epoch: epoch)
-        var augmentation = generator(stream: "transform", refresh: augmentationRefresh, sampleID: sampleID, epoch: epoch)
+        let effectiveEpoch = max(0, epoch + (epochOffset ?? 0))
+        let repeatSlot = max(0, repeatIndex)
+        let perEpochSlots = max(1, repeatsPerEpoch)
+        let streamSampleID = repeatSlot == 0 ? sampleID : "\(sampleID)#\(repeatSlot)"
+        var crop = generator(stream: "crop", refresh: cropRefresh, sampleID: streamSampleID, epoch: effectiveEpoch)
+        var augmentation = generator(stream: "transform", refresh: augmentationRefresh, sampleID: streamSampleID, epoch: effectiveEpoch)
         visits += 1
         let x: Int, y: Int
         if !centerCrop, cropSamplerVersion == 2 {
             let columns = width - size + 1, rows = height - size + 1
             let (count, overflow) = columns.multipliedReportingOverflow(by: rows)
             guard !overflow else { throw NativeIOError.invalid("Native crop dimensions are too large.") }
-            let occurrence = cropRefresh == "per_run" ? 0 : cropRefresh == "per_epoch" ? max(0, epoch) : (cropVisits?[sampleID] ?? 0)
-            let origin = permutedOrigin(occurrence % count, count: count, sampleID: sampleID,
+            let occurrence: Int
+            if cropRefresh == "per_run" {
+                occurrence = repeatSlot
+            } else if cropRefresh == "per_epoch" {
+                let (scaled, mulOverflow) = effectiveEpoch.multipliedReportingOverflow(by: perEpochSlots)
+                let base = mulOverflow ? (effectiveEpoch % count) * (perEpochSlots % count) : scaled
+                occurrence = base &+ repeatSlot
+            } else {
+                occurrence = cropVisits?[sampleID] ?? 0
+            }
+            let origin = permutedOrigin(((occurrence % count) + count) % count, count: count, sampleID: sampleID,
                                         width: width, height: height, size: size)
             x = origin % columns; y = origin / columns
             if cropRefresh == "per_sample" {

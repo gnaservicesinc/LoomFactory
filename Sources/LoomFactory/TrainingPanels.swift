@@ -170,15 +170,14 @@ struct TrainingPanel: View {
                 Text("Starts new weights and keeps every previous version. A successful replacement becomes the model used for package export.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
-            if selectedNetwork == .compactNAF {
+            if selectedNetwork.isCompact {
                 Picker("Training objective", selection: $model.trainingScalarLossOverride) {
                     Text(continuing ? "Keep saved objective" : "Keep configured objective").tag(Optional<NativeScalarLoss>.none)
+                    Text("Sharp multi-scale & diagonal detail (v2)").tag(Optional(NativeScalarLoss.sharpDetailV2))
                     Text("Linear pixel and detail (v1)").tag(Optional(NativeScalarLoss.linearDetailV1))
                     Text("Squared pixel and structure (experimental)").tag(Optional(NativeScalarLoss.squaredStructureV1))
                 }.accessibilityIdentifier("training.compactLoss")
-                Text(model.effectiveTrainingSettings.scalarLoss == .squaredStructureV1
-                    ? "Experimental squared pixel and signed structure errors at native offsets 1, 4, 16 and 64. This changes the objective, not the source pixels. Compare all three maps before selecting a candidate."
-                    : "Training compares original pixel values and signed detail at 1, 2, 4 and 8 pixels. The linear output keeps corrective gradients without sigmoid saturation.")
+                Text(compactObjectiveDescription(model.effectiveTrainingSettings.scalarLoss))
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } else if model.selectedMap != .normal {
                 Picker("Training objective", selection: $model.trainingScalarLossOverride) {
@@ -226,13 +225,17 @@ struct TrainingPanel: View {
                 Text("\(model.effectiveTrainingSettings.parameterCount(map: model.selectedMap).formatted()) trainable parameters")
                     .font(.callout.weight(.semibold)).monospacedDigit()
                 Spacer()
-                Text(selectedNetwork == .compactNAF ? "\(model.effectiveTrainingSettings.modelWidth) channels · 7 stages" : "\(model.effectiveTrainingSettings.modelWidth) channels · \(model.effectiveTrainingSettings.modelBlocks) blocks")
+                Text(selectedNetwork == .compactNAFV2
+                     ? "\(model.effectiveTrainingSettings.modelWidth) channels · 10 blocks · 7 stages"
+                     : selectedNetwork == .compactNAF
+                        ? "\(model.effectiveTrainingSettings.modelWidth) channels · 7 stages"
+                        : "\(model.effectiveTrainingSettings.modelWidth) channels · \(model.effectiveTrainingSettings.modelBlocks) blocks")
                     .font(.caption).foregroundStyle(.secondary)
             }.accessibilityElement(children: .combine).accessibilityIdentifier("training.parameterCount")
             DisclosureGroup("Custom architecture", isExpanded: $customArchitecture) {
                 Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 11) {
                     numberRow("Channel width", value: architectureWidthBinding, detail: "8–256 channels. Custom sizes are supported.", identifier: "training.modelWidth")
-                    if selectedNetwork != .compactNAF {
+                    if !selectedNetwork.isCompact {
                         numberRow("Residual blocks", value: architectureBlocksBinding, detail: "1–12 blocks. More blocks add capacity and compute.", identifier: "training.modelBlocks")
                     }
                 }.padding(.top, 8).disabled(continuing)
@@ -272,11 +275,26 @@ struct TrainingPanel: View {
             DisclosureGroup("Optimizer tuning", isExpanded: $optimizerTuning) {
                 Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 11) {
                     numberRow("Weight decay", value: $model.settings.training.weightDecay, detail: "Regularization strength. 0 disables it.", identifier: "training.weightDecay")
+                    row("Selective weight decay", detail: "Exclude biases, normalization affines, residual branch scales and depthwise spatial filters from decay.") {
+                        Toggle("Exclude biases, norms & depthwise from decay", isOn: $model.settings.training.excludeNormAndBiasFromWeightDecay)
+                            .labelsHidden().toggleStyle(.checkbox).accessibilityIdentifier("training.excludeNormAndBiasFromWeightDecay")
+                    }
                     if model.settings.training.optimizer == .sgd {
                         numberRow("Momentum", value: $model.settings.training.momentum, detail: "Carry part of the previous update forward.", identifier: "training.momentum")
                     } else {
                         numberRow("Beta 1", value: $model.settings.training.beta1, detail: "First-moment decay.", identifier: "training.beta1")
                         numberRow("Beta 2", value: $model.settings.training.beta2, detail: model.settings.training.optimizer == .lion ? "Momentum decay for Lion; 0.99 is a usual starting value." : "Second-moment decay.", identifier: "training.beta2")
+                    }
+                    row("EMA weights", detail: "Maintain an exponential moving average of trained weights on GPU.") {
+                        Toggle("Track exponential moving average (EMA)", isOn: $model.settings.training.useEMA)
+                            .labelsHidden().toggleStyle(.checkbox).accessibilityIdentifier("training.useEMA")
+                    }
+                    if model.settings.training.useEMA {
+                        numberRow("EMA decay", value: $model.settings.training.emaDecay, detail: "Smoothing factor (0.5 to < 1.0), typically 0.995 or 0.999.", identifier: "training.emaDecay")
+                        row("Export & validate EMA", detail: "Validate and export the smoothed EMA weights instead of raw weights.") {
+                            Toggle("Export & validate EMA weights", isOn: $model.settings.training.exportEMAWeights)
+                                .labelsHidden().toggleStyle(.checkbox).accessibilityIdentifier("training.exportEMAWeights")
+                        }
                     }
                 }.padding(.top, 8)
             }.font(.callout)
@@ -285,13 +303,14 @@ struct TrainingPanel: View {
 
     private var learningRateSettings: some View {
         Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 11) {
-            row("Schedule", detail: model.settings.training.learningRateSchedule == .constant ? "Keeps the rate steady after warmup." : "Gradually lowers the rate after warmup.") {
+            row("Schedule", detail: scheduleDescription(model.settings.training.learningRateSchedule)) {
                 Picker("Learning-rate schedule", selection: $model.settings.training.learningRateSchedule) {
                     ForEach(TrainingLearningRateSchedule.allCases) { Text($0.displayName).tag($0) }
                 }.labelsHidden().accessibilityIdentifier("training.learningRateSchedule")
             }
-            numberRow("Warmup epochs", value: $model.settings.training.warmupEpochs, detail: "Start with smaller updates. 0 skips warmup.", identifier: "training.warmupEpochs")
-            if model.settings.training.learningRateSchedule == .cosine {
+            numberRow("Warmup epochs", value: $model.settings.training.warmupEpochs, detail: "Start with smaller updates. 0 skips epoch warmup.", identifier: "training.warmupEpochs")
+            numberRow("Warmup updates", value: $model.settings.training.warmupUpdates, detail: "Step-based linear warmup. Overrides Warmup epochs when greater than 0.", identifier: "training.warmupUpdates")
+            if model.settings.training.learningRateSchedule != .constant {
                 numberRow("Final rate ratio", value: $model.settings.training.minimumLearningRateRatio, detail: "Fraction of the starting rate at the end; 0.1 means 10%.", identifier: "training.minimumLearningRateRatio")
             }
         }
@@ -299,8 +318,13 @@ struct TrainingPanel: View {
 
     private var cropSettings: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Each epoch uses a new random native crop from larger sources. Crop positions stay inside the frame and do not repeat until all positions have been used. Sources matching the training dimensions use the whole image.")
+            Text("Each epoch uses new random native crops from larger sources without scaling or rotation. Sources matching the training dimensions use the whole image once per epoch.")
                 .font(.caption).foregroundStyle(.secondary)
+            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 11) {
+                numberRow("Crops per larger image", value: $model.settings.training.cropsPerHighResImage,
+                    detail: "1K sources run once per epoch; 2K–16K sources draw this many distinct random crops per epoch.",
+                    identifier: "training.cropsPerHighResImage")
+            }
             Toggle("Randomize image order each epoch", isOn: $model.settings.training.shuffleEachEpoch)
                 .help("Off keeps the image order the same for every epoch.")
                 .accessibilityIdentifier("training.shuffle")
@@ -342,6 +366,7 @@ struct TrainingPanel: View {
                 }
                 if model.settings.training.validationFraction > 0 {
                     numberRow("Validation seed", value: $model.settings.training.validationSeed, detail: "Keeps the same material folders in the holdout.", identifier: "training.validationSeed")
+                    numberRow("Validation crops", value: $model.settings.training.validationCropsPerImage, detail: "1 uses center crop; > 1 evaluates deterministic spread crops on larger validation images.", identifier: "training.validationCropsPerImage")
                 }
                 if model.settings.training.validationFraction > 0 || model.settings.training.earlyStoppingPatience > 0 {
                     numberRow("Early stopping", value: $model.settings.training.earlyStoppingPatience,
@@ -486,23 +511,22 @@ struct TrainingPanel: View {
             }
             model.settings.training.modelArchitecture = network.rawValue
             model.settings.training.modelBlocks = network.blocks
-            if network == .compactNAF {
-                model.settings.training.scalarLoss = .linearDetailV1
-            } else if model.settings.training.scalarLoss == .linearDetailV1 {
+            if network.isCompact {
+                model.settings.training.scalarLoss = network == .compactNAFV2 ? .sharpDetailV2 : .linearDetailV1
+                model.settings.training.learningRate = 0.0001
+                model.settings.training.weightDecay = 0
+                model.settings.training.gradientClipPolicy = .off
+            } else if model.settings.training.scalarLoss.isCompactObjective {
                 model.settings.training.scalarLoss = model.selectedMap == .roughness ? .logitCrossEntropyV2 : .absoluteV1
             }
             model.trainingScalarLossOverride = nil
-            if network == .compactNAF {
-                model.settings.training.learningRate = 0.0001
-                model.settings.training.weightDecay = 0
-                model.settings.training.gradientClipPolicy = .fixed
-            }
             if let width = currentPreset?.width(network: network) {
                 model.settings.training.modelWidth = width
             } else {
                 // Custom widths remain directly editable; changing networks
                 // selects a practical size before the user adjusts them.
-                model.settings.training.modelWidth = TrainingModelPreset.large.width(network: network)!
+                let preferred: TrainingModelPreset = network == .compactNAFV2 ? .extraLarge : .large
+                model.settings.training.modelWidth = preferred.width(network: network)!
             }
         })
     }
@@ -528,6 +552,26 @@ struct TrainingPanel: View {
 
     private var validationPercentBinding: Binding<Double> {
         Binding(get: { model.settings.training.validationFraction * 100 }, set: { model.settings.training.validationFraction = $0 / 100 })
+    }
+
+    private func compactObjectiveDescription(_ loss: NativeScalarLoss) -> String {
+        switch loss {
+        case .sharpDetailV2:
+            return "Combines raw linear L1, signed axis differences at 1, 2, 4, 8, 16 and 32 pixels, and diagonal gradients at 1, 2 and 4 pixels (plus vector alignment for normal maps) to preserve crisp edges."
+        case .squaredStructureV1:
+            return "Experimental squared pixel and signed structure errors at native offsets 1, 4, 16 and 64. This changes the objective, not the source pixels. Compare all three maps before selecting a candidate."
+        default:
+            return "Training compares original pixel values and signed detail at 1, 2, 4 and 8 pixels. The linear output keeps corrective gradients without sigmoid saturation."
+        }
+    }
+
+    private func scheduleDescription(_ schedule: TrainingLearningRateSchedule) -> String {
+        switch schedule {
+        case .constant: "Keeps the rate steady after warmup."
+        case .cosine: "Gradually lowers the rate after warmup."
+        case .wsd: "Holds peak learning rate for 75% of post-warmup training, then cools down via cosine."
+        case .cosineRestarts: "Two cosine decay cycles (1/3 + 2/3) with a warm restart."
+        }
     }
 
     private var optimizerDescription: String {
@@ -654,12 +698,15 @@ enum TrainingModelPreset: String, CaseIterable, Identifiable {
         case (.residual, .large), (.residualV2, .large): 164
         case (.residual, .extraLarge), (.residualV2, .extraLarge): 204
         case (.residual, .huge), (.residualV2, .huge): 236
-        case (.compactNAF, .compact): 8
-        case (.compactNAF, .small): 16
+        case (.compactNAF, .compact), (.compactNAFV2, .compact): 8
+        case (.compactNAF, .small), (.compactNAFV2, .small): 16
         case (.compactNAF, .medium): 22
-        case (.compactNAF, .large): 32
+        case (.compactNAFV2, .medium): 24
+        case (.compactNAF, .large), (.compactNAFV2, .large): 32
         case (.compactNAF, .extraLarge): 46
+        case (.compactNAFV2, .extraLarge): 40
         case (.compactNAF, .huge): 64
+        case (.compactNAFV2, .huge): 48
         }
     }
     func label(map: MapRole, network: TrainingNetwork) -> String {
@@ -820,16 +867,17 @@ struct RunPanel: View {
                 Text(model.trainingProgress == nil || !model.isTraining ? model.activityTitle : "Training run")
                     .font(.callout).textSelection(.enabled)
                 Spacer()
-                if model.busy && (!model.isTraining || model.trainingProgress == nil) { Button("Stop") { model.cancel() }.accessibilityIdentifier("training.stop") }
+                if model.busy && !model.hasSaveableTrainingCheckpoint { Button("Stop") { model.cancel() }.accessibilityIdentifier("training.stop") }
             }
             if model.isTraining && model.trainingProgress != nil {
                 HStack(spacing: 10) {
                     Button("Save Checkpoint", systemImage: "square.and.arrow.down") { model.saveCheckpoint() }
                         .accessibilityIdentifier("training.saveCheckpoint")
+                        .disabled(model.checkpointRequestPending)
                     Button("Save & Stop", systemImage: "stop.fill") { model.saveAndStopTraining() }
                         .accessibilityIdentifier("training.saveAndStop")
+                        .disabled(model.checkpointRequestPending || !model.hasSaveableTrainingCheckpoint)
                 }
-                .disabled(model.checkpointRequestPending)
                 Text("Saves the latest completed optimizer update, including optimizer state and epoch position.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
@@ -853,6 +901,7 @@ struct RunPanel: View {
               VStack(alignment: .leading, spacing: 7) {
                 if let epoch = metrics.epoch { metric("Epoch", epoch.formatted()) }
                 if let loss = metrics.trainingLoss { metric("Training loss", loss.formatted(.number.precision(.significantDigits(5)))) }
+                if let rolling = metrics.rollingLoss { metric("Rolling loss", rolling.formatted(.number.precision(.significantDigits(5)))) }
                 if model.effectiveTrainingSettings.scalarLoss == .logitCrossEntropyV2 && model.selectedMap != .normal {
                     Text("This cross-entropy objective includes target entropy: its minimum is usually above zero for grayscale maps. Compare checkpoints on the same image to judge detail.")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -903,6 +952,7 @@ struct RunPanel: View {
 struct TrainingRunMetrics {
     let epoch: Int?
     let trainingLoss: Double?
+    let rollingLoss: Double?
     let validationLoss: Double?
     let learningRate: Double?
     let update: Int?
@@ -915,6 +965,7 @@ struct TrainingRunMetrics {
     init(events: [TrainingEvent]) {
         epoch = events.last { $0.epoch != nil }?.epoch
         trainingLoss = events.last { $0.loss != nil }?.loss
+        rollingLoss = events.last { $0.rollingLoss != nil }?.rollingLoss
         validationLoss = events.last { $0.validationLoss != nil }?.validationLoss
         learningRate = events.last { $0.learningRate != nil }?.learningRate
         update = events.last { $0.update != nil }?.update

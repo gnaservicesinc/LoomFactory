@@ -142,6 +142,7 @@ final class TrainingRunControl: @unchecked Sendable {
     }
 
     var hasPendingRequest: Bool { lock.withLock { !saving && !requests.isEmpty } }
+    var hasPendingStopRequest: Bool { lock.withLock { !saving && requests.contains(where: \.stop) } }
     func beginRequest() -> Bool? {
         lock.withLock {
             guard !saving, !requests.isEmpty else { return nil }
@@ -180,6 +181,7 @@ public struct TrainingSavedStop: Error, Sendable {}
 enum TrainingCheckpointFiles {
     static func write(weights: [String: NativeTensor], optimizer: [String: NativeTensor],
                       bestWeights: [String: NativeTensor]? = nil,
+                      emaWeights: [String: NativeTensor]? = nil,
                       descriptor: [String: Any], directory: URL) throws {
         let revision = UUID().uuidString.lowercased()
         let weightsName = "checkpoint-\(revision).safetensors"
@@ -188,12 +190,15 @@ enum TrainingCheckpointFiles {
         let optimizerURL = directory.appendingPathComponent(optimizerName)
         let bestName = "best-\(revision).safetensors"
         let bestURL = directory.appendingPathComponent(bestName)
+        let emaName = "ema-\(revision).safetensors"
+        let emaURL = directory.appendingPathComponent(emaName)
         var committed = false
         defer {
             if !committed {
                 try? FileManager.default.removeItem(at: weightsURL)
                 try? FileManager.default.removeItem(at: optimizerURL)
                 try? FileManager.default.removeItem(at: bestURL)
+                try? FileManager.default.removeItem(at: emaURL)
             }
         }
         try NativeWeights.write(weights, to: weightsURL, metadata: ["schema": "loom-factory-checkpoint-v1"])
@@ -207,6 +212,11 @@ enum TrainingCheckpointFiles {
             try NativeWeights.write(bestWeights, to: bestURL, metadata: ["schema": "loom-factory-best-weights-v1"])
             value["best_weights_path"] = bestName
             value["best_weights_sha256"] = try TrainingRunFiles.sha256(bestURL)
+        }
+        if let emaWeights {
+            try NativeWeights.write(emaWeights, to: emaURL, metadata: ["schema": "loom-factory-ema-weights-v1"])
+            value["ema_weights_path"] = emaName
+            value["ema_weights_sha256"] = try TrainingRunFiles.sha256(emaURL)
         }
         guard JSONSerialization.isValidJSONObject(value) else { throw LoomError("The checkpoint descriptor contains invalid values.") }
         try CheckpointArchive.preserveLatest(in: directory)
@@ -236,11 +246,24 @@ struct TrainingCheckpointCursor: Codable, Sendable {
     var stoppedEarly: Bool? = nil
 
     static func compatibleSettings(_ saved: [String: Any], current: [String: Any], keys: [String]? = nil) -> Bool {
-        let executionOnly: Set<String> = ["checkpoint_every_epochs", "requested_seed", "cache_images_in_memory", "image_cache_limit_mb"]
+        let executionOnly: Set<String> = [
+            "checkpoint_every_epochs", "requested_seed", "cache_images_in_memory", "image_cache_limit_mb",
+            "export_ema_weights", "validation_crops_per_image"
+        ]
         let selected = keys ?? current.keys.filter { !executionOnly.contains($0) }
         var saved = saved
         if saved["scalar_loss"] == nil, current["scalar_loss"] != nil {
             saved["scalar_loss"] = NativeScalarLoss.absoluteV1.rawValue
+        }
+        let legacyDefaults: [(String, Any)] = [
+            ("exclude_norm_and_bias_from_weight_decay", false),
+            ("use_ema", false),
+            ("ema_decay", 0.995),
+            ("warmup_updates", 0),
+            ("crops_per_high_res_image", 1)
+        ]
+        for (key, fallback) in legacyDefaults where saved[key] == nil && current[key] != nil {
+            saved[key] = fallback
         }
         let lhs = Dictionary(uniqueKeysWithValues: selected.compactMap { key in saved[key].map { (key, $0) } })
         let rhs = Dictionary(uniqueKeysWithValues: selected.compactMap { key in current[key].map { (key, $0) } })

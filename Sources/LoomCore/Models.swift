@@ -125,6 +125,8 @@ public struct TrainingEvent: Sendable {
     public let loss: Double?
     public let validationLoss: Double?
     public let learningRate: Double?
+    public let stepLoss: Double?
+    public let rollingLoss: Double?
     public let update: Int?
     public let totalUpdates: Int?
     public let parameterCount: Int?
@@ -134,12 +136,16 @@ public struct TrainingEvent: Sendable {
     public let trainingProgress: TrainingProgress?
     public let cycleTiming: TrainingCycleTiming?
     public init(type: String, message: String, progress: Double? = nil, epoch: Int? = nil, loss: Double? = nil,
-                validationLoss: Double? = nil, learningRate: Double? = nil, update: Int? = nil, totalUpdates: Int? = nil,
+                validationLoss: Double? = nil, learningRate: Double? = nil,
+                stepLoss: Double? = nil, rollingLoss: Double? = nil,
+                update: Int? = nil, totalUpdates: Int? = nil,
                 parameterCount: Int? = nil, effectiveBatchSize: Int? = nil,
                 gradientNorm: Double? = nil, gradientClipThreshold: Double? = nil,
                 trainingProgress: TrainingProgress? = nil, cycleTiming: TrainingCycleTiming? = nil) {
         self.type = type; self.message = message; self.progress = progress; self.epoch = epoch; self.loss = loss
-        self.validationLoss = validationLoss; self.learningRate = learningRate; self.update = update
+        self.validationLoss = validationLoss; self.learningRate = learningRate
+        self.stepLoss = stepLoss; self.rollingLoss = rollingLoss
+        self.update = update
         self.totalUpdates = totalUpdates; self.parameterCount = parameterCount; self.effectiveBatchSize = effectiveBatchSize
         self.gradientNorm = gradientNorm; self.gradientClipThreshold = gradientClipThreshold
         self.trainingProgress = trainingProgress; self.cycleTiming = cycleTiming
@@ -147,7 +153,9 @@ public struct TrainingEvent: Sendable {
 
     func reporting(_ progress: TrainingProgress) -> TrainingEvent {
         TrainingEvent(type: type, message: message, progress: self.progress, epoch: epoch, loss: loss,
-            validationLoss: validationLoss, learningRate: learningRate, update: update, totalUpdates: totalUpdates,
+            validationLoss: validationLoss, learningRate: learningRate,
+            stepLoss: stepLoss, rollingLoss: rollingLoss,
+            update: update, totalUpdates: totalUpdates,
             parameterCount: parameterCount, effectiveBatchSize: effectiveBatchSize,
             gradientNorm: gradientNorm, gradientClipThreshold: gradientClipThreshold,
             trainingProgress: progress, cycleTiming: cycleTiming)

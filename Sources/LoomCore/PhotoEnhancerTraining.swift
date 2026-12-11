@@ -146,6 +146,7 @@ enum PhotoEnhancerTrainer {
     static func run(dataset: URL, output: URL, settings: PhotoEnhancerSettings, resume: URL?,
                     cancellation: NativeCancellation, control: TrainingRunControl,
                     progress: @escaping @Sendable (TrainingEvent) -> Void) throws -> URL {
+        defer { NativeImages.clearDecodedPixelCache() }
         guard !FileManager.default.fileExists(atPath: dataset.appendingPathComponent("IMPORT-INCOMPLETE").path) else { throw LoomError("This dataset import is incomplete; import into a new folder.") }
         let data = try PhotoEnhancerData.scan(dataset, kind: settings.kind, cancellation: cancellation)
         guard !data.training.isEmpty, !data.validation.isEmpty else { throw LoomError("This stage needs both training and whole-material validation pairs. Change the synthesis percentage/seed or import more physical surfaces; do not split crops of one surface.") }
@@ -187,9 +188,12 @@ enum PhotoEnhancerTrainer {
             for pair in data.validation {
                 try cancellation.check()
                 try checkCurrent(pair)
-                let prediction = try session.predict(input: rgb(pair.input), batchSize: 1, height: 1024, width: 1024)
-                let target = try rgb(pair.target)
-                score += zip(prediction, target).reduce(0.0) { $0 + abs(Double($1.0) - Double($1.1)) } / Double(target.count)
+                let pairError: Double = try autoreleasepool {
+                    let prediction = try session.predict(input: rgb(pair.input), batchSize: 1, height: 1024, width: 1024)
+                    let target = try rgb(pair.target)
+                    return zip(prediction, target).reduce(0.0) { $0 + abs(Double($1.0) - Double($1.1)) } / Double(target.count)
+                }
+                score += pairError
             }
             return score / Double(data.validation.count)
         }
@@ -230,11 +234,26 @@ enum PhotoEnhancerTrainer {
                     if ProcessInfo.processInfo.systemUptime - began >= Double(settings.minutes)*60 { status = "timed_save_stop"; break training }
                     try cancellation.check()
                     let pair = pairs[nextPair], stepBegan = ProcessInfo.processInfo.systemUptime
-                    try checkCurrent(pair)
-                    let loss = try session.train(input: rgb(pair.input), target: rgb(pair.target), batchSize: 1, height: 1024, width: 1024)
-                    _ = try session.applyGradients(learningRate: settings.learningRate)
+                    let (loss, _) = try autoreleasepool {
+                        try checkCurrent(pair)
+                        let input = try rgb(pair.input)
+                        let target = try rgb(pair.target)
+                        return try session.trainStep(input: input, target: target, batchSize: 1, height: 1024, width: 1024, learningRate: settings.learningRate)
+                    }
                     nextPair += 1
-                    progress(.init(type: "status", message: "\(settings.kind.title) · epoch \(epoch+1)/\(settings.epochs) · pair \(nextPair)/\(pairs.count) · update \(session.updateCount) · loss \(String(format: "%.5f", loss)) · \(String(format: "%.2f", ProcessInfo.processInfo.systemUptime-stepBegan)) s/update"))
+                    let totalSteps = max(1, settings.epochs * data.training.count)
+                    let elapsed = ProcessInfo.processInfo.systemUptime - began
+                    let snapshot = TrainingProgress(stage: .training, currentImage: pair.input.lastPathComponent,
+                        epoch: epoch + 1, totalEpochs: settings.epochs,
+                        imageIndex: nextPair, imagesPerEpoch: pairs.count,
+                        completedImages: epoch * pairs.count + nextPair,
+                        stepInEpoch: nextPair, stepsPerEpoch: pairs.count,
+                        completedSteps: session.updateCount, totalSteps: totalSteps,
+                        elapsedSeconds: elapsed, priorSteps: previous?.updates)
+                    progress(.init(type: "status", message: "\(settings.kind.title) · epoch \(epoch+1)/\(settings.epochs) · pair \(nextPair)/\(pairs.count) · update \(session.updateCount) · loss \(String(format: "%.5f", loss)) · \(String(format: "%.2f", ProcessInfo.processInfo.systemUptime-stepBegan)) s/update",
+                        progress: Double(session.updateCount) / Double(totalSteps), epoch: epoch + 1, loss: loss,
+                        learningRate: settings.learningRate, update: session.updateCount, totalUpdates: totalSteps,
+                        trainingProgress: snapshot))
                     if let stop = control.beginRequest() {
                         do {
                             try save(stop ? "saved_stopped" : "running", preserve: true)

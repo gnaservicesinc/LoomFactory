@@ -15,7 +15,10 @@ final class FactoryProgressBuffer: @unchecked Sendable {
             measurements = TrainingEvent(type: "measurements", message: "",
                 progress: event.progress ?? saved?.progress, epoch: event.epoch ?? saved?.epoch,
                 loss: event.loss ?? saved?.loss, validationLoss: event.validationLoss ?? saved?.validationLoss,
-                learningRate: event.learningRate ?? saved?.learningRate, update: event.update ?? saved?.update,
+                learningRate: event.learningRate ?? saved?.learningRate,
+                stepLoss: event.stepLoss ?? saved?.stepLoss,
+                rollingLoss: event.rollingLoss ?? saved?.rollingLoss,
+                update: event.update ?? saved?.update,
                 totalUpdates: event.totalUpdates ?? saved?.totalUpdates,
                 parameterCount: event.parameterCount ?? saved?.parameterCount,
                 effectiveBatchSize: event.effectiveBatchSize ?? saved?.effectiveBatchSize,
@@ -31,14 +34,20 @@ final class FactoryProgressBuffer: @unchecked Sendable {
         }
         guard shouldSchedule else { return }
         Task {
-            try? await Task.sleep(for: .milliseconds(30))
-            let batch = lock.withLock {
-                let values = events
-                events.removeAll(keepingCapacity: true)
-                scheduled = false
-                return (values, measurements)
+            while true {
+                try? await Task.sleep(for: .milliseconds(30))
+                let batch: ([TrainingEvent], TrainingEvent?)? = lock.withLock {
+                    guard !events.isEmpty else {
+                        scheduled = false
+                        return nil
+                    }
+                    let values = events
+                    events.removeAll(keepingCapacity: true)
+                    return (values, measurements)
+                }
+                guard let batch else { break }
+                await deliver(batch.0, batch.1)
             }
-            await deliver(batch.0, batch.1)
         }
     }
 }

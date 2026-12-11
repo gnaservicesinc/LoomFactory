@@ -255,7 +255,7 @@ extension LoomProject {
                         meanGradientNorm: row["mean_gradient_norm"] as? Double, peakGradientNorm: row["peak_gradient_norm"] as? Double,
                         clippedUpdates: row["clipped_updates"] as? Int, optimizerUpdates: row["optimizer_updates"] as? Int,
                         gradientClipThreshold: row["gradient_clip_threshold"] as? Double,
-                        scalarLoss: map == .normal && settings?.modelArchitecture != NativeArchitecture.compactIdentifier
+                        scalarLoss: map == .normal && !TrainingRunFiles.isCompactIdentifier(settings?.modelArchitecture)
                             ? nil : (row["scalar_loss"] as? String).flatMap(NativeScalarLoss.init(rawValue:)) ?? settings?.scalarLoss)
                 }
                 let created = metadata?.createdAt ?? artifact?.createdAt ?? checkpoint?.modifiedAt ??
@@ -297,11 +297,12 @@ extension LoomProject {
                               settings: TrainingSettings, scalarLossOverride: NativeScalarLoss? = nil) throws -> (settings: TrainingSettings, resume: TrainingResume?) {
         guard start != .fresh else {
             var fresh = settings
-            if fresh.modelArchitecture == NativeArchitecture.compactIdentifier {
+            if fresh.isCompactArchitecture {
                 guard scalarLossOverride == nil || scalarLossOverride!.isCompactObjective else {
                     throw LoomError("Compact native models require their linear pixel and detail objective. Choose a residual model to use another objective.")
                 }
-                fresh.scalarLoss = scalarLossOverride ?? (settings.scalarLoss.isCompactObjective ? settings.scalarLoss : .linearDetailV1)
+                let defaultCompactLoss: NativeScalarLoss = fresh.modelArchitecture == NativeArchitecture.compactV2Identifier ? .sharpDetailV2 : .linearDetailV1
+                fresh.scalarLoss = scalarLossOverride ?? (settings.scalarLoss.isCompactObjective ? settings.scalarLoss : defaultCompactLoss)
             } else {
                 guard scalarLossOverride == nil || map != .normal else {
                     throw LoomError("Scalar training objectives apply to depth and roughness. Normal maps retain their angular objective.")
@@ -309,7 +310,11 @@ extension LoomProject {
                 guard !(scalarLossOverride?.isCompactObjective ?? false) else {
                     throw LoomError("The linear pixel and detail objective requires a fresh compact native model.")
                 }
-                if map != .normal { fresh.scalarLoss = scalarLossOverride ?? settings.scalarLoss }
+                if map != .normal {
+                    fresh.scalarLoss = scalarLossOverride ?? (settings.scalarLoss.isCompactObjective ? (map == .roughness ? .logitCrossEntropyV2 : .absoluteV1) : settings.scalarLoss)
+                } else if fresh.scalarLoss.isCompactObjective {
+                    fresh.scalarLoss = .absoluteV1
+                }
             }
             return (fresh, nil)
         }
@@ -324,7 +329,7 @@ extension LoomProject {
         guard let saved = TrainingRunFiles.settings(from: (source == .checkpoint ? descriptor["settings"] : descriptor["training"]) as? [String: Any] ?? [:], descriptor: descriptor) else {
             throw LoomError("This saved version has no readable native model settings.")
         }
-        if saved.modelArchitecture == NativeArchitecture.compactIdentifier {
+        if TrainingRunFiles.isCompactIdentifier(saved.modelArchitecture) {
             guard saved.scalarLoss.isCompactObjective,
                   scalarLossOverride == nil || scalarLossOverride!.isCompactObjective else {
                 throw LoomError("This compact model must continue with its saved linear pixel and detail objective.")
@@ -362,12 +367,28 @@ extension LoomProject {
 }
 
 enum TrainingRunFiles {
+    static func isCompactIdentifier(_ identifier: String?) -> Bool {
+        identifier == NativeArchitecture.compactIdentifier || identifier == NativeArchitecture.compactV2Identifier
+    }
+
     private final class Cache: @unchecked Sendable {
+        static let maxEntries = 512
         let lock = NSLock()
         var json: [String: (stamp: FileStamp, object: [String: Any])] = [:]
+        var jsonOrder: [String] = []
         var metadata: [String: (stamp: FileStamp, value: TrainingRunMetadata)] = [:]
+        var metadataOrder: [String] = []
     }
     private static let cache = Cache()
+
+    static func clearCache() {
+        cache.lock.lock()
+        cache.json.removeAll()
+        cache.jsonOrder.removeAll()
+        cache.metadata.removeAll()
+        cache.metadataOrder.removeAll()
+        cache.lock.unlock()
+    }
 
     static func cachedJSON(_ file: URL) throws -> [String: Any] {
         guard let before = FileStamp.lstat(file.path) else {
@@ -385,7 +406,14 @@ enum TrainingRunFiles {
         }
         if let after = FileStamp.lstat(file.path), after == before {
             cache.lock.lock()
+            if cache.json[file.path] == nil {
+                cache.jsonOrder.append(file.path)
+            }
             cache.json[file.path] = (before, object)
+            while cache.jsonOrder.count > Cache.maxEntries {
+                let evicted = cache.jsonOrder.removeFirst()
+                cache.json.removeValue(forKey: evicted)
+            }
             cache.lock.unlock()
         }
         return object
@@ -406,7 +434,14 @@ enum TrainingRunFiles {
         }
         if let after = FileStamp.lstat(file.path), after == before {
             cache.lock.lock()
+            if cache.metadata[file.path] == nil {
+                cache.metadataOrder.append(file.path)
+            }
             cache.metadata[file.path] = (before, value)
+            while cache.metadataOrder.count > Cache.maxEntries {
+                let evicted = cache.metadataOrder.removeFirst()
+                cache.metadata.removeValue(forKey: evicted)
+            }
             cache.lock.unlock()
         }
         return value
@@ -546,7 +581,15 @@ enum TrainingRunFiles {
             guard let value = values[key] else { return true }
             return value as? Int == blocks
         }) else { return nil }
-        let aliases = ["width": "modelWidth", "blocks": "modelBlocks", "lr_schedule": "learningRateSchedule", "minimum_lr_ratio": "minimumLearningRateRatio", "image_cache_limit_mb": "imageCacheLimitMB"]
+        let aliases = [
+            "width": "modelWidth",
+            "blocks": "modelBlocks",
+            "lr_schedule": "learningRateSchedule",
+            "minimum_lr_ratio": "minimumLearningRateRatio",
+            "image_cache_limit_mb": "imageCacheLimitMB",
+            "use_ema": "useEMA",
+            "export_ema_weights": "exportEMAWeights"
+        ]
         var converted: [String: Any] = [:]
         for (key, value) in values {
             let parts = key.split(separator: "_")
@@ -560,7 +603,7 @@ enum TrainingRunFiles {
         if converted["device"] as? String == "metal" { converted["device"] = TrainingDevice.metal.rawValue }
         guard let data = try? JSONSerialization.data(withJSONObject: converted),
               let settings = try? JSONDecoder().decode(TrainingSettings.self, from: data),
-              identity != NativeArchitecture.compactIdentifier
+              !isCompactIdentifier(identity)
                 || (blocks == 1 && size % 8 == 0 && settings.scalarLoss.isCompactObjective) else { return nil }
         return settings
     }
@@ -587,9 +630,16 @@ enum TrainingRunFiles {
             }
         } else if architecture.isCompact {
             let expected = architecture.descriptor
-            for key in ["input", "output", "input_channels", "output_channels", "normal_convention",
+            var requiredKeys = ["input", "output", "input_channels", "output_channels", "normal_convention",
                         "head_activation", "padding", "scale_channels", "blocks_per_stage", "stage_count",
-                        "upsampling", "grid_multiple", "minimum_grid_size", "normal_output_transform", "lora_scope"] {
+                        "upsampling", "grid_multiple", "minimum_grid_size", "normal_output_transform", "lora_scope"]
+            if architecture.isCompactV2 {
+                requiredKeys.append(contentsOf: [
+                    "stage_blocks", "middle_blocks", "middle_dilations",
+                    "local_attention_kernels", "stem_skip", "context_halo"
+                ])
+            }
+            for key in requiredKeys {
                 guard let actual = configuration[key], let value = expected[key],
                       NSDictionary(dictionary: [key: actual]).isEqual(to: [key: value]) else {
                     throw LoomError("The saved compact model's \(key) contract is inconsistent.")

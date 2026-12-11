@@ -188,8 +188,13 @@ private func run() throws {
     let updates = args.predictOnly ? 0 : try args.integer("updates", 3, range: 1...100_000)
     let seed = try args.integer("seed", 42, range: 0...Int(Int32.max))
     let map = args.values["map"] ?? "depth"
-    guard let scalarLoss = NativeScalarLoss(rawValue: args.values["scalar-loss"] ?? (args.values["architecture"] == NativeArchitecture.compactIdentifier ? NativeScalarLoss.linearDetailV1.rawValue : NativeScalarLoss.absoluteV1.rawValue)) else {
-        throw NativeTrainingError.invalid("Choose --scalar-loss absolute-v1, logit-cross-entropy-v2 native-detail-v3 or linear-detail-v1 to match the recorded training objective.")
+    let defaultLoss: String = switch args.values["architecture"] {
+    case NativeArchitecture.compactV2Identifier: NativeScalarLoss.sharpDetailV2.rawValue
+    case NativeArchitecture.compactIdentifier: NativeScalarLoss.linearDetailV1.rawValue
+    default: NativeScalarLoss.absoluteV1.rawValue
+    }
+    guard let scalarLoss = NativeScalarLoss(rawValue: args.values["scalar-loss"] ?? defaultLoss) else {
+        throw NativeTrainingError.invalid("Choose --scalar-loss absolute-v1, logit-cross-entropy-v2, native-detail-v3, linear-detail-v1, squared-structure-v1, or sharp-detail-v2 to match the recorded training objective.")
     }
     guard let rate = Double(args.values["learning-rate"] ?? "0.001"), rate.isFinite, rate > 0, rate <= 1 else { throw NativeTrainingError.invalid("Invalid probe learning rate") }
     let cancellation = NativeCancellation()
@@ -308,32 +313,47 @@ private func run() throws {
         }
         emit(["event": "prepared", "decode_seconds": report["decode_seconds"]!, "crop_seconds": report["crop_seconds"]!,
               "initialization_seconds": report["initialization_seconds"]!, "gpu": session.deviceName, "memory": memory()])
+        let useFusedStep = args.values["gradients-out"] == nil
         for index in 0..<updates {
             let update = index + 1
             try cancellation.check()
             let trainStart = ProcessInfo.processInfo.systemUptime
-            let loss = try session.train(input: input, target: target, batchSize: 1, height: size, width: size)
-            let trainEnd = ProcessInfo.processInfo.systemUptime
-            let trainingExecution = session.lastExecutionMeasurements.map(executionJSON)
+            let loss: Double
+            let norm: Double
+            let trainEnd: Double
+            let trainingExecution: [String: Double]?
+            let optimizerExecution: [String: Double]?
             var gradientParameters: [[String: Any]] = []
-            if update == 1, let path = args.values["gradients-out"] {
-                let gradients = try session.accumulatedGradients()
-                try NativeWeights.write(gradients, to: URL(fileURLWithPath: path))
-                for name in gradients.keys.sorted() {
-                    let values = gradients[name]!.values
-                    gradientParameters.append(["name": name, "norm": sqrt(values.reduce(0.0) { $0 + Double($1) * Double($1) }),
-                                               "minimum": values.min()!, "maximum": values.max()!])
+            if useFusedStep {
+                let result = try session.trainStep(input: input, target: target, batchSize: 1, height: size, width: size, learningRate: rate)
+                loss = result.loss; norm = result.gradientNorm
+                trainEnd = ProcessInfo.processInfo.systemUptime
+                trainingExecution = session.lastExecutionMeasurements.map(executionJSON)
+                optimizerExecution = nil
+            } else {
+                loss = try session.train(input: input, target: target, batchSize: 1, height: size, width: size)
+                trainEnd = ProcessInfo.processInfo.systemUptime
+                trainingExecution = session.lastExecutionMeasurements.map(executionJSON)
+                if update == 1, let path = args.values["gradients-out"] {
+                    let gradients = try session.accumulatedGradients()
+                    try NativeWeights.write(gradients, to: URL(fileURLWithPath: path))
+                    for name in gradients.keys.sorted() {
+                        let values = gradients[name]!.values
+                        gradientParameters.append(["name": name, "norm": sqrt(values.reduce(0.0) { $0 + Double($1) * Double($1) }),
+                                                   "minimum": values.min()!, "maximum": values.max()!])
+                    }
                 }
+                norm = try session.applyGradients(learningRate: rate)
+                optimizerExecution = session.lastExecutionMeasurements.map(executionJSON)
             }
-            let norm = try session.applyGradients(learningRate: rate)
             let end = ProcessInfo.processInfo.systemUptime
-            let optimizerExecution = session.lastExecutionMeasurements.map(executionJSON)
             var result: [String: Any] = ["event": "update", "update": update, "loss": loss, "gradient_norm": norm,
-                "forward_backward_seconds": trainEnd - trainStart, "optimizer_seconds": end - trainEnd,
-                "total_step_seconds": end - trainStart, "includes_first_graph_compile": update == 1, "memory": memory()]
+                "forward_backward_seconds": trainEnd - trainStart, "optimizer_seconds": useFusedStep ? 0.0 : end - trainEnd,
+                "total_step_seconds": end - trainStart, "fused_step": useFusedStep,
+                "includes_first_graph_compile": update == 1, "memory": memory()]
             if !gradientParameters.isEmpty { result["gradient_parameters"] = gradientParameters }
             result["training_execution"] = trainingExecution
-            result["optimizer_execution"] = optimizerExecution
+            if let optimizerExecution { result["optimizer_execution"] = optimizerExecution }
             stepRecords.append(result); emit(result)
         }
         try cancellation.check()

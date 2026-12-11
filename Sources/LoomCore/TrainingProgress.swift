@@ -53,6 +53,11 @@ public struct TrainingProgress: Codable, Sendable, Equatable {
     public var priorSteps: Int?
     public var priorImages: Int?
     public var priorElapsedSeconds: Double?
+    public var stepLoss: Double?
+    public var rollingLoss: Double?
+    public var latestGradientNorm: Double?
+    public var lastGpuSeconds: Double?
+    public var lastWaitSeconds: Double?
 
     public init(stage: TrainingStage = .checkingSources, currentImage: String? = nil,
                 epoch: Int = 0, totalEpochs: Int = 0, imageIndex: Int = 0, imagesPerEpoch: Int = 0,
@@ -64,7 +69,8 @@ public struct TrainingProgress: Codable, Sendable, Equatable {
                 stageElapsedSeconds: Double = 0, estimatesIncludeValidation: Bool = false,
                 estimatesIncludeCheckpointing: Bool = false, currentWorkRemainingSeconds: Double? = nil,
                 priorEpochs: Int? = nil, priorSteps: Int? = nil, priorImages: Int? = nil,
-                priorElapsedSeconds: Double? = nil) {
+                priorElapsedSeconds: Double? = nil, stepLoss: Double? = nil, rollingLoss: Double? = nil,
+                latestGradientNorm: Double? = nil, lastGpuSeconds: Double? = nil, lastWaitSeconds: Double? = nil) {
         self.stage = stage; self.currentImage = currentImage
         self.epoch = epoch; self.totalEpochs = totalEpochs
         self.imageIndex = imageIndex; self.imagesPerEpoch = imagesPerEpoch
@@ -80,6 +86,9 @@ public struct TrainingProgress: Codable, Sendable, Equatable {
         self.currentWorkRemainingSeconds = currentWorkRemainingSeconds
         self.priorEpochs = priorEpochs; self.priorSteps = priorSteps; self.priorImages = priorImages
         self.priorElapsedSeconds = priorElapsedSeconds
+        self.stepLoss = stepLoss; self.rollingLoss = rollingLoss
+        self.latestGradientNorm = latestGradientNorm
+        self.lastGpuSeconds = lastGpuSeconds; self.lastWaitSeconds = lastWaitSeconds
     }
 }
 
@@ -111,6 +120,11 @@ struct TrainingProgressTracker {
     private var validCycleCount = 0
     private var validationDurations: [Double] = []
     private var checkpointDurations: [Double] = []
+    private var stepLosses: [Double] = []
+    private var lastStepLoss: Double?
+    private var latestGradientNorm: Double?
+    private var lastGpuSeconds: Double?
+    private var lastWaitSeconds: Double?
     private var validatedEpochs: Set<Int> = []
     private var checkpointedEpochs: Set<Int> = []
     private var checkpointActive = false
@@ -192,12 +206,21 @@ struct TrainingProgressTracker {
     }
 
     mutating func completeStep(stepInEpoch: Int, completedSteps: Int, completedImages: Int,
-                               cycleSeconds: Double, now: Double) {
+                               cycleSeconds: Double, now: Double,
+                               stepLoss: Double? = nil, gradientNorm: Double? = nil,
+                               gpuSeconds: Double? = nil, waitSeconds: Double? = nil) {
         _ = clock(now)
         cycleActive = false
         self.stepInEpoch = min(stepsPerEpoch, max(self.stepInEpoch, max(0, stepInEpoch)))
         self.completedSteps = min(totalSteps, max(self.completedSteps, max(0, completedSteps)))
         self.completedImages = max(self.completedImages, max(0, completedImages))
+        if let stepLoss, stepLoss.isFinite {
+            lastStepLoss = stepLoss
+            append(stepLoss, to: &stepLosses)
+        }
+        if let gradientNorm, gradientNorm.isFinite { latestGradientNorm = gradientNorm }
+        if let gpuSeconds, gpuSeconds.isFinite, gpuSeconds >= 0 { lastGpuSeconds = gpuSeconds }
+        if let waitSeconds, waitSeconds.isFinite, waitSeconds >= 0 { lastWaitSeconds = waitSeconds }
         guard cycleSeconds.isFinite, cycleSeconds >= 0 else { return }
         lastCycleSeconds = cycleSeconds
         validCycleCount += 1
@@ -308,7 +331,10 @@ struct TrainingProgressTracker {
             currentWorkRemainingSeconds: finite(currentWorkRemaining),
             priorEpochs: priorEpochs > 0 ? priorEpochs : nil, priorSteps: priorSteps > 0 ? priorSteps : nil,
             priorImages: priorImages > 0 ? priorImages : nil,
-            priorElapsedSeconds: priorElapsedSeconds > 0 ? priorElapsedSeconds : nil)
+            priorElapsedSeconds: priorElapsedSeconds > 0 ? priorElapsedSeconds : nil,
+            stepLoss: lastStepLoss, rollingLoss: mean(stepLosses),
+            latestGradientNorm: latestGradientNorm,
+            lastGpuSeconds: lastGpuSeconds, lastWaitSeconds: lastWaitSeconds)
     }
 
     private func checkpointScheduled(_ epoch: Int) -> Bool {

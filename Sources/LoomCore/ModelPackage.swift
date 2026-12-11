@@ -68,7 +68,8 @@ extension LoomProject {
             }
             if categories.contains(where: { category in
                 (category["models"] as? [[String: Any]])?.contains {
-                    $0["architecture"] as? String == NativeArchitecture.compactIdentifier
+                    let architecture = $0["architecture"] as? String
+                    return architecture == NativeArchitecture.compactIdentifier || architecture == NativeArchitecture.compactV2Identifier
                 } == true
             }) {
                 let licenses = stage.appendingPathComponent("licenses", isDirectory: true)

@@ -76,7 +76,7 @@ enum CheckpointCleanup {
         // before removing any recovery point. Never fall back to an older checkpoint.
         var protected = try referencedFiles(latest, directory: directory)
         let model = try TrainingRunFiles.descriptor(at: directory, source: .model)
-        for key in ["weights_path", "coreml_path", "optimizer_path", "best_weights_path"] {
+        for key in ["weights_path", "coreml_path", "optimizer_path", "best_weights_path", "ema_weights_path"] {
             if let path = model[key] as? String {
                 let file = directory.appendingPathComponent(path).standardizedFileURL
                 if key == "coreml_path", (try file.resourceValues(forKeys: [.isDirectoryKey])).isDirectory == true {
@@ -124,7 +124,7 @@ enum CheckpointCleanup {
             history[id] = metadata
             // Already removed files are allowed so an interrupted cleanup can retry.
             // Only conventional checkpoint tensor names are eligible for deletion.
-            for key in ["weights_path", "optimizer_path", "best_weights_path"] {
+            for key in ["weights_path", "optimizer_path", "best_weights_path", "ema_weights_path"] {
                 guard let path = descriptor[key] as? String else { continue }
                 guard isCheckpointTensor(path) else {
                     throw LoomError("A checkpoint references an unexpected tensor file; no checkpoints were removed.")
@@ -142,7 +142,8 @@ enum CheckpointCleanup {
         var compactedLogSavedBytes: Int64 = 0
         if logExists {
             let logFile = try TrainingRunFiles.containedFile("training.log", directory: directory)
-            if let compacted = try TrainingLogCompactor.compactedData(for: logFile, preservingCompletedSteps: latest["updates"] as? Int) {
+            let preservingSteps = (latest["updates"] as? Int).map { $0 + (latest["prior_updates"] as? Int ?? 0) }
+            if let compacted = try TrainingLogCompactor.compactedData(for: logFile, preservingCompletedSteps: preservingSteps) {
                 compactedLogURL = logFile
                 compactedLogData = compacted.data
                 compactedLogSavedBytes = compacted.savedBytes
@@ -172,7 +173,7 @@ enum CheckpointCleanup {
     private static func referencedFiles(_ descriptor: [String: Any], directory: URL) throws -> Set<URL> {
         guard descriptor["weights_path"] as? String != nil else { throw LoomError("The latest checkpoint has no saved weights.") }
         var result: Set<URL> = []
-        for prefix in ["weights", "optimizer", "best_weights"] {
+        for prefix in ["weights", "optimizer", "best_weights", "ema_weights"] {
             guard let path = descriptor[prefix + "_path"] as? String else {
                 guard descriptor[prefix + "_sha256"] == nil else { throw LoomError("The latest checkpoint is missing a tensor path.") }
                 continue
@@ -188,8 +189,8 @@ enum CheckpointCleanup {
 
     private static func isCheckpointTensor(_ path: String) -> Bool {
         guard !path.contains("/"), !path.contains("\\"), path.hasSuffix(".safetensors") else { return false }
-        return ["checkpoint.safetensors", "optimizer.safetensors", "best.safetensors"].contains(path)
-            || ["checkpoint-", "optimizer-", "best-"].contains { path.hasPrefix($0) }
+        return ["checkpoint.safetensors", "optimizer.safetensors", "best.safetensors", "ema.safetensors"].contains(path)
+            || ["checkpoint-", "optimizer-", "best-", "ema-"].contains { path.hasPrefix($0) }
     }
 
     static func summary(_ plans: [Plan]) -> CheckpointCleanupSummary {
@@ -238,6 +239,8 @@ enum CheckpointCleanup {
         } catch {
             throw LoomError("Checkpoint cleanup stopped after removing \(removed) files: \(error.localizedDescription). The retained checkpoint and exported model were preserved; run cleanup again to finish.")
         }
+        TrainingRunFiles.clearCache()
+        ManagedArtifactFiles.clearCache()
         return summary(plans)
     }
 }

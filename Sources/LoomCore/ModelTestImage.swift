@@ -35,6 +35,7 @@ enum ModelTestImage {
     /// Returns NCHW values. Tile inputs are exact copies of the original native
     /// pixels; the feather affects predictions only, never the diffuse image.
     static func predict(image: NativeImage, plan: ModelTestTilePlan, map: MapRole,
+                        rawLinear: Bool = false,
                         cancellation: NativeCancellation, progress: @escaping @Sendable (TrainingEvent) -> Void,
                         predictor: ModelTestWorker.Predictor) throws -> [Float] {
         let channels = map == .normal ? 3 : 1, count = image.width * image.height
@@ -58,7 +59,7 @@ enum ModelTestImage {
                 }
                 let prediction = try predictor(input, tile.height, tile.width)
                 guard prediction.count == tileCount * channels,
-                      prediction.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 1 }) else {
+                      prediction.allSatisfy({ $0.isFinite && (rawLinear || ($0 >= 0 && $0 <= 1)) }) else {
                     throw LoomError("The saved model produced invalid native output pixels.")
                 }
                 try cancellation.check()
@@ -87,7 +88,7 @@ enum ModelTestImage {
             if pixel % 65536 == 0 { try cancellation.check() }
             guard weights[pixel] > 0 else { throw LoomError("The test output has an uncovered native pixel.") }
             for channel in 0..<channels { sums[channel * count + pixel] /= weights[pixel] }
-            if map == .normal {
+            if map == .normal && !rawLinear {
                 let x = sums[pixel] * 2 - 1, y = sums[count + pixel] * 2 - 1, z = sums[2 * count + pixel] * 2 - 1
                 let length = max(sqrt(x * x + y * y + z * z), 1e-6)
                 sums[pixel] = x / length * 0.5 + 0.5

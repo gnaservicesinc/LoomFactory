@@ -15,6 +15,7 @@ struct ModelTestContextPlan {
     let tiles: [Tile]
 
     static func halo(for architecture: NativeArchitecture) throws -> (Int, Int) {
+        if architecture.isCompactV2 { return (144, 8) }
         guard !architecture.isCompact else { throw LoomError("Compact attention requires the complete native field.") }
         // Pyramid's longest path: 3x3 input, two stride-2 encoders, 2*blocks
         // quarter-scale convolutions, two nearest/3x3 decoders, 3x3 output.
@@ -55,6 +56,7 @@ extension ModelTestImage {
     /// beyond the original image are reflected in the temporary model input;
     /// no file is padded, resized, blurred or normalized.
     static func predictContext(image: NativeImage, plan: ModelTestContextPlan, map: MapRole,
+                               rawLinear: Bool = false,
                                cancellation: NativeCancellation, progress: @escaping @Sendable (TrainingEvent) -> Void,
                                predictor: ModelTestWorker.Predictor) throws -> [Float] {
         let count = image.width * image.height, channels = map == .normal ? 3 : 1
@@ -78,7 +80,7 @@ extension ModelTestImage {
                 }
                 let prediction = try predictor(input, h, w)
                 guard prediction.count == n * channels,
-                      prediction.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 1 }) else {
+                      prediction.allSatisfy({ $0.isFinite && (rawLinear || ($0 >= 0 && $0 <= 1)) }) else {
                     throw LoomError("The saved model produced invalid native output pixels.")
                 }
                 for y in 0..<tile.height {
@@ -91,7 +93,7 @@ extension ModelTestImage {
                 }
             }
         }
-        if map == .normal {
+        if map == .normal && !rawLinear {
             for i in 0..<count {
                 if i % 65536 == 0 { try cancellation.check() }
                 let x = output[i]*2-1, y = output[count+i]*2-1, z = output[2*count+i]*2-1

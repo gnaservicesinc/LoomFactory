@@ -101,7 +101,7 @@ final class QueueStatus: @unchecked Sendable {
         if let value = event.loss { values["loss"] = value }
         if let value = event.epoch { values["epoch"] = value }
         update(values)
-        if ["start_selection", "epoch", "checkpoint", "checkpoint_saved", "warning", "completed"].contains(event.type) {
+        if ["start_selection", "epoch_completed", "checkpoint", "checkpoint_saved", "warning", "completed"].contains(event.type) {
             print("\(event.type): \(event.message)")
             fflush(stdout)
         }
@@ -298,7 +298,7 @@ func writeJSON(_ value: Any, _ url: URL) throws {
             "jobs_total": config.jobs.count, "jobs_finished": 0])
         for (index, job) in config.jobs.enumerated() {
             if Date() >= deadline || FileManager.default.fileExists(atPath: stopURL.path) { break }
-            let began = Date()
+            let began = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970))
             let until = min(deadline, began.addingTimeInterval(job.seconds))
             let start: TrainingStart
             if let parent = job.parentRunID {
@@ -323,15 +323,17 @@ func writeJSON(_ value: Any, _ url: URL) throws {
                 }
             }
             var result: [String: Any] = ["id": job.id, "category": job.category, "map": job.map.rawValue]
+            var completedArtifactID: String?
             do {
                 let artifact = try await lease.withLease {
                     try await project.trainMap(datasetID: job.datasetID, map: job.map, settings: job.settings,
                         start: start,
                         runLabel: "Overnight quality · \(job.category) · \(job.map.displayName)",
-                        scalarLossOverride: job.map != .normal || job.settings.modelArchitecture == NativeArchitecture.compactIdentifier ? job.settings.scalarLoss : nil,
+                        scalarLossOverride: job.map != .normal || [NativeArchitecture.compactIdentifier, NativeArchitecture.compactV2Identifier].contains(job.settings.modelArchitecture) ? job.settings.scalarLoss : nil,
                         progress: { status.event($0) })
                 }
                 result["status"] = "completed"; result["run_id"] = artifact.id
+                completedArtifactID = artifact.id
             } catch {
                 result["status"] = error is TrainingSavedStop ? "saved_stopped" : "failed"
                 if !(error is TrainingSavedStop) { result["error"] = String(describing: error) }
@@ -357,9 +359,10 @@ func writeJSON(_ value: Any, _ url: URL) throws {
                         throw LoomError(message)
                     }
                 }
-                var reviewRunID = checkpoint.runID
-                var reviewSource = TrainingWeightSource.checkpoint
-                if Date() < deadline {
+                var reviewRunID = completedArtifactID ?? checkpoint.runID
+                var reviewSource: TrainingWeightSource = completedArtifactID != nil ? .model : .checkpoint
+                let failedJob = (result["status"] as? String) == "failed"
+                if completedArtifactID == nil && !failedJob && Date() < deadline {
                     do {
                         let exported = try await lease.withLease {
                             try await project.exportCheckpointModelVersion(runID: checkpoint.runID,
@@ -370,7 +373,7 @@ func writeJSON(_ value: Any, _ url: URL) throws {
                         reviewRunID = exported.id; reviewSource = .model
                     } catch { result["export_error"] = String(describing: error) }
                 }
-                if let input = job.evaluationInput, Date() < deadline, result["export_error"] == nil {
+                if !failedJob, let input = job.evaluationInput, Date() < deadline, result["export_error"] == nil {
                     do {
                         let test = try await lease.withLease {
                             try await project.testModel(datasetID: job.datasetID, map: job.map, runID: reviewRunID,

@@ -58,7 +58,13 @@ extension LoomProject {
                 removed.append(folder.lastPathComponent)
             } catch { failure = error; break }
         }
-        if let failure { throw failure }
+        if let failure {
+            TrainingRunFiles.clearCache()
+            ManagedArtifactFiles.clearCache()
+            throw failure
+        }
+        TrainingRunFiles.clearCache()
+        ManagedArtifactFiles.clearCache()
         return TrainingRunDeletion(runIDs: removed, trashURLs: trash)
     }
 

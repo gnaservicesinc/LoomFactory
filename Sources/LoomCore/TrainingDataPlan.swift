@@ -32,6 +32,8 @@ public struct TrainingDataPlan: Sendable {
     public var unavailableMaterialCount: Int { sourceMaterialCount - trainingMaterialCount - validationMaterialCount }
     public let batchesPerEpoch: Int
     public let totalBatches: Int
+    public let epochTrainingVisits: Int
+    public let epochValidationVisits: Int
     public let trainingSampleVisits: Int
     public let validationSampleVisits: Int
     public let optimizerStepsPerEpoch: Int
@@ -42,6 +44,12 @@ public struct TrainingDataPlan: Sendable {
     /// Actual whole-material holdouts selected by this plan. Review tools use
     /// these paths rather than independently reconstructing the split.
     public var validationInputs: [URL] { validation.map { $0.input.url } }
+
+    static func visitsPerEpoch(for pair: TrainingPair, imageSize: Int, highResMultiplier: Int) -> Int {
+        guard highResMultiplier > 1,
+              pair.input.width > imageSize || pair.input.height > imageSize else { return 1 }
+        return highResMultiplier
+    }
 
     init(pairs: [TrainingPair], settings: TrainingSettings, sourceFolder: URL,
          sourceImages: [SourceImage]? = nil, eligiblePairs: [TrainingPair]? = nil) {
@@ -70,12 +78,16 @@ public struct TrainingDataPlan: Sendable {
         training = pairs.filter { !heldOut.contains($0.input.url.deletingLastPathComponent().standardizedFileURL) }
         trainingPairCount = training.count; validationPairCount = validation.count
         validationMaterialCount = heldOut.count; trainingMaterialCount = groups.count - heldOut.count
-        batchesPerEpoch = settings.batchesPerEpoch(pairCount: training.count)
-        optimizerStepsPerEpoch = settings.optimizerStepsPerEpoch(pairCount: training.count)
+        let trainVisits = training.reduce(0) { $0 + Self.visitsPerEpoch(for: $1, imageSize: settings.imageSize, highResMultiplier: settings.cropsPerHighResImage) }
+        let valVisits = validation.reduce(0) { $0 + Self.visitsPerEpoch(for: $1, imageSize: settings.imageSize, highResMultiplier: settings.validationCropsPerImage) }
+        epochTrainingVisits = trainVisits
+        epochValidationVisits = valVisits
+        batchesPerEpoch = settings.batchesPerEpoch(pairCount: trainVisits)
+        optimizerStepsPerEpoch = settings.optimizerStepsPerEpoch(pairCount: trainVisits)
         totalBatches = plannedVisits(batchesPerEpoch, epochs: settings.epochs)
         totalOptimizerUpdates = plannedVisits(optimizerStepsPerEpoch, epochs: settings.epochs)
-        trainingSampleVisits = plannedVisits(training.count, epochs: settings.epochs)
-        validationSampleVisits = plannedVisits(validation.count, epochs: settings.epochs)
+        trainingSampleVisits = plannedVisits(trainVisits, epochs: settings.epochs)
+        validationSampleVisits = plannedVisits(valVisits, epochs: settings.epochs)
 
         func resolutionKey(_ image: SourceImage) -> String { "\(image.width)x\(image.height)" }
         let sourceGrids = Dictionary(grouping: uniqueSources, by: resolutionKey)

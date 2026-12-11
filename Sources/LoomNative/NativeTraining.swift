@@ -8,9 +8,10 @@ import MetalPerformanceShadersGraph
 public final class NativeCancellation: @unchecked Sendable {
     private let lock = NSLock()
     private var requested = false
-    public init() {}
+    private let parent: NativeCancellation?
+    public init(parent: NativeCancellation? = nil) { self.parent = parent }
     public func cancel() { lock.withLock { requested = true } }
-    public var isCancelled: Bool { lock.withLock { requested } }
+    public var isCancelled: Bool { lock.withLock { requested } || (parent?.isCancelled ?? false) }
     public func check() throws { if isCancelled { throw CancellationError() } }
 }
 
@@ -55,6 +56,52 @@ private final class NativeGraphStorage {
     func beginOperation() { feedBufferAllocationCount = 0 }
 }
 
+extension MPSGraph {
+    func trainingObjective(logits: MPSGraphTensor, prediction: MPSGraphTensor, target: MPSGraphTensor,
+                           architecture: NativeArchitecture, scalarLoss: NativeScalarLoss) -> MPSGraphTensor {
+        if architecture.isCompact {
+            switch scalarLoss {
+            case .squaredStructureV1:
+                return squaredStructureLoss(prediction: prediction, target: target)
+            case .sharpDetailV2:
+                return sharpDetailLoss(prediction: prediction, target: target, mapKind: architecture.mapKind)
+            default:
+                return linearDetailLoss(prediction: prediction, target: target)
+            }
+        } else if architecture.mapKind == "normal" || scalarLoss == .absoluteV1 {
+            return materialLoss(prediction: prediction, target: target, mapKind: architecture.mapKind)
+        } else {
+            let level = scalarLogitCrossEntropy(logits: logits, target: target)
+            return scalarLoss == .nativeDetailV3
+                ? addition(level, scaled(nativeDetailLoss(prediction: prediction, target: target), 2), name: nil)
+                : level
+        }
+    }
+}
+
+private final class NativeEvaluationGraph {
+    let graph = MPSGraph()
+    let storage = NativeGraphStorage()
+    let input: MPSGraphTensor
+    let target: MPSGraphTensor
+    let prediction: MPSGraphTensor
+    let loss: MPSGraphTensor
+    var parameters: [String: MPSGraphTensor] = [:]
+    init(shape: NativeBatchShape, architecture: NativeArchitecture, shapes: [String: [Int]],
+         adapter: NativeAdapterConfiguration?, channelsLast: Bool, scalarLoss: NativeScalarLoss) {
+        input = graph.placeholder(shape: [shape.batch, 3, shape.height, shape.width].map(NSNumber.init(value:)), dataType: .float32, name: "rgb")
+        target = graph.placeholder(shape: [shape.batch, architecture.outputChannels, shape.height, shape.width].map(NSNumber.init(value:)), dataType: .float32, name: "target")
+        for name in shapes.keys.sorted() {
+            parameters[name] = graph.placeholder(shape: shapes[name]!.map(NSNumber.init(value:)), dataType: .float32, name: name)
+        }
+        let logits = graph.materialLogits(input: input, architecture: architecture, parameters: parameters,
+            adapter: adapter, channelsLast: channelsLast)
+        prediction = graph.materialPrediction(logits: logits, architecture: architecture)
+        loss = graph.trainingObjective(logits: logits, prediction: prediction, target: target,
+            architecture: architecture, scalarLoss: scalarLoss)
+    }
+}
+
 private final class NativeBatchGraph {
     let graph = MPSGraph()
     let storage = NativeGraphStorage()
@@ -78,18 +125,8 @@ private final class NativeBatchGraph {
         let logits = graph.materialLogits(input: input, architecture: architecture, parameters: parameters,
             adapter: adapter, channelsLast: channelsLast)
         prediction = graph.materialPrediction(logits: logits, architecture: architecture)
-        if architecture.isCompact {
-            loss = scalarLoss == .squaredStructureV1
-                ? graph.squaredStructureLoss(prediction: prediction, target: target)
-                : graph.linearDetailLoss(prediction: prediction, target: target)
-        } else if architecture.mapKind == "normal" || scalarLoss == .absoluteV1 {
-            loss = graph.materialLoss(prediction: prediction, target: target, mapKind: architecture.mapKind)
-        } else {
-            let level = graph.scalarLogitCrossEntropy(logits: logits, target: target)
-            loss = scalarLoss == .nativeDetailV3
-                ? graph.addition(level, graph.scaled(graph.nativeDetailLoss(prediction: prediction, target: target), 2), name: nil)
-                : level
-        }
+        loss = graph.trainingObjective(logits: logits, prediction: prediction, target: target,
+            architecture: architecture, scalarLoss: scalarLoss)
         let weightedLoss = graph.multiplication(loss, weight, name: nil)
         let names = trainable.sorted()
         let gradients = graph.gradients(of: weightedLoss, with: names.map { parameters[$0]! }, name: nil)
@@ -100,6 +137,85 @@ private final class NativeBatchGraph {
         }
     }
     var trainingTargets: [MPSGraphTensor] { [loss] + accumulated.keys.sorted().compactMap { accumulated[$0] } }
+}
+
+/// Fused forward + loss + autodiff + optimizer (+ optional EMA) graph for
+/// single-batch updates (`gradientAccumulation == 1`). Eliminates intermediate
+/// gradient materialization and saves ~10.4 GB wired Metal RAM on 1K Compact NAF.
+private final class NativeFusedStepGraph {
+    let graph = MPSGraph()
+    let storage = NativeGraphStorage()
+    let input: MPSGraphTensor
+    let target: MPSGraphTensor
+    let rate: MPSGraphTensor
+    let firstCorrection: MPSGraphTensor
+    let secondCorrection: MPSGraphTensor
+    let clipThreshold: MPSGraphTensor?
+    let emaDecayRate: MPSGraphTensor?
+    let loss: MPSGraphTensor
+    let norm: MPSGraphTensor
+    let valid: MPSGraphTensor
+    var parameters: [String: MPSGraphTensor] = [:]
+    var first: [String: MPSGraphTensor] = [:]
+    var second: [String: MPSGraphTensor] = [:]
+    var ema: [String: MPSGraphTensor] = [:]
+    var updated: [String: MPSGraphTensor] = [:]
+    var updatedFirst: [String: MPSGraphTensor] = [:]
+    var updatedSecond: [String: MPSGraphTensor] = [:]
+    var updatedEMA: [String: MPSGraphTensor] = [:]
+
+    init(shape: NativeBatchShape, architecture: NativeArchitecture, shapes: [String: [Int]],
+         trainable: Set<String>, adapter: NativeAdapterConfiguration?, channelsLast: Bool,
+         options: NativeTrainingOptions) {
+        input = graph.placeholder(shape: [shape.batch, 3, shape.height, shape.width].map(NSNumber.init(value:)), dataType: .float32, name: "rgb")
+        target = graph.placeholder(shape: [shape.batch, architecture.outputChannels, shape.height, shape.width].map(NSNumber.init(value:)), dataType: .float32, name: "target")
+        rate = graph.placeholder(shape: [], dataType: .float32, name: "learning_rate")
+        firstCorrection = graph.placeholder(shape: [], dataType: .float32, name: "bias_correction_1")
+        secondCorrection = graph.placeholder(shape: [], dataType: .float32, name: "bias_correction_2")
+        clipThreshold = options.isClippingDisabled ? nil : graph.placeholder(shape: [], dataType: .float32, name: "gradient_clip_threshold")
+        emaDecayRate = options.emaDecay > 0 ? graph.placeholder(shape: [], dataType: .float32, name: "ema_decay") : nil
+
+        for name in shapes.keys.sorted() {
+            parameters[name] = graph.placeholder(shape: shapes[name]!.map(NSNumber.init(value:)), dataType: .float32, name: name)
+        }
+        let trainableNames = trainable.sorted()
+        for name in trainableNames {
+            let tensorShape = shapes[name]!.map(NSNumber.init(value:))
+            first[name] = graph.placeholder(shape: tensorShape, dataType: .float32, name: "first." + name)
+            second[name] = graph.placeholder(shape: tensorShape, dataType: .float32, name: "second." + name)
+            if options.emaDecay > 0 {
+                ema[name] = graph.placeholder(shape: tensorShape, dataType: .float32, name: "ema." + name)
+            }
+        }
+
+        let logits = graph.materialLogits(input: input, architecture: architecture, parameters: parameters,
+            adapter: adapter, channelsLast: channelsLast)
+        let prediction = graph.materialPrediction(logits: logits, architecture: architecture)
+        loss = graph.trainingObjective(logits: logits, prediction: prediction, target: target,
+            architecture: architecture, scalarLoss: options.scalarLoss)
+
+        let paramPlaceholders = parameters
+        let rawGrads = graph.gradients(of: loss, with: trainableNames.map { paramPlaceholders[$0]! }, name: nil)
+        var gradsByName: [String: MPSGraphTensor] = [:]
+        for name in trainableNames { gradsByName[name] = rawGrads[paramPlaceholders[name]!]! }
+
+        let optOutputs = graph.buildOptimizerSubgraph(
+            sortedNames: trainableNames, parameters: parameters, gradients: gradsByName,
+            first: first, second: second, ema: ema,
+            rate: rate, firstCorrection: firstCorrection, secondCorrection: secondCorrection,
+            clipThreshold: clipThreshold, emaDecayRate: emaDecayRate, options: options)
+        norm = optOutputs.norm; valid = optOutputs.valid
+        updated = optOutputs.updated; updatedFirst = optOutputs.updatedFirst
+        updatedSecond = optOutputs.updatedSecond; updatedEMA = optOutputs.updatedEMA
+    }
+
+    var targets: [MPSGraphTensor] {
+        [loss, norm, valid]
+            + updated.keys.sorted().compactMap { updated[$0] }
+            + updatedFirst.keys.sorted().compactMap { updatedFirst[$0] }
+            + updatedSecond.keys.sorted().compactMap { updatedSecond[$0] }
+            + updatedEMA.keys.sorted().compactMap { updatedEMA[$0] }
+    }
 }
 
 /// A session has one serial owner. GPU tensors, gradients and optimizer moments
@@ -125,8 +241,11 @@ public final class NativeTrainingSession {
     private var zeroAccumulation: [String: NativeTensorStorage] = [:]
     private var first: [String: NativeTensorStorage] = [:]
     private var second: [String: NativeTensorStorage] = [:]
+    private var emaParameters: [String: NativeTensorStorage] = [:]
     private var batchGraphs: [NativeBatchShape: NativeBatchGraph] = [:]
-    private let optimizerGraph: NativeOptimizerGraph
+    private var fusedGraphs: [NativeBatchShape: NativeFusedStepGraph] = [:]
+    private var evaluationGraphs: [NativeBatchShape: NativeEvaluationGraph] = [:]
+    private lazy var optimizerGraph = NativeOptimizerGraph(shapes: trainableShapes, options: options)
     private let optimizerStorage = NativeGraphStorage()
     private var accumulatedBatches = 0
     private let automaticallySelectLayout: Bool
@@ -136,7 +255,7 @@ public final class NativeTrainingSession {
                 adapter: NativeAdapterConfiguration? = nil, adapterWeights: [String: NativeTensor]? = nil,
                 optimizerState: [String: NativeTensor]? = nil, initialUpdateCount: Int = 0,
                 device: String = "auto", cancellation: NativeCancellation = NativeCancellation(),
-                channelsLast: Bool? = nil) throws {
+                channelsLast: Bool? = nil, emaWeights: [String: NativeTensor]? = nil) throws {
         try cancellation.check()
         guard ["auto", "mps"].contains(device) else {
             throw NativeTrainingError.unavailable("Native training requires the Apple GPU. Select Automatic or Apple GPU (Metal).")
@@ -158,7 +277,7 @@ public final class NativeTrainingSession {
         self.cancellation = cancellation; self.device = metal; self.queue = queue
         // Layout performance varies with width and GPU. Large residual batches
         // calibrate both unchanged Float32 graphs before the first real update.
-        // Explicit diagnostic choices and Pyramid keep their requested layout.
+        // Explicit diagnostic choices, Compact NAF and Pyramid keep their layout.
         self.channelsLast = channelsLast ?? (!architecture.isPyramid && !architecture.isCompact)
         automaticallySelectLayout = channelsLast == nil && !architecture.isPyramid && !architecture.isCompact
         deviceName = metal.name; updateCount = initialUpdateCount
@@ -174,10 +293,11 @@ public final class NativeTrainingSession {
             allShapes.merge(trainedShapes) { _, new in new }
         }
         shapes = allShapes; trainableShapes = trainedShapes
-        optimizerGraph = NativeOptimizerGraph(shapes: trainedShapes, options: options)
         if let weights { try Self.validate(weights, expected: architecture.parameterShapes, purpose: "Base weights") }
         if let adapterWeights { try Self.validate(adapterWeights, expected: trainedShapes, purpose: "Adapter weights") }
+        if let emaWeights, options.emaDecay > 0 { try Self.validate(emaWeights, expected: trainedShapes, purpose: "EMA weights") }
         var random = NativeRandom(state: seed)
+        var initialValuesByName: [String: [Float]] = [:]
         for name in allShapes.keys.sorted() {
             try cancellation.check()
             let shape = allShapes[name]!
@@ -185,7 +305,7 @@ public final class NativeTrainingSession {
             let values: [Float]
             if let supplied { values = supplied.values }
             else if architecture.isCompact, architecture.parameterShapes[name] != nil {
-                values = NativeCompactNetwork.initialValues(name: name, shape: shape, random: &random, photo: architecture.isPhoto)
+                values = NativeCompactNetwork.initialValues(name: name, shape: shape, random: &random, architecture: architecture)
             }
             else if name.hasSuffix(".up.weight") { values = Array(repeating: 0, count: shape.reduce(1, *)) }
             else {
@@ -195,6 +315,7 @@ public final class NativeTrainingSession {
                 values = random.values(count: shape.reduce(1, *), bound: 1 / sqrt(Float(fanIn)))
             }
             parameters[name] = try tensorData(values, shape: shape)
+            if options.emaDecay > 0, trainedShapes[name] != nil { initialValuesByName[name] = values }
         }
         var stateShapes: [String: [Int]] = [:]
         for (name, shape) in trainedShapes { stateShapes["first." + name] = shape; stateShapes["second." + name] = shape }
@@ -205,6 +326,89 @@ public final class NativeTrainingSession {
             zeroAccumulation[name] = accumulation[name]
             first[name] = try tensorData(optimizerState?["first." + name]?.values ?? zeros, shape: shape)
             second[name] = try tensorData(optimizerState?["second." + name]?.values ?? zeros, shape: shape)
+            if options.emaDecay > 0 {
+                emaParameters[name] = try tensorData(emaWeights?[name]?.values ?? initialValuesByName[name]!, shape: shape)
+            }
+        }
+    }
+
+    private func calibrateLayoutIfEligible(input: [Float], target: [Float], batchSize: Int, height: Int, width: Int) throws {
+        guard automaticallySelectLayout, trainingLayoutSelection == nil, min(height, width) >= 512,
+              (1...256).contains(batchSize), (1...8192).contains(height), (1...8192).contains(width),
+              UInt64(device.currentAllocatedSize) < device.recommendedMaxWorkingSetSize,
+              UInt64(batchSize) * UInt64(height) * UInt64(width) * UInt64(architecture.width) * 4
+                   * UInt64(2 * architecture.blocks + 12)
+                   <= (device.recommendedMaxWorkingSetSize - UInt64(device.currentAllocatedSize)) / 2 else {
+            return
+        }
+        _ = try validateBatch(input: input, target: target, batchSize: batchSize, height: height, width: width)
+        let selection = try NativeTrainingLayout.select(architecture: architecture, options: options,
+            adapter: adapter, input: input, target: target,
+            batch: batchSize, height: height, width: width, weights: { try self.weights() },
+            adapters: { try self.adapter.map { _ in try self.adapterWeights() } }, cancellation: cancellation)
+        if channelsLast != selection.channelsLast {
+            batchGraphs.removeAll()
+            fusedGraphs.removeAll()
+            evaluationGraphs.removeAll()
+            channelsLast = selection.channelsLast
+        }
+        trainingLayoutSelection = selection
+    }
+
+    /// Single-graph fused forward + backward + optimizer (+ optional EMA) step
+    /// for `gradientAccumulation == 1`. Strictly synchronous 1-in-flight GPU call.
+    @discardableResult
+    public func trainStep(input: [Float], target: [Float], batchSize: Int, height: Int, width: Int,
+                          learningRate: Double) throws -> (loss: Double, gradientNorm: Double) {
+        return try autoreleasepool {
+            let executionStart = ProcessInfo.processInfo.systemUptime
+            try cancellation.check()
+            guard accumulatedBatches == 0 else {
+                throw NativeTrainingError.invalid("Fused training steps cannot run while accumulated gradients are pending.")
+            }
+            guard learningRate.isFinite, learningRate >= 0, learningRate <= 1 else {
+                throw NativeTrainingError.invalid("A finite learning rate is required for a fused training step.")
+            }
+            try calibrateLayoutIfEligible(input: input, target: target, batchSize: batchSize, height: height, width: width)
+            let compiled = try fusedStepGraph(input: input, target: target, batchSize: batchSize, height: height, width: width)
+            compiled.storage.beginOperation()
+            var feeds: [MPSGraphTensor: NativeTensorStorage] = [:]
+            for (name, placeholder) in compiled.parameters { feeds[placeholder] = parameters[name]! }
+            for name in trainableShapes.keys {
+                feeds[compiled.first[name]!] = first[name]!
+                feeds[compiled.second[name]!] = second[name]!
+                if let emaPlaceholder = compiled.ema[name], let emaValue = emaParameters[name] {
+                    feeds[emaPlaceholder] = emaValue
+                }
+            }
+            feeds[compiled.input] = try cachedFeed(input, tensor: compiled.input, storage: compiled.storage)
+            feeds[compiled.target] = try cachedFeed(target, tensor: compiled.target, storage: compiled.storage)
+            feeds[compiled.rate] = try cachedFeed([Float(learningRate)], tensor: compiled.rate, storage: compiled.storage)
+            feeds[compiled.firstCorrection] = try cachedFeed([Float(1 - pow(options.beta1, Double(updateCount + 1)))], tensor: compiled.firstCorrection, storage: compiled.storage)
+            feeds[compiled.secondCorrection] = try cachedFeed([Float(1 - pow(options.beta2, Double(updateCount + 1)))], tensor: compiled.secondCorrection, storage: compiled.storage)
+            if let clipPlaceholder = compiled.clipThreshold {
+                feeds[clipPlaceholder] = try cachedFeed([Float(options.gradientClipThreshold(updateCount: updateCount))], tensor: clipPlaceholder, storage: compiled.storage)
+            }
+            if let emaPlaceholder = compiled.emaDecayRate {
+                feeds[emaPlaceholder] = try cachedFeed([Float(options.effectiveEMADecay(nextUpdateNumber: updateCount + 1))], tensor: emaPlaceholder, storage: compiled.storage)
+            }
+            try cancellation.check()
+            let results = try runGraph(compiled.graph, storage: compiled.storage, feeds: feeds, targets: compiled.targets,
+                                       feedSeconds: ProcessInfo.processInfo.systemUptime - executionStart)
+            let loss = Double(readScalar(results[compiled.loss]!))
+            let norm = Double(readScalar(results[compiled.norm]!))
+            let invalidWeights = readScalar(results[compiled.valid]!)
+            guard loss.isFinite, norm.isFinite, invalidWeights == 0 else {
+                throw NativeTrainingError.nonFinite("Training produced non-finite loss, gradients, or weights. The last finite checkpoint was preserved.")
+            }
+            try cancellation.check()
+            for (name, result) in compiled.updated { parameters[name] = results[result]! }
+            for (name, result) in compiled.updatedFirst { first[name] = results[result]! }
+            for (name, result) in compiled.updatedSecond { second[name] = results[result]! }
+            for (name, result) in compiled.updatedEMA { emaParameters[name] = results[result]! }
+            updateCount += 1
+            lastExecutionMeasurements?.totalSeconds = ProcessInfo.processInfo.systemUptime - executionStart
+            return (loss, norm)
         }
     }
 
@@ -219,26 +423,10 @@ public final class NativeTrainingSession {
             let executionStart = ProcessInfo.processInfo.systemUptime
             try cancellation.check()
             guard weight.isFinite, weight > 0 else { throw NativeTrainingError.invalid("Gradient accumulation weight must be positive and finite.") }
-            if automaticallySelectLayout, trainingLayoutSelection == nil, min(height, width) >= 512,
-               (1...256).contains(batchSize), (1...8192).contains(height), (1...8192).contains(width),
-               UInt64(device.currentAllocatedSize) < device.recommendedMaxWorkingSetSize,
-               UInt64(batchSize) * UInt64(height) * UInt64(width) * UInt64(architecture.width) * 4
-                    * UInt64(2 * architecture.blocks + 12)
-                    <= (device.recommendedMaxWorkingSetSize - UInt64(device.currentAllocatedSize)) / 2 {
-                _ = try validateBatch(input: input, target: target, batchSize: batchSize, height: height, width: width)
-                let selection = try NativeTrainingLayout.select(architecture: architecture, options: options,
-                    adapter: adapter, input: input, target: target,
-                    batch: batchSize, height: height, width: width, weights: { try self.weights() },
-                    adapters: { try self.adapter.map { _ in try self.adapterWeights() } }, cancellation: cancellation)
-                if channelsLast != selection.channelsLast {
-                    batchGraphs.removeAll()
-                    channelsLast = selection.channelsLast
-                }
-                trainingLayoutSelection = selection
-            }
+            try calibrateLayoutIfEligible(input: input, target: target, batchSize: batchSize, height: height, width: width)
             let compiled = try batchGraph(input: input, target: target, batchSize: batchSize, height: height, width: width)
             compiled.storage.beginOperation()
-            var feeds = parameterFeeds(compiled)
+            var feeds = parameterFeeds(compiled.parameters, useEMA: false)
             feeds[compiled.input] = try cachedFeed(input, tensor: compiled.input, storage: compiled.storage)
             feeds[compiled.target] = try cachedFeed(target, tensor: compiled.target, storage: compiled.storage)
             feeds[compiled.weight] = try cachedFeed([weight], tensor: compiled.weight, storage: compiled.storage)
@@ -272,11 +460,17 @@ public final class NativeTrainingSession {
                 feeds[compiled.gradients[name]!] = accumulation[name]!
                 feeds[compiled.first[name]!] = first[name]!
                 feeds[compiled.second[name]!] = second[name]!
+                if let emaPlaceholder = compiled.ema[name], let emaValue = emaParameters[name] {
+                    feeds[emaPlaceholder] = emaValue
+                }
             }
             feeds[compiled.rate] = try cachedFeed([Float(learningRate)], tensor: compiled.rate, storage: optimizerStorage)
             feeds[compiled.clipThreshold] = try cachedFeed([Float(options.gradientClipThreshold(updateCount: updateCount))], tensor: compiled.clipThreshold, storage: optimizerStorage)
             feeds[compiled.firstCorrection] = try cachedFeed([Float(1 - pow(options.beta1, Double(updateCount + 1)))], tensor: compiled.firstCorrection, storage: optimizerStorage)
             feeds[compiled.secondCorrection] = try cachedFeed([Float(1 - pow(options.beta2, Double(updateCount + 1)))], tensor: compiled.secondCorrection, storage: optimizerStorage)
+            if let emaPlaceholder = compiled.emaDecayRate {
+                feeds[emaPlaceholder] = try cachedFeed([Float(options.effectiveEMADecay(nextUpdateNumber: updateCount + 1))], tensor: emaPlaceholder, storage: optimizerStorage)
+            }
             let results = try runGraph(compiled.graph, storage: optimizerStorage, feeds: feeds, targets: compiled.targets,
                                        feedSeconds: ProcessInfo.processInfo.systemUptime - executionStart)
             let norm = Double(readScalar(results[compiled.norm]!))
@@ -288,6 +482,7 @@ public final class NativeTrainingSession {
             for (name, result) in compiled.updated { parameters[name] = results[result]! }
             for (name, result) in compiled.updatedFirst { first[name] = results[result]! }
             for (name, result) in compiled.updatedSecond { second[name] = results[result]! }
+            for (name, result) in compiled.updatedEMA { emaParameters[name] = results[result]! }
             updateCount += 1
             resetAccumulatedGradients()
             lastExecutionMeasurements?.totalSeconds = ProcessInfo.processInfo.systemUptime - executionStart
@@ -300,13 +495,13 @@ public final class NativeTrainingSession {
         accumulatedBatches = 0
     }
 
-    public func evaluate(input: [Float], target: [Float], batchSize: Int, height: Int, width: Int) throws -> Double {
+    public func evaluate(input: [Float], target: [Float], batchSize: Int, height: Int, width: Int, useEMA: Bool = false) throws -> Double {
         return try autoreleasepool {
             let executionStart = ProcessInfo.processInfo.systemUptime
             try cancellation.check()
-            let compiled = try batchGraph(input: input, target: target, batchSize: batchSize, height: height, width: width)
+            let compiled = try evaluationGraph(input: input, target: target, batchSize: batchSize, height: height, width: width)
             compiled.storage.beginOperation()
-            var feeds = parameterFeeds(compiled)
+            var feeds = parameterFeeds(compiled.parameters, useEMA: useEMA)
             feeds[compiled.input] = try cachedFeed(input, tensor: compiled.input, storage: compiled.storage)
             feeds[compiled.target] = try cachedFeed(target, tensor: compiled.target, storage: compiled.storage)
             let result = try runGraph(compiled.graph, storage: compiled.storage, feeds: feeds, targets: [compiled.loss],
@@ -319,20 +514,20 @@ public final class NativeTrainingSession {
         }
     }
 
-    public func predict(input: [Float], batchSize: Int, height: Int, width: Int) throws -> [Float] {
+    public func predict(input: [Float], batchSize: Int, height: Int, width: Int, useEMA: Bool = false) throws -> [Float] {
         return try autoreleasepool {
             let executionStart = ProcessInfo.processInfo.systemUptime
             try cancellation.check()
             let count = try validateBatch(input: input, target: nil, batchSize: batchSize, height: height, width: width)
-            let compiled = try batchGraph(input: input, target: nil, batchSize: batchSize, height: height, width: width)
+            let compiled = try evaluationGraph(input: input, target: nil, batchSize: batchSize, height: height, width: width)
             compiled.storage.beginOperation()
-            var feeds = parameterFeeds(compiled)
+            var feeds = parameterFeeds(compiled.parameters, useEMA: useEMA)
             feeds[compiled.input] = try cachedFeed(input, tensor: compiled.input, storage: compiled.storage)
             let result = try runGraph(compiled.graph, storage: compiled.storage, feeds: feeds, targets: [compiled.prediction],
                                       feedSeconds: ProcessInfo.processInfo.systemUptime - executionStart)
             let values = read(result[compiled.prediction]!, count: count * architecture.outputChannels)
             try cancellation.check()
-            guard values.allSatisfy(\.isFinite) else { throw NativeTrainingError.nonFinite("Prediction produced non-finite pixels.") }
+            guard Self.isAllFinite(values) else { throw NativeTrainingError.nonFinite("Prediction produced non-finite pixels.") }
             lastExecutionMeasurements?.totalSeconds = ProcessInfo.processInfo.systemUptime - executionStart
             return values
         }
@@ -341,11 +536,15 @@ public final class NativeTrainingSession {
     /// Available after cancellation as well, so Stop can save the latest finite
     /// update. No pending partial accumulation is presented as an optimizer step.
     public func weights() throws -> [String: NativeTensor] {
-        try export(names: Array(architecture.parameterShapes.keys))
+        try export(names: Array(architecture.parameterShapes.keys), from: parameters)
+    }
+    public func emaWeights() throws -> [String: NativeTensor]? {
+        guard options.emaDecay > 0, !emaParameters.isEmpty else { return nil }
+        return try export(names: Array(trainableShapes.keys), from: emaParameters)
     }
     public func adapterWeights() throws -> [String: NativeTensor] {
         guard adapter != nil else { throw NativeTrainingError.invalid("This session does not train a LoRA adapter.") }
-        return try export(names: Array(trainableShapes.keys))
+        return try export(names: Array(trainableShapes.keys), from: parameters)
     }
     public func optimizerState() throws -> [String: NativeTensor] {
         var state: [String: NativeTensor] = [:]
@@ -381,7 +580,7 @@ public final class NativeTrainingSession {
                     for index in 0..<fanIn { kernel.values[output * fanIn + index] += factor * down.values[rank * fanIn + index] }
                 }
             }
-            guard kernel.values.allSatisfy(\.isFinite) else { throw NativeTrainingError.nonFinite("LoRA fusion produced non-finite weights.") }
+            guard Self.isAllFinite(kernel.values) else { throw NativeTrainingError.nonFinite("LoRA fusion produced non-finite weights.") }
             result[name + ".weight"] = kernel
         }
         return result
@@ -480,7 +679,9 @@ public final class NativeTrainingSession {
     }
     private func readScalar(_ tensor: NativeTensorStorage) -> Float {
         let start = ProcessInfo.processInfo.systemUptime
-        let value = read(tensor, count: 1)[0]
+        let value = withExtendedLifetime(tensor) {
+            tensor.backingBuffer.contents().load(as: Float.self)
+        }
         lastExecutionMeasurements?.scalarReadSeconds += ProcessInfo.processInfo.systemUptime - start
         return value
     }
@@ -494,31 +695,66 @@ public final class NativeTrainingSession {
             return values
         }
     }
-    private func export(names: [String]) throws -> [String: NativeTensor] {
+    private func export(names: [String], from storage: [String: NativeTensorStorage]) throws -> [String: NativeTensor] {
         var result: [String: NativeTensor] = [:]
         for name in names {
             let shape = shapes[name]!
-            let values = read(parameters[name]!, count: shape.reduce(1, *))
-            guard values.allSatisfy(\.isFinite) else { throw NativeTrainingError.nonFinite("Cannot checkpoint non-finite weights.") }
+            let values = read(storage[name]!, count: shape.reduce(1, *))
+            guard Self.isAllFinite(values) else { throw NativeTrainingError.nonFinite("Cannot checkpoint non-finite weights.") }
             result[name] = NativeTensor(shape: shape, values: values)
         }
         return result
     }
-    private func parameterFeeds(_ compiled: NativeBatchGraph) -> [MPSGraphTensor: NativeTensorStorage] {
-        Dictionary(uniqueKeysWithValues: compiled.parameters.map { name, placeholder in (placeholder, parameters[name]!) })
+    private func parameterFeeds(_ placeholders: [String: MPSGraphTensor], useEMA: Bool) -> [MPSGraphTensor: NativeTensorStorage] {
+        Dictionary(uniqueKeysWithValues: placeholders.map { name, placeholder in
+            let storage = (useEMA ? emaParameters[name] : nil) ?? parameters[name]!
+            return (placeholder, storage)
+        })
+    }
+    private func enforceTrainingGraphBudget() {
+        let allocated = UInt64(device.currentAllocatedSize)
+        let threshold = device.recommendedMaxWorkingSetSize / 3
+        if batchGraphs.count + fusedGraphs.count >= 2 || (allocated > threshold && (!batchGraphs.isEmpty || !fusedGraphs.isEmpty)) {
+            batchGraphs.removeAll()
+            fusedGraphs.removeAll()
+        }
     }
     private func batchGraph(input: [Float], target: [Float]?, batchSize: Int, height: Int, width: Int) throws -> NativeBatchGraph {
         _ = try validateBatch(input: input, target: target, batchSize: batchSize, height: height, width: width)
         let shape = NativeBatchShape(batch: batchSize, height: height, width: width)
         if let compiled = batchGraphs[shape] { return compiled }
         try cancellation.check()
+        enforceTrainingGraphBudget()
         let compiled = NativeBatchGraph(shape: shape, architecture: architecture, shapes: shapes,
             trainable: Set(trainableShapes.keys), adapter: adapter, channelsLast: channelsLast,
             scalarLoss: options.scalarLoss)
-        // Native-resolution batches normally have one or two sizes. Bound graph
-        // cache growth when a caller evaluates many differing dimensions.
-        if batchGraphs.count >= 4 { batchGraphs.removeAll() }
         batchGraphs[shape] = compiled
+        return compiled
+    }
+    private func fusedStepGraph(input: [Float], target: [Float], batchSize: Int, height: Int, width: Int) throws -> NativeFusedStepGraph {
+        _ = try validateBatch(input: input, target: target, batchSize: batchSize, height: height, width: width)
+        let shape = NativeBatchShape(batch: batchSize, height: height, width: width)
+        if let compiled = fusedGraphs[shape] { return compiled }
+        try cancellation.check()
+        enforceTrainingGraphBudget()
+        let compiled = NativeFusedStepGraph(shape: shape, architecture: architecture, shapes: shapes,
+            trainable: Set(trainableShapes.keys), adapter: adapter, channelsLast: channelsLast,
+            options: options)
+        fusedGraphs[shape] = compiled
+        return compiled
+    }
+    private func evaluationGraph(input: [Float], target: [Float]?, batchSize: Int, height: Int, width: Int) throws -> NativeEvaluationGraph {
+        _ = try validateBatch(input: input, target: target, batchSize: batchSize, height: height, width: width)
+        let shape = NativeBatchShape(batch: batchSize, height: height, width: width)
+        if let compiled = evaluationGraphs[shape] { return compiled }
+        try cancellation.check()
+        let allocated = UInt64(device.currentAllocatedSize)
+        if evaluationGraphs.count >= 2 || (allocated > device.recommendedMaxWorkingSetSize / 2 && !evaluationGraphs.isEmpty) {
+            evaluationGraphs.removeAll()
+        }
+        let compiled = NativeEvaluationGraph(shape: shape, architecture: architecture, shapes: shapes,
+            adapter: adapter, channelsLast: channelsLast, scalarLoss: options.scalarLoss)
+        evaluationGraphs[shape] = compiled
         return compiled
     }
     private func validateBatch(input: [Float], target: [Float]?, batchSize: Int, height: Int, width: Int) throws -> Int {
@@ -532,16 +768,56 @@ public final class NativeTrainingSession {
         guard input.count == pixels * 3, target == nil || target!.count == pixels * architecture.outputChannels else {
             throw NativeTrainingError.invalid("Native NCHW input or target shape does not match its pixels.")
         }
-        guard input.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 1 }),
-              target == nil || target!.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 1 }) else {
+        guard Self.isUnitRangeAndFinite(input), target == nil || Self.isUnitRangeAndFinite(target!) else {
             throw NativeTrainingError.invalid("Native input and target pixels must be finite values in [0,1].")
         }
         return pixels
     }
+    private static func isUnitRangeAndFinite(_ values: [Float]) -> Bool {
+        values.withUnsafeBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return true }
+            let count = buffer.count
+            let zero = SIMD8<Float>(repeating: 0)
+            let one = SIMD8<Float>(repeating: 1)
+            let allTrue = SIMDMask<SIMD8<Int32>>(repeating: true)
+            var index = 0
+            // IEEE-754 comparisons with NaN evaluate false; ±Inf fail [0,1].
+            while index + 8 <= count {
+                let vector = UnsafeRawPointer(base.advanced(by: index)).loadUnaligned(as: SIMD8<Float>.self)
+                if ((vector .>= zero) .& (vector .<= one)) != allTrue { return false }
+                index += 8
+            }
+            while index < count {
+                let value = base[index]
+                if !(value >= 0 && value <= 1) { return false }
+                index += 1
+            }
+            return true
+        }
+    }
+    private static func isAllFinite(_ values: [Float]) -> Bool {
+        values.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress else { return true }
+            let count = values.count
+            let expMask = SIMD8<UInt32>(repeating: 0x7f80_0000)
+            var index = 0
+            while index + 8 <= count {
+                let bits = base.advanced(by: index * 4).loadUnaligned(as: SIMD8<UInt32>.self)
+                if any((bits & expMask) .== expMask) { return false }
+                index += 8
+            }
+            while index < count {
+                let bits = base.advanced(by: index * 4).loadUnaligned(as: UInt32.self)
+                if (bits & 0x7f80_0000) == 0x7f80_0000 { return false }
+                index += 1
+            }
+            return true
+        }
+    }
     private static func validate(_ values: [String: NativeTensor], expected: [String: [Int]], purpose: String) throws {
         guard Set(values.keys) == Set(expected.keys) else { throw NativeTrainingError.invalid("\(purpose) parameter names do not match the saved architecture.") }
         for (name, shape) in expected {
-            guard values[name]!.shape == shape, values[name]!.values.count == shape.reduce(1, *), values[name]!.values.allSatisfy(\.isFinite) else {
+            guard values[name]!.shape == shape, values[name]!.values.count == shape.reduce(1, *), Self.isAllFinite(values[name]!.values) else {
                 throw NativeTrainingError.invalid("\(purpose) tensor \(name) has an incompatible shape or non-finite values.")
             }
         }

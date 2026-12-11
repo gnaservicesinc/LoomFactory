@@ -11,6 +11,7 @@ final class NativePreparationPipeline<Value: Sendable>: @unchecked Sendable {
     }
 
     private let cancellation: NativeCancellation
+    private let workerCancellation: NativeCancellation
     private let worker = DispatchQueue(label: "loom-factory.image-preparation", qos: .userInitiated, attributes: .concurrent)
     private let condition = NSCondition()
     let capacity: Int
@@ -19,12 +20,18 @@ final class NativePreparationPipeline<Value: Sendable>: @unchecked Sendable {
     private var closed = false
 
     init(cancellation: NativeCancellation, capacity: Int = 1) {
-        self.cancellation = cancellation; self.capacity = min(2, max(1, capacity))
+        self.cancellation = cancellation
+        self.workerCancellation = NativeCancellation(parent: cancellation)
+        self.capacity = min(2, max(1, capacity))
     }
 
     /// Starts preparation without waiting for it. The capacity includes running
     /// and finished batches, so neither work nor decoded results can queue up.
     func submit(_ work: @escaping @Sendable () throws -> Value) throws {
+        try submit { _ in try work() }
+    }
+
+    func submit(_ work: @escaping @Sendable (NativeCancellation) throws -> Value) throws {
         try cancellation.check()
         condition.lock()
         guard !closed, pending.count < capacity else {
@@ -34,10 +41,11 @@ final class NativePreparationPipeline<Value: Sendable>: @unchecked Sendable {
         let entry = Entry()
         pending.append(entry); working += 1
         condition.unlock()
+        let workerCancellation = self.workerCancellation
         worker.async {
             let prepared = Result { try autoreleasepool {
-                try self.cancellation.check()
-                return try work()
+                try workerCancellation.check()
+                return try work(workerCancellation)
             } }
             self.condition.lock()
             entry.result = prepared; self.working -= 1
@@ -64,9 +72,10 @@ final class NativePreparationPipeline<Value: Sendable>: @unchecked Sendable {
     }
 
     /// Joins active preparation and releases the pending batch before the
-    /// owner's decoded-pixel cache is cleared. It does not cancel the shared
-    /// run flag. Call only from the training owner, never from a work closure.
+    /// owner's decoded-pixel cache is cleared. Cancels worker-only work without
+    /// cancelling the shared run flag. Call only from the training owner.
     func close() {
+        workerCancellation.cancel()
         condition.lock()
         closed = true
         condition.broadcast()

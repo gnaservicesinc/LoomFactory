@@ -246,8 +246,8 @@ struct LoomRoomView: View {
             if model.busy {
                 ProgressView().controlSize(.small)
                 Text(model.activityTitle).font(.caption).lineLimit(1).frame(maxWidth: 300)
-                Button(model.isTraining ? "Save & Stop" : "Stop") {
-                    if model.isTraining { model.saveAndStopTraining() } else { model.cancel() }
+                Button(model.hasSaveableTrainingCheckpoint ? "Save & Stop" : "Stop") {
+                    if model.hasSaveableTrainingCheckpoint { model.saveAndStopTraining() } else { model.cancel() }
                 }
             }
             Button("Show Folder") { model.revealSource() }

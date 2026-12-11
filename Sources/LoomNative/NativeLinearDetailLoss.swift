@@ -32,7 +32,8 @@ extension MPSGraph {
     func linearDetailLoss(prediction: MPSGraphTensor, target: MPSGraphTensor) -> MPSGraphTensor {
         let axes: [NSNumber] = [0, 1, 2, 3]
         let shape = prediction.shape!.map(\.intValue)
-        let absolute = mean(of: absolute(with: subtraction(prediction, target, name: nil), name: nil), axes: axes, name: nil)
+        let residual = subtraction(prediction, target, name: nil)
+        let absolute = mean(of: self.absolute(with: residual, name: nil), axes: axes, name: nil)
         var detail = scalar(0)
         func delta(_ value: MPSGraphTensor, axis: Int, offset: Int) -> MPSGraphTensor {
             var starts = [0, 0, 0, 0], ends = shape
@@ -44,11 +45,81 @@ extension MPSGraph {
         }
         for offset in [1, 2, 4, 8] {
             for axis in [2, 3] where shape[axis] > offset {
-                let error = subtraction(delta(prediction, axis: axis, offset: offset), delta(target, axis: axis, offset: offset), name: nil)
+                let error = delta(residual, axis: axis, offset: offset)
                 let average = mean(of: self.absolute(with: error, name: nil), axes: axes, name: nil)
-                detail = addition(detail, division(average, scalar(Double(offset)), name: nil), name: nil)
+                detail = addition(detail, scaled(average, 1 / Double(offset)), name: nil)
             }
         }
         return addition(absolute, scaled(detail, 4), name: nil)
+    }
+
+    /// Opt-in multi-scale L1 objective for sharp 32-bit material maps:
+    /// pixel L1 + weighted axis differences across [1, 2, 4, 8, 16, 32]
+    /// + weighted diagonal differences across [1, 2, 4] + optional angular
+    /// direction term for OpenGL normal maps. No L2 blurring or sigmoid scaling.
+    func sharpDetailLoss(prediction: MPSGraphTensor, target: MPSGraphTensor, mapKind: String) -> MPSGraphTensor {
+        let axes: [NSNumber] = [0, 1, 2, 3]
+        let shape = prediction.shape!.map(\.intValue)
+        let height = shape[2], width = shape[3]
+        let residual = subtraction(prediction, target, name: nil)
+        let level = mean(of: absolute(with: residual, name: nil), axes: axes, name: nil)
+
+        var axisAccum: MPSGraphTensor?
+        var axisWeightSum = 0.0
+        for offset in [1, 2, 4, 8, 16, 32] {
+            let weight = 1.0 / sqrt(Double(offset))
+            for axis in [2, 3] where shape[axis] > offset {
+                var starts = [0, 0, 0, 0], ends = shape
+                starts[axis] = offset
+                let right = sliceTensor(residual, starts: starts.map(NSNumber.init(value:)),
+                    ends: shape.map(NSNumber.init(value:)), strides: [1, 1, 1, 1], name: nil)
+                ends[axis] -= offset
+                let left = sliceTensor(residual, starts: [0, 0, 0, 0],
+                    ends: ends.map(NSNumber.init(value:)), strides: [1, 1, 1, 1], name: nil)
+                let term = scaled(mean(of: absolute(with: subtraction(right, left, name: nil), name: nil), axes: axes, name: nil), weight)
+                axisAccum = axisAccum.map { addition($0, term, name: nil) } ?? term
+                axisWeightSum += weight
+            }
+        }
+
+        var diagAccum: MPSGraphTensor?
+        var diagWeightSum = 0.0
+        for offset in [1, 2, 4] where height > offset && width > offset {
+            let weight = 1.0 / sqrt(Double(offset))
+            // Main diagonal (+offset, +offset)
+            let mainRight = sliceTensor(residual, starts: [0, 0, NSNumber(value: offset), NSNumber(value: offset)],
+                ends: shape.map(NSNumber.init(value:)), strides: [1, 1, 1, 1], name: nil)
+            let mainLeft = sliceTensor(residual, starts: [0, 0, 0, 0],
+                ends: [NSNumber(value: shape[0]), NSNumber(value: shape[1]), NSNumber(value: height - offset), NSNumber(value: width - offset)],
+                strides: [1, 1, 1, 1], name: nil)
+            let mainTerm = mean(of: absolute(with: subtraction(mainRight, mainLeft, name: nil), name: nil), axes: axes, name: nil)
+            // Anti-diagonal (+offset, -offset)
+            let antiRight = sliceTensor(residual, starts: [0, 0, NSNumber(value: offset), 0],
+                ends: [NSNumber(value: shape[0]), NSNumber(value: shape[1]), NSNumber(value: height), NSNumber(value: width - offset)],
+                strides: [1, 1, 1, 1], name: nil)
+            let antiLeft = sliceTensor(residual, starts: [0, 0, 0, NSNumber(value: offset)],
+                ends: [NSNumber(value: shape[0]), NSNumber(value: shape[1]), NSNumber(value: height - offset), NSNumber(value: width)],
+                strides: [1, 1, 1, 1], name: nil)
+            let antiTerm = mean(of: absolute(with: subtraction(antiRight, antiLeft, name: nil), name: nil), axes: axes, name: nil)
+            let combined = scaled(addition(mainTerm, antiTerm, name: nil), weight)
+            diagAccum = diagAccum.map { addition($0, combined, name: nil) } ?? combined
+            diagWeightSum += 2.0 * weight
+        }
+
+        var total = level
+        if let axisAccum, axisWeightSum > 0 {
+            total = addition(total, scaled(axisAccum, 3.0 / axisWeightSum), name: nil)
+        }
+        if let diagAccum, diagWeightSum > 0 {
+            total = addition(total, scaled(diagAccum, 1.5 / diagWeightSum), name: nil)
+        }
+        if mapKind == "normal" {
+            let predicted = normalizedVector(subtraction(scaled(prediction, 2), scalar(1), name: nil))
+            let expected = normalizedVector(subtraction(scaled(target, 2), scalar(1), name: nil))
+            let dot = reductionSum(with: multiplication(predicted, expected, name: nil), axis: 1, name: nil)
+            let angular = mean(of: subtraction(scalar(1), dot, name: nil), axes: axes, name: nil)
+            total = addition(total, scaled(angular, 0.5), name: nil)
+        }
+        return total
     }
 }

@@ -7,7 +7,9 @@ public enum TrainingNetwork: String, Codable, CaseIterable, Sendable, Identifiab
     case residual = "loom-factory-material-residual-v1"
     case residualV2 = "loom-factory-material-residual-v2"
     case compactNAF = "loom-factory-material-compact-naf-v1"
+    case compactNAFV2 = "loom-factory-material-compact-naf-v2"
     public var id: String { rawValue }
+    public var isCompact: Bool { self == .compactNAF || self == .compactNAFV2 }
     public var displayName: String {
         switch self {
         case .pyramid: "Pyramid (experimental)"
@@ -15,9 +17,10 @@ public enum TrainingNetwork: String, Codable, CaseIterable, Sendable, Identifiab
         case .residual: "Original residual"
         case .residualV2: "Residual v2"
         case .compactNAF: "Compact NAF (comparison)"
+        case .compactNAFV2: "Compact NAF v2 (sharp detail)"
         }
     }
-    public var blocks: Int { self == .compactNAF ? 1 : 4 }
+    public var blocks: Int { isCompact ? 1 : 4 }
     public var detail: String {
         switch self {
         case .pyramid: "Downsamples learned features. Saved brick models show sampling-grid artifacts; use only for controlled comparisons."
@@ -25,6 +28,7 @@ public enum TrainingNetwork: String, Codable, CaseIterable, Sendable, Identifiab
         case .residual: "Runs every layer at native resolution. Its ReLU branches can become inactive in long training runs."
         case .residualV2: "Native-resolution residual layers with a nonzero negative activation gradient. Starts new weights; saved original models retain their original behavior."
         case .compactNAF: "Earlier fast design with reflection padding, full-resolution skips and a linear output. Compare whole-material detail before choosing it."
+        case .compactNAFV2: "Sharp-detail multi-scale design with dilated context, local spatial attention, PixelShuffle upsampling and exact context-tiled inference. Keeps linear Float32 output."
         }
     }
 }
@@ -45,8 +49,17 @@ public enum TrainingRefresh: String, Codable, CaseIterable, Sendable, Identifiab
 }
 public enum TrainingLearningRateSchedule: String, Codable, CaseIterable, Sendable, Identifiable {
     case constant, cosine
+    case wsd = "wsd"
+    case cosineRestarts = "cosine_restarts"
     public var id: String { rawValue }
-    public var displayName: String { self == .constant ? "Constant" : "Cosine decay" }
+    public var displayName: String {
+        switch self {
+        case .constant: "Constant"
+        case .cosine: "Cosine decay"
+        case .wsd: "Warmup, hold & cosine cooldown"
+        case .cosineRestarts: "Cosine with warm restart"
+        }
+    }
 }
 public enum TrainingGradientClipping: String, Codable, CaseIterable, Sendable, Identifiable {
     case warmup, fixed, off
@@ -118,6 +131,17 @@ public struct TrainingSettings: Codable, Sendable, Equatable {
     public var earlyStoppingPatience: Int
     public var exportBestWeights: Bool
     public var checkpointEveryEpochs: Int
+    public var excludeNormAndBiasFromWeightDecay: Bool
+    public var useEMA: Bool
+    public var emaDecay: Double
+    public var exportEMAWeights: Bool
+    public var warmupUpdates: Int
+    public var cropsPerHighResImage: Int
+    public var validationCropsPerImage: Int
+
+    public var isCompactArchitecture: Bool {
+        modelArchitecture == NativeArchitecture.compactIdentifier || modelArchitecture == NativeArchitecture.compactV2Identifier
+    }
 
     public init(imageSize: Int = 1024, sourceResolutionLevels: Int = 1, epochs: Int = 10, batchSize: Int = 1,
                 learningRate: Double = 0.001, shuffleEachEpoch: Bool = true,
@@ -136,7 +160,10 @@ public struct TrainingSettings: Codable, Sendable, Equatable {
                 exportBestWeights: Bool = true, checkpointEveryEpochs: Int = 1,
                 modelArchitecture: String = NativeArchitecture.identifier,
                 scalarLoss: NativeScalarLoss = .logitCrossEntropyV2,
-                cacheImagesInMemory: Bool = true, imageCacheLimitMB: Int = TrainingSettings.recommendedImageCacheLimitMB) {
+                cacheImagesInMemory: Bool = true, imageCacheLimitMB: Int = TrainingSettings.recommendedImageCacheLimitMB,
+                excludeNormAndBiasFromWeightDecay: Bool = false,
+                useEMA: Bool = false, emaDecay: Double = 0.995, exportEMAWeights: Bool = true,
+                warmupUpdates: Int = 0, cropsPerHighResImage: Int = 1, validationCropsPerImage: Int = 1) {
         self.imageSize = imageSize; self.sourceResolutionLevels = sourceResolutionLevels
         self.epochs = epochs; self.batchSize = batchSize
         self.learningRate = learningRate; self.shuffleEachEpoch = shuffleEachEpoch
@@ -145,7 +172,13 @@ public struct TrainingSettings: Codable, Sendable, Equatable {
         self.requestedSeed = nil
         self.cacheImagesInMemory = cacheImagesInMemory; self.imageCacheLimitMB = imageCacheLimitMB
         self.modelArchitecture = modelArchitecture
-        self.scalarLoss = modelArchitecture == NativeArchitecture.compactIdentifier && scalarLoss == .logitCrossEntropyV2 ? .linearDetailV1 : scalarLoss
+        if modelArchitecture == NativeArchitecture.compactV2Identifier && scalarLoss == .logitCrossEntropyV2 {
+            self.scalarLoss = .sharpDetailV2
+        } else if modelArchitecture == NativeArchitecture.compactIdentifier && scalarLoss == .logitCrossEntropyV2 {
+            self.scalarLoss = .linearDetailV1
+        } else {
+            self.scalarLoss = scalarLoss
+        }
         self.continueLatestWeights = continueLatestWeights; self.modelBlocks = modelBlocks
         self.optimizer = optimizer; self.weightDecay = weightDecay; self.beta1 = beta1
         self.beta2 = beta2 ?? (optimizer == .lion ? 0.99 : 0.999); self.momentum = momentum
@@ -158,6 +191,11 @@ public struct TrainingSettings: Codable, Sendable, Equatable {
         self.validationFraction = validationFraction; self.validationSeed = validationSeed
         self.earlyStoppingPatience = earlyStoppingPatience; self.exportBestWeights = exportBestWeights
         self.checkpointEveryEpochs = checkpointEveryEpochs
+        self.excludeNormAndBiasFromWeightDecay = excludeNormAndBiasFromWeightDecay
+        self.useEMA = useEMA; self.emaDecay = emaDecay; self.exportEMAWeights = exportEMAWeights
+        self.warmupUpdates = warmupUpdates
+        self.cropsPerHighResImage = cropsPerHighResImage
+        self.validationCropsPerImage = validationCropsPerImage
     }
 
     public var effectiveBatchSize: Int {
@@ -192,8 +230,8 @@ public struct TrainingSettings: Codable, Sendable, Equatable {
     /// Starting fresh preserves the explicitly selected architecture, capacity
     /// and objective. A new run must not silently reinterpret a saved recipe.
     public mutating func useFullResolutionForFreshRun(map: MapRole) {
-        if modelArchitecture == NativeArchitecture.compactIdentifier && !scalarLoss.isCompactObjective {
-            scalarLoss = .linearDetailV1
+        if isCompactArchitecture && !scalarLoss.isCompactObjective {
+            scalarLoss = modelArchitecture == NativeArchitecture.compactV2Identifier ? .sharpDetailV2 : .linearDetailV1
         }
     }
     public var validationIssue: String? {
@@ -205,7 +243,7 @@ public struct TrainingSettings: Codable, Sendable, Equatable {
         if !learningRate.isFinite || !(0 < learningRate && learningRate <= 1) { return "Learning rate must be greater than zero and at most one." }
         if !(8...256).contains(modelWidth) || !(1...12).contains(modelBlocks) { return "Model width must be 8–256 and residual blocks must be 1–12." }
         if TrainingNetwork(rawValue: modelArchitecture) == nil { return "This model uses an unsupported network architecture. Choose a supported network." }
-        if modelArchitecture == NativeArchitecture.compactIdentifier {
+        if isCompactArchitecture {
             if modelBlocks != 1 { return "Compact NAF has one block in each of seven stages." }
             if imageSize % 8 != 0 { return "Compact NAF needs a native crop size that is a multiple of 8." }
             if !scalarLoss.isCompactObjective { return "Choose a recorded Compact NAF training objective." }
@@ -225,7 +263,11 @@ public struct TrainingSettings: Codable, Sendable, Equatable {
         if optimizer != .sgd && (!beta1.isFinite || !beta2.isFinite || !(0..<1).contains(beta1) || !(0..<1).contains(beta2)) { return "Optimizer betas must be between zero and one, excluding one." }
         if optimizer == .sgd && (!momentum.isFinite || !(0...1).contains(momentum)) { return "Momentum must be between zero and one." }
         if warmupEpochs < 0 || warmupEpochs >= epochs { return "Warmup must be shorter than the training run. Zero disables warmup." }
+        if !(0...1_000_000).contains(warmupUpdates) { return "Learning-rate warmup updates must be between 0 and 1,000,000." }
         if !minimumLearningRateRatio.isFinite || !(0...1).contains(minimumLearningRateRatio) { return "Minimum learning-rate ratio must be between zero and one." }
+        if useEMA && (!emaDecay.isFinite || emaDecay < 0.5 || emaDecay >= 1.0) { return "EMA decay must be at least 0.5 and less than 1.0." }
+        if !(1...16).contains(cropsPerHighResImage) { return "Crops per larger image must be between 1 and 16." }
+        if !(1...9).contains(validationCropsPerImage) { return "Validation crops per larger image must be between 1 and 9." }
         if !validationFraction.isFinite || !(0...0.5).contains(validationFraction) { return "Validation must use between zero and 50% of the material folders." }
         if !(-1...Int(Int32.max)).contains(seed) { return "Random seed must be -1 for a new system seed, or zero to 2,147,483,647." }
         if !(0...Int(Int32.max)).contains(validationSeed) { return "Validation seed must be between zero and 2,147,483,647." }
@@ -240,8 +282,10 @@ public struct TrainingSettings: Codable, Sendable, Equatable {
         case requestedSeed, cacheImagesInMemory, imageCacheLimitMB
         case modelArchitecture, scalarLoss, modelBlocks, optimizer, weightDecay, beta1, beta2, momentum, gradientAccumulationSteps, gradientClipNorm
         case gradientClipPolicy, gradientClipWarmupStartNorm, gradientClipWarmupUpdates
-        case learningRateSchedule, warmupEpochs, minimumLearningRateRatio, cropRefresh, augmentationRefresh, device
+        case learningRateSchedule, warmupEpochs, warmupUpdates, minimumLearningRateRatio, cropRefresh, augmentationRefresh, device
         case validationFraction, validationSeed, earlyStoppingPatience, exportBestWeights, checkpointEveryEpochs
+        case excludeNormAndBiasFromWeightDecay, useEMA, emaDecay, exportEMAWeights
+        case cropsPerHighResImage, validationCropsPerImage
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -285,6 +329,7 @@ public struct TrainingSettings: Codable, Sendable, Equatable {
         gradientClipWarmupUpdates = try c.decodeIfPresent(Int.self, forKey: .gradientClipWarmupUpdates) ?? d.gradientClipWarmupUpdates
         learningRateSchedule = try c.decodeIfPresent(TrainingLearningRateSchedule.self, forKey: .learningRateSchedule) ?? d.learningRateSchedule
         warmupEpochs = try c.decodeIfPresent(Int.self, forKey: .warmupEpochs) ?? d.warmupEpochs
+        warmupUpdates = try c.decodeIfPresent(Int.self, forKey: .warmupUpdates) ?? d.warmupUpdates
         minimumLearningRateRatio = try c.decodeIfPresent(Double.self, forKey: .minimumLearningRateRatio) ?? d.minimumLearningRateRatio
         cropRefresh = try c.decodeIfPresent(TrainingRefresh.self, forKey: .cropRefresh) ?? d.cropRefresh
         augmentationRefresh = try c.decodeIfPresent(TrainingRefresh.self, forKey: .augmentationRefresh) ?? d.augmentationRefresh
@@ -294,5 +339,11 @@ public struct TrainingSettings: Codable, Sendable, Equatable {
         earlyStoppingPatience = try c.decodeIfPresent(Int.self, forKey: .earlyStoppingPatience) ?? d.earlyStoppingPatience
         exportBestWeights = try c.decodeIfPresent(Bool.self, forKey: .exportBestWeights) ?? d.exportBestWeights
         checkpointEveryEpochs = try c.decodeIfPresent(Int.self, forKey: .checkpointEveryEpochs) ?? d.checkpointEveryEpochs
+        excludeNormAndBiasFromWeightDecay = try c.decodeIfPresent(Bool.self, forKey: .excludeNormAndBiasFromWeightDecay) ?? d.excludeNormAndBiasFromWeightDecay
+        useEMA = try c.decodeIfPresent(Bool.self, forKey: .useEMA) ?? d.useEMA
+        emaDecay = try c.decodeIfPresent(Double.self, forKey: .emaDecay) ?? d.emaDecay
+        exportEMAWeights = try c.decodeIfPresent(Bool.self, forKey: .exportEMAWeights) ?? d.exportEMAWeights
+        cropsPerHighResImage = try c.decodeIfPresent(Int.self, forKey: .cropsPerHighResImage) ?? d.cropsPerHighResImage
+        validationCropsPerImage = try c.decodeIfPresent(Int.self, forKey: .validationCropsPerImage) ?? d.validationCropsPerImage
     }
 }

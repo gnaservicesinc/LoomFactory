@@ -339,12 +339,16 @@ final class FactoryModel {
                 value.scalarLoss = checkpoint.scalarLoss
             }
         }
-        if value.modelArchitecture == NativeArchitecture.compactIdentifier {
+        if value.isCompactArchitecture {
             if let trainingScalarLossOverride, trainingScalarLossOverride.isCompactObjective {
                 value.scalarLoss = trainingScalarLossOverride
-            } else if !value.scalarLoss.isCompactObjective { value.scalarLoss = .linearDetailV1 }
+            } else if !value.scalarLoss.isCompactObjective {
+                value.scalarLoss = value.modelArchitecture == NativeArchitecture.compactV2Identifier ? .sharpDetailV2 : .linearDetailV1
+            }
         } else if selectedMap != .normal, let trainingScalarLossOverride {
             value.scalarLoss = trainingScalarLossOverride
+        } else if value.scalarLoss.isCompactObjective {
+            value.scalarLoss = selectedMap == .roughness ? .logitCrossEntropyV2 : .absoluteV1
         }
         return value
     }
@@ -604,7 +608,7 @@ final class FactoryModel {
         training.exaggerateFeatures = map == .depth && training.exaggerateFeatures
         let configuredTraining = training
         let start = trainingStart
-        let objective = selectedMap == .normal && training.modelArchitecture != NativeArchitecture.compactIdentifier ? nil : trainingScalarLossOverride
+        let objective = selectedMap == .normal && !training.isCompactArchitecture ? nil : trainingScalarLossOverride
         let label = runLabel
         let onProgress = progressHandler()
         let current = generation
@@ -1330,9 +1334,14 @@ final class FactoryModel {
         }
     }
 
+    var hasSaveableTrainingCheckpoint: Bool {
+        isTraining && (lastCheckpointDirectory != nil
+            || ((trainingProgress.map { $0.completedSteps > ($0.priorSteps ?? 0) } ?? false)))
+    }
+
     func cancel() {
         guard let project, busy else { return }
-        if isTraining && trainingProgress != nil { saveAndStopTraining(); return }
+        if hasSaveableTrainingCheckpoint { saveAndStopTraining(); return }
         operation?.cancel()
         Task { await project.cancelTraining() }
         activityTitle = "Stopping safely…"
@@ -1379,18 +1388,29 @@ final class FactoryModel {
     /// A failed checkpoint returns promptly and keeps the app and run alive.
     func saveTrainingAndPrepareForTermination() async -> Bool {
         if !isTraining { return await prepareForTermination() }
-        if trainingProgress == nil {
-            // Source downloads precede the first trainable update. Stop them
-            // through task cancellation; there is no new checkpoint to save.
+        if let checkpointOperation, checkpointRequestPending {
+            let alreadyStopping = checkpointWillStop
+            guard await checkpointOperation.value else { return false }
+            if isTraining && !alreadyStopping {
+                if !hasSaveableTrainingCheckpoint {
+                    cancel()
+                    await waitForTrainingToFinish()
+                    return !busy && !isTraining
+                }
+                saveAndStopTraining()
+                guard let nextOp = self.checkpointOperation, await nextOp.value else { return false }
+            }
+            await waitForTrainingToFinish()
+            guard !busy, !isTraining else { return false }
+            return await prepareForTermination()
+        }
+        if !hasSaveableTrainingCheckpoint {
+            // Stop before update 1 through task cancellation without queuing a save.
             cancel()
             await waitForTrainingToFinish()
             return !busy && !isTraining
         }
-        if let checkpointOperation, checkpointRequestPending {
-            let alreadyStopping = checkpointWillStop
-            guard await checkpointOperation.value else { return false }
-            if isTraining && !alreadyStopping { saveAndStopTraining() }
-        } else { saveAndStopTraining() }
+        saveAndStopTraining()
         guard let checkpointOperation, await checkpointOperation.value else { return false }
         await waitForTrainingToFinish()
         guard !busy, !isTraining else { return false }
@@ -1439,6 +1459,10 @@ final class FactoryModel {
             } catch {
                 guard generation == current else { return }
                 if Task.isCancelled || error is CancellationError || error is TrainingSavedStop {
+                    let value = try? await project.snapshot()
+                    guard generation == current else { return }
+                    if let value { await adopt(value, restoreSettings: false) }
+                    guard generation == current else { return }
                     busy = false
                     isTraining = false
                     activityTitle = error is TrainingSavedStop ? "Checkpoint saved · training stopped" : "Stopped"
@@ -1446,11 +1470,17 @@ final class FactoryModel {
                         checkpointStatus = status.replacingOccurrences(of: "; stopping…", with: "; training stopped")
                     }
                     progress = nil
-                    if let value = try? await project.snapshot() { await adopt(value, restoreSettings: false) }
                 } else {
                     let failure = error
-                    do { await adopt(try await project.snapshot(), restoreSettings: false) }
-                    catch { invalidateSnapshot(error) }
+                    do {
+                        let value = try await project.snapshot()
+                        guard generation == current else { return }
+                        await adopt(value, restoreSettings: false)
+                    } catch {
+                        guard generation == current else { return }
+                        invalidateSnapshot(error)
+                    }
+                    guard generation == current else { return }
                     fail(failure)
                 }
             }

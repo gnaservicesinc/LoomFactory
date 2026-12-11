@@ -37,7 +37,7 @@ struct LoomFactoryApp: App {
                     .keyboardShortcut("s")
                     .disabled(!model.isTraining || model.trainingProgress == nil)
                 Button("Save & Stop Training") { model.saveAndStopTraining() }
-                    .disabled(!model.isTraining || model.trainingProgress == nil)
+                    .disabled(!model.hasSaveableTrainingCheckpoint)
             }
         }
     }

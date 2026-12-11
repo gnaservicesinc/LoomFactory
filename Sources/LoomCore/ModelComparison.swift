@@ -101,8 +101,10 @@ private enum ComparisonWorker {
         let size = models.map(\.imageSize).min()!
         // Compare the same original pixels at a grid both constructors accept.
         // Reducing the crop extent never resamples or pads a source image.
-        return models.contains { $0.artifact.architecture == NativeArchitecture.compactIdentifier }
-            ? size - size % 8 : size
+        return models.contains {
+            $0.artifact.architecture == NativeArchitecture.compactIdentifier ||
+            $0.artifact.architecture == NativeArchitecture.compactV2Identifier
+        } ? size - size % 8 : size
     }
 
     static func models(_ ids: [String], artifacts: [ModelArtifact], projectFolder: URL, projectID: String,
@@ -124,7 +126,7 @@ private enum ComparisonWorker {
                   let size = descriptor["image_size"] as? Int, (32...8192).contains(size) else {
                 throw LoomError("The saved model descriptor does not match this source project.")
             }
-            if artifact.architecture == NativeArchitecture.compactIdentifier {
+            if artifact.architecture == NativeArchitecture.compactIdentifier || artifact.architecture == NativeArchitecture.compactV2Identifier {
                 _ = try TrainingRunFiles.nativeArchitecture(from: descriptor, map: map)
                 guard size % 8 == 0 else {
                     throw LoomError("Compact native models require image dimensions that are multiples of eight.")
@@ -254,20 +256,49 @@ private enum ComparisonWorker {
     }
 
     static func predict(_ url: URL, input: [Float], size: Int, channels: Int, cancellation: NativeCancellation) throws -> [Float] {
-        let compiled = try MLModel.compileModel(at: url)
-        defer { try? FileManager.default.removeItem(at: compiled) }
-        let configuration = MLModelConfiguration(); configuration.computeUnits = .all
-        let model = try MLModel(contentsOf: compiled, configuration: configuration)
-        try cancellation.check()
-        let array = try MLMultiArray(shape: [1, 3, NSNumber(value: size), NSNumber(value: size)], dataType: .float32)
-        for index in input.indices { array[index] = NSNumber(value: input[index]) }
-        let features = try model.prediction(from: MLDictionaryFeatureProvider(dictionary: ["rgb": array]))
-        guard let output = features.featureValue(for: "material_map")?.multiArrayValue,
-              output.shape.map(\.intValue) == [1, channels, size, size] else { throw LoomError("Saved model output does not match the common crop dimensions.") }
-        let result = (0..<output.count).map { output[$0].floatValue }
-        guard result.allSatisfy(\.isFinite) else { throw LoomError("Saved model produced non-finite comparison pixels.") }
-        try cancellation.check()
-        return result
+        try autoreleasepool {
+            let compiled = try MLModel.compileModel(at: url)
+            defer { try? FileManager.default.removeItem(at: compiled) }
+            let configuration = MLModelConfiguration(); configuration.computeUnits = .cpuOnly
+            let model = try MLModel(contentsOf: compiled, configuration: configuration)
+            try cancellation.check()
+            let array = try MLMultiArray(shape: [1, 3, NSNumber(value: size), NSNumber(value: size)], dataType: .float32)
+            let inputStrides = array.strides.map(\.intValue)
+            let inputPointer = array.dataPointer.assumingMemoryBound(to: Float.self)
+            for c in 0..<3 {
+                let srcBase = c * size * size
+                for y in 0..<size {
+                    let dstRow = c * inputStrides[1] + y * inputStrides[2]
+                    let srcRow = srcBase + y * size
+                    for x in 0..<size {
+                        inputPointer[dstRow + x * inputStrides[3]] = input[srcRow + x]
+                    }
+                }
+            }
+            let features = try model.prediction(from: MLDictionaryFeatureProvider(dictionary: ["rgb": array]))
+            guard let output = features.featureValue(for: "material_map")?.multiArrayValue,
+                  output.shape.map(\.intValue) == [1, channels, size, size] else { throw LoomError("Saved model output does not match the common crop dimensions.") }
+            var result = [Float](repeating: 0, count: channels * size * size)
+            if output.dataType == .float32 {
+                let outStrides = output.strides.map(\.intValue)
+                let outPointer = output.dataPointer.assumingMemoryBound(to: Float.self)
+                for c in 0..<channels {
+                    let dstBase = c * size * size
+                    for y in 0..<size {
+                        let srcRow = c * outStrides[1] + y * outStrides[2]
+                        let dstRow = dstBase + y * size
+                        for x in 0..<size {
+                            result[dstRow + x] = outPointer[srcRow + x * outStrides[3]]
+                        }
+                    }
+                }
+            } else {
+                result = (0..<output.count).map { output[$0].floatValue }
+            }
+            guard result.allSatisfy(\.isFinite) else { throw LoomError("Saved model produced non-finite comparison pixels.") }
+            try cancellation.check()
+            return result
+        }
     }
 
     static func meanAbsoluteError(_ a: [Float], _ b: [Float]) -> Double {

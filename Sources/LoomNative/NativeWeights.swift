@@ -81,13 +81,27 @@ public enum NativeWeights {
             }
             intervals.append((offsets[0], offsets[1]))
             let base = headerEnd + offsets[0]
-            let values: [Float] = data.withUnsafeBytes { bytes in
-                (0..<count).map { index in
-                    if type == "F32" {
-                        return Float(bitPattern: bytes.loadUnaligned(fromByteOffset: base + index * 4, as: UInt32.self).littleEndian)
+            let values: [Float]
+            if type == "F32" && CFByteOrderGetCurrent() == Int(CFByteOrderLittleEndian.rawValue) {
+                values = [Float](unsafeUninitializedCapacity: count) { destination, initializedCount in
+                    if count > 0 {
+                        data.withUnsafeBytes { bytes in
+                            destination.baseAddress!.withMemoryRebound(to: UInt8.self, capacity: byteCount) { dst in
+                                dst.initialize(from: bytes.baseAddress!.advanced(by: base).assumingMemoryBound(to: UInt8.self), count: byteCount)
+                            }
+                        }
                     }
-                    let bits = bytes.loadUnaligned(fromByteOffset: base + index * 2, as: UInt16.self).littleEndian
-                    return type == "F16" ? Float(Float16(bitPattern: bits)) : Float(bitPattern: UInt32(bits) << 16)
+                    initializedCount = count
+                }
+            } else {
+                values = data.withUnsafeBytes { bytes in
+                    (0..<count).map { index in
+                        if type == "F32" {
+                            return Float(bitPattern: bytes.loadUnaligned(fromByteOffset: base + index * 4, as: UInt32.self).littleEndian)
+                        }
+                        let bits = bytes.loadUnaligned(fromByteOffset: base + index * 2, as: UInt16.self).littleEndian
+                        return type == "F16" ? Float(Float16(bitPattern: bits)) : Float(bitPattern: UInt32(bits) << 16)
+                    }
                 }
             }
             let tensor = NativeTensor(shape: shape, values: values)
@@ -107,8 +121,28 @@ public enum NativeWeights {
         guard try elementCount(tensor.shape, name: name) == tensor.values.count else {
             throw NativeIOError.invalid("Weight \(name) has a shape inconsistent with its values.")
         }
-        guard tensor.values.allSatisfy(\.isFinite) else {
+        guard isAllFinite(tensor.values) else {
             throw NativeIOError.invalid("Weight \(name) contains non-finite values.")
+        }
+    }
+
+    private static func isAllFinite(_ values: [Float]) -> Bool {
+        values.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress else { return true }
+            let count = values.count
+            let expMask = SIMD8<UInt32>(repeating: 0x7f80_0000)
+            var index = 0
+            while index + 8 <= count {
+                let bits = base.advanced(by: index * 4).loadUnaligned(as: SIMD8<UInt32>.self)
+                if any((bits & expMask) .== expMask) { return false }
+                index += 8
+            }
+            while index < count {
+                let bits = base.advanced(by: index * 4).loadUnaligned(as: UInt32.self)
+                if (bits & 0x7f80_0000) == 0x7f80_0000 { return false }
+                index += 1
+            }
+            return true
         }
     }
 

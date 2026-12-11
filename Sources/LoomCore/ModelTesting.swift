@@ -173,9 +173,10 @@ enum ModelTestWorker {
         guard model.weightsSHA256 == (try NativeFactoryTraining.sha(model.weightsURL, cancellation: cancellation)) else {
             throw LoomError("The selected weights changed before testing started. Choose the saved version again.")
         }
+        let isWholeFieldCompact = model.architecture.isCompact && !model.architecture.isCompactV2
         var memoryAdmission: [String: Any]?
         var admittedDimensions: (width: Int, height: Int)?
-        if model.architecture.isCompact {
+        if isWholeFieldCompact {
             let options = [kCGImageSourceShouldCache: false] as CFDictionary
             guard let source = CGImageSourceCreateWithURL(original as CFURL, options),
                   let metadata = CGImageSourceCopyPropertiesAtIndex(source, 0, options) as? [CFString: Any],
@@ -206,7 +207,7 @@ enum ModelTestWorker {
         let image = try autoreleasepool { try NativeImages.readRGB(from: original, cancellation: cancellation) }
         NativeImages.clearDecodedPixelCache()
         try cancellation.check()
-        if model.architecture.isCompact {
+        if isWholeFieldCompact {
             guard admittedDimensions?.width == image.width, admittedDimensions?.height == image.height else {
                 throw LoomError("The diffuse image dimensions changed after its memory preflight. Run the test again on the completed image.")
             }
@@ -220,7 +221,7 @@ enum ModelTestWorker {
             progress(.init(type: "status", message: "Loading saved \(model.source == .checkpoint ? "checkpoint" : "model")…"))
             let weights = try NativeWeights.read(from: model.weightsURL)
             let session = try NativeTrainingSession(architecture: model.architecture,
-                options: NativeTrainingOptions(scalarLoss: model.architecture.isCompact ? .linearDetailV1 : .absoluteV1),
+                options: NativeTrainingOptions(scalarLoss: model.architecture.isCompact ? (model.architecture.isCompactV2 ? .sharpDetailV2 : .linearDetailV1) : .absoluteV1),
                 seed: 0, weights: weights, cancellation: cancellation)
             predictor = { input, height, width in
                 try session.predict(input: input, batchSize: 1, height: height, width: width)
@@ -228,13 +229,16 @@ enum ModelTestWorker {
         }
         // Fixed tile dimensions bound GPU scratch use even for an 8K original.
         // Source pixels retain their native coordinates and numeric precision.
+        let useWholeFieldCompact = isWholeFieldCompact
+            || (model.architecture.isCompactV2 && image.width <= 1024 && image.height <= 1024
+                && model.architecture.supportsGrid(height: image.height, width: image.width))
         let tileSize: Int, tileCount: Int, overlap: Int
         let stitching: String
         var contextRecord: [String: Any]?
         let pixels: [Float]
-        if model.architecture.isCompact {
-            // Compact channel attention uses the complete field's mean. Tiling
-            // changes its math even when overlaps would hide a visible seam.
+        if useWholeFieldCompact {
+            // Compact v1 channel attention uses the complete field's mean.
+            // Compact v2 images up to 1024x1024 also execute cleanly in a single pass.
             tileSize = max(image.width, image.height); tileCount = 1; overlap = 0
             stitching = "whole-field-v1"
             var input = [Float](repeating: 0, count: image.values.count)
@@ -249,8 +253,11 @@ enum ModelTestWorker {
                   pixels.allSatisfy(\.isFinite) else { throw LoomError("The saved compact model produced invalid native output pixels.") }
         } else if boundaryHandling == .context {
             let (halo, phase) = try ModelTestContextPlan.halo(for: model.architecture)
+            let contextTileSize = model.architecture.isCompactV2
+                ? min(1024, max(320, (model.imageSize / 8) * 8))
+                : min(1024, model.imageSize)
             let plan = try ModelTestContextPlan(width: image.width, height: image.height,
-                tileSize: min(1024, model.imageSize), halo: halo, phase: phase)
+                tileSize: contextTileSize, halo: halo, phase: phase)
             tileSize = max(plan.inputWidth, plan.inputHeight); tileCount = plan.tiles.count; overlap = 2 * halo
             stitching = ModelTestBoundaryHandling.context.rawValue
             contextRecord = ["halo": halo, "phase_alignment": phase,
@@ -259,13 +266,21 @@ enum ModelTestWorker {
                 "outside_image_extension": "reflect-without-endpoint-repeat",
                 "source_files_modified": false, "output_resized": false]
             pixels = try ModelTestImage.predictContext(image: image, plan: plan, map: model.map,
+                rawLinear: model.architecture.usesLinearOutput,
                 cancellation: cancellation, progress: progress, predictor: predictor)
         } else {
-            tileSize = min(1024, model.imageSize)
+            tileSize = model.architecture.isCompactV2
+                ? max(32, min(1024, (model.imageSize / 8) * 8))
+                : min(1024, model.imageSize)
+            if model.architecture.isCompactV2,
+               image.width < 32 || image.height < 32 || image.width % 8 != 0 || image.height % 8 != 0 {
+                throw LoomError("Legacy overlap mode for Compact NAF v2 requires native image dimensions of at least 32 pixels and multiples of eight. Choose context-tiled boundary handling instead.")
+            }
             stitching = ModelTestBoundaryHandling.legacy.rawValue
             let plan = try ModelTestTilePlan(width: image.width, height: image.height, tileSize: tileSize)
             tileCount = plan.tiles.count; overlap = plan.overlap
             pixels = try ModelTestImage.predict(image: image, plan: plan, map: model.map,
+                rawLinear: model.architecture.usesLinearOutput,
                 cancellation: cancellation, progress: progress, predictor: predictor)
         }
         let statistics = try ModelTestOutputStatistics(values: pixels, cancellation: cancellation)
@@ -282,7 +297,7 @@ enum ModelTestWorker {
             width: image.width, height: image.height, to: staging.appendingPathComponent(name), cancellation: cancellation)
         try ModelTestImage.writePNG(pixels, channels: model.architecture.outputChannels,
             width: image.width, height: image.height, to: staging.appendingPathComponent(previewName),
-            clampPreview: model.architecture.isCompact, cancellation: cancellation)
+            clampPreview: model.architecture.usesLinearOutput, cancellation: cancellation)
         try cancellation.check()
         guard inputHash == (try NativeFactoryTraining.sha(original, cancellation: cancellation)) else {
             throw LoomError("The diffuse image changed during testing. Run the test again on the completed image.")
@@ -291,16 +306,16 @@ enum ModelTestWorker {
             throw LoomError("The saved weights changed during testing. Choose the version again.")
         }
         let note = (saturationNote.map { $0 + " " } ?? "")
-            + (model.architecture.isCompact
+            + (useWholeFieldCompact
                 ? "Original \(image.width) × \(image.height) resolution; one complete native field, with raw linear output. "
                 : boundaryHandling == .context
                     ? "Original \(image.width) × \(image.height) resolution; \(tileCount) context tiles. Border-affected margins are discarded; temporary context beyond the image is reflected. Original files and pixel scale are unchanged. "
                     : "Original \(image.width) × \(image.height) resolution; \(tileCount) overlapping native tile\(tileCount == 1 ? "" : "s"). Legacy overlap blending includes tile-border predictions. ")
-            + (model.map == .normal && !model.architecture.isCompact
+            + (model.map == .normal && !model.architecture.usesLinearOutput
                 ? (boundaryHandling == .context ? "OpenGL normal vectors are normalized after valid-core assembly. "
                     : "OpenGL normal vectors are normalized after blending. ") : "")
             + "The canonical EXR stores the Float32 prediction values without clamping or normalization. "
-            + (model.architecture.isCompact ? "The PNG preview clamps to [0,1] before 16-bit quantization, without per-output normalization."
+            + (model.architecture.usesLinearOutput ? "The PNG preview clamps to [0,1] before 16-bit quantization, without per-output normalization."
                 : "The PNG preview uses fixed [0,1] values quantized to 16 bits, without per-output normalization.")
         try NativeFactoryTraining.writeJSON(["schema": "loom-factory-model-test-v1", "run_id": model.runID,
             "checkpoint_id": model.checkpointID as Any? ?? NSNull(), "model_name": model.modelName as Any? ?? NSNull(),
@@ -316,9 +331,9 @@ enum ModelTestWorker {
             "output_diagnostic": saturationNote as Any? ?? NSNull(),
             "width": image.width, "height": image.height, "tile_size": tileSize, "tile_count": tileCount,
             "overlap": overlap, "stitching": stitching, "context": contextRecord as Any? ?? NSNull(),
-            "normal_output_transform": model.map == .normal && !model.architecture.isCompact
+            "normal_output_transform": model.map == .normal && !model.architecture.usesLinearOutput
                 ? (boundaryHandling == .context ? "unit-normalize-after-valid-core" : "unit-normalize-after-blending") : "none",
-            "head_activation": model.architecture.isCompact ? "linear" : "sigmoid",
+            "head_activation": model.architecture.descriptor["head_activation"] as? String ?? (model.architecture.usesLinearOutput ? "linear" : "sigmoid"),
             "memory_admission": memoryAdmission as Any? ?? NSNull(),
             "normal_convention": model.map == .normal ? "OpenGL" as Any : NSNull(),
             "created_at": ISO8601DateFormatter().string(from: .now), "note": note],

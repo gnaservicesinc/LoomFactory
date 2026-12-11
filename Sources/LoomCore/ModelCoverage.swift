@@ -284,12 +284,21 @@ private func modelSlot(for artifact: ModelArtifact) -> ModelSlot? {
 
 /// File revisions include inode and change time so same-size replacements cannot retain approval.
 /// The cache avoids rehashing large weights on every UI refresh; all paths are revalidated first.
-private enum ManagedArtifactFiles {
+enum ManagedArtifactFiles {
     private final class Cache: @unchecked Sendable {
+        static let maxEntries = 512
         let lock = NSLock()
         var hashes: [String: (revision: String, hash: String)] = [:]
+        var order: [String] = []
     }
     private static let cache = Cache()
+
+    static func clearCache() {
+        cache.lock.lock()
+        cache.hashes.removeAll()
+        cache.order.removeAll()
+        cache.lock.unlock()
+    }
 
     static func regularUnlinked(_ file: URL) throws {
         let values = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
@@ -400,7 +409,14 @@ private enum ManagedArtifactFiles {
               after.st_ctimespec.tv_sec == info.st_ctimespec.tv_sec, after.st_ctimespec.tv_nsec == info.st_ctimespec.tv_nsec else {
             throw LoomError("The saved model changed while it was being checked. Try again.")
         }
-        cache.lock.lock(); cache.hashes[file.path] = (revision, value); cache.lock.unlock()
+        cache.lock.lock()
+        if cache.hashes[file.path] == nil { cache.order.append(file.path) }
+        cache.hashes[file.path] = (revision, value)
+        while cache.order.count > Cache.maxEntries {
+            let evicted = cache.order.removeFirst()
+            cache.hashes.removeValue(forKey: evicted)
+        }
+        cache.lock.unlock()
         return value
     }
 

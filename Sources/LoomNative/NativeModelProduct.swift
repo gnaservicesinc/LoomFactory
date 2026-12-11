@@ -32,6 +32,7 @@ public struct NativeArchitectureConstructor: Sendable {
         .init(id: NativeArchitecture.pyramidIdentifier, photo: false),
         .init(id: NativeArchitecture.pyramidV2Identifier, photo: false),
         .init(id: NativeArchitecture.compactIdentifier, photo: false),
+        .init(id: NativeArchitecture.compactV2Identifier, photo: false),
         .init(id: NativeArchitecture.photoCompactIdentifier, photo: true)
     ]
 }
