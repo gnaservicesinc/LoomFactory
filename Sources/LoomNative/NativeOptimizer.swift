@@ -201,13 +201,6 @@ extension MPSGraph {
         var updatedEMA: [String: MPSGraphTensor] = [:]
         var finite = scalar(0)
 
-        func accumulateFiniteCheck(_ tensor: MPSGraphTensor) {
-            let invalid = select(predicate: isFinite(with: tensor, name: nil),
-                                 trueTensor: scalar(0), falseTensor: scalar(1), name: nil)
-            let proof = reductionMaximum(with: invalid, axes: nil, name: nil)
-            finite = addition(finite, reshape(proof, shape: [], name: nil), name: nil)
-        }
-
         let oneMinusEMADecay = emaDecayRate.map { subtraction(scalar(1), $0, name: nil) }
 
         for name in sortedNames {
@@ -218,26 +211,31 @@ extension MPSGraph {
             if applyDecay && (options.optimizer == "adam" || options.optimizer == "sgd") {
                 gradient = addition(gradient, scaled(parameter, options.weightDecay), name: nil)
             }
+            var paramFiniteMask: MPSGraphTensor?
+            func trackFinite(_ tensor: MPSGraphTensor) {
+                let isTensorFinite = isFinite(with: tensor, name: nil)
+                paramFiniteMask = paramFiniteMask.map { logicalAND($0, isTensorFinite, name: nil) } ?? isTensorFinite
+            }
             let direction: MPSGraphTensor
             let oldFirst = first[name]!
             if options.optimizer == "sgd" {
                 let buffer = addition(scaled(oldFirst, options.momentum), gradient, name: nil)
                 updatedFirst[name] = buffer
-                accumulateFiniteCheck(buffer)
+                trackFinite(buffer)
                 direction = buffer
             } else if options.optimizer == "lion" {
                 let blend = addition(scaled(oldFirst, options.beta1), scaled(gradient, 1 - options.beta1), name: nil)
                 direction = sign(with: blend, name: nil)
                 let nextFirst = addition(scaled(oldFirst, options.beta2), scaled(gradient, 1 - options.beta2), name: nil)
                 updatedFirst[name] = nextFirst
-                accumulateFiniteCheck(nextFirst)
+                trackFinite(nextFirst)
             } else {
                 let moment = addition(scaled(oldFirst, options.beta1), scaled(gradient, 1 - options.beta1), name: nil)
                 let variance = addition(scaled(second[name]!, options.beta2),
                     scaled(square(with: gradient, name: nil), 1 - options.beta2), name: nil)
                 updatedFirst[name] = moment; updatedSecond[name] = variance
-                accumulateFiniteCheck(moment)
-                accumulateFiniteCheck(variance)
+                trackFinite(moment)
+                trackFinite(variance)
                 let correctedMoment = division(moment, firstCorrection, name: nil)
                 let denominator = addition(squareRoot(with: division(variance, secondCorrection, name: nil), name: nil), scalar(1e-8), name: nil)
                 direction = division(correctedMoment, denominator, name: nil)
@@ -249,7 +247,7 @@ extension MPSGraph {
             }
             let nextParameter = subtraction(value, multiplication(rate, direction, name: nil), name: nil)
             updated[name] = nextParameter
-            accumulateFiniteCheck(nextParameter)
+            trackFinite(nextParameter)
 
             if let emaDecayRate, let oneMinusEMADecay, let oldEMA = ema[name] {
                 let nextEMA = addition(
@@ -257,7 +255,12 @@ extension MPSGraph {
                     multiplication(nextParameter, oneMinusEMADecay, name: nil),
                     name: nil)
                 updatedEMA[name] = nextEMA
-                accumulateFiniteCheck(nextEMA)
+                trackFinite(nextEMA)
+            }
+            if let paramFiniteMask {
+                let invalid = select(predicate: paramFiniteMask, trueTensor: scalar(0), falseTensor: scalar(1), name: nil)
+                let proof = reductionMaximum(with: invalid, axes: nil, name: nil)
+                finite = addition(finite, reshape(proof, shape: [], name: nil), name: nil)
             }
         }
         return NativeOptimizerOutputs(norm: norm, valid: finite, updated: updated,

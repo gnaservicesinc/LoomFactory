@@ -172,9 +172,8 @@ public struct TrainingSettings: Codable, Sendable, Equatable {
         self.requestedSeed = nil
         self.cacheImagesInMemory = cacheImagesInMemory; self.imageCacheLimitMB = imageCacheLimitMB
         self.modelArchitecture = modelArchitecture
-        if modelArchitecture == NativeArchitecture.compactV2Identifier && scalarLoss == .logitCrossEntropyV2 {
-            self.scalarLoss = .sharpDetailV2
-        } else if modelArchitecture == NativeArchitecture.compactIdentifier && scalarLoss == .logitCrossEntropyV2 {
+        if (modelArchitecture == NativeArchitecture.compactIdentifier || modelArchitecture == NativeArchitecture.compactV2Identifier)
+            && scalarLoss == .logitCrossEntropyV2 {
             self.scalarLoss = .linearDetailV1
         } else {
             self.scalarLoss = scalarLoss
@@ -231,7 +230,7 @@ public struct TrainingSettings: Codable, Sendable, Equatable {
     /// and objective. A new run must not silently reinterpret a saved recipe.
     public mutating func useFullResolutionForFreshRun(map: MapRole) {
         if isCompactArchitecture && !scalarLoss.isCompactObjective {
-            scalarLoss = modelArchitecture == NativeArchitecture.compactV2Identifier ? .sharpDetailV2 : .linearDetailV1
+            scalarLoss = .linearDetailV1
         }
     }
     public var validationIssue: String? {

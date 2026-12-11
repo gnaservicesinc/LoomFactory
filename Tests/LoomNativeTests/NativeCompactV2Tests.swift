@@ -53,7 +53,7 @@ final class NativeCompactV2Tests: XCTestCase {
         XCTAssertEqual(weights.mapValues(\.shape), architecture.parameterShapes)
         XCTAssertEqual(weights, NativeCompactNetwork.initialWeights(architecture: architecture, seed: 23))
         XCTAssertNotEqual(weights, NativeCompactNetwork.initialWeights(architecture: architecture, seed: 24))
-        XCTAssertEqual(weights["stem_scale"]!.values, Array(repeating: Float(0.1), count: 16))
+        XCTAssertEqual(weights["stem_scale"]!.values, Array(repeating: Float(0), count: 16))
         XCTAssertEqual(weights["output.bias"]!.values, [0.5])
         XCTAssertEqual(weights["encoder.2.attention.bias"]!.values, Array(repeating: Float(1), count: 64))
         XCTAssertEqual(weights["middle.2.attention.bias"]!.values, Array(repeating: Float(1), count: 128))

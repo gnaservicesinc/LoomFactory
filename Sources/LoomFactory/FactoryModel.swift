@@ -343,7 +343,7 @@ final class FactoryModel {
             if let trainingScalarLossOverride, trainingScalarLossOverride.isCompactObjective {
                 value.scalarLoss = trainingScalarLossOverride
             } else if !value.scalarLoss.isCompactObjective {
-                value.scalarLoss = value.modelArchitecture == NativeArchitecture.compactV2Identifier ? .sharpDetailV2 : .linearDetailV1
+                value.scalarLoss = .linearDetailV1
             }
         } else if selectedMap != .normal, let trainingScalarLossOverride {
             value.scalarLoss = trainingScalarLossOverride

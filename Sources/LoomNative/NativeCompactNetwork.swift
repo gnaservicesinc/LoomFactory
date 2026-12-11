@@ -172,7 +172,8 @@ enum NativeCompactNetwork {
     static func initialValuesV2(name: String, shape: [Int], random: inout NativeRandom) -> [Float] {
         let count = shape.reduce(1, *)
         if name.contains(".norm"), name.hasSuffix(".weight") { return Array(repeating: 1, count: count) }
-        if name.hasSuffix(".beta") || name.hasSuffix(".gamma") || name == "stem_scale" { return Array(repeating: 0.1, count: count) }
+        if name == "stem_scale" { return Array(repeating: 0, count: count) }
+        if name.hasSuffix(".beta") || name.hasSuffix(".gamma") { return Array(repeating: 0.1, count: count) }
         if name.hasSuffix(".attention.bias") { return Array(repeating: 1, count: count) }
         if name == "output.bias" { return count == 3 ? [0.5, 0.5, 1] : [0.5] }
         if name.hasSuffix(".bias") { return Array(repeating: 0, count: count) }

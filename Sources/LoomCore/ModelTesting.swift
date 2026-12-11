@@ -221,7 +221,7 @@ enum ModelTestWorker {
             progress(.init(type: "status", message: "Loading saved \(model.source == .checkpoint ? "checkpoint" : "model")…"))
             let weights = try NativeWeights.read(from: model.weightsURL)
             let session = try NativeTrainingSession(architecture: model.architecture,
-                options: NativeTrainingOptions(scalarLoss: model.architecture.isCompact ? (model.architecture.isCompactV2 ? .sharpDetailV2 : .linearDetailV1) : .absoluteV1),
+                options: NativeTrainingOptions(scalarLoss: model.architecture.isCompact ? .linearDetailV1 : .absoluteV1),
                 seed: 0, weights: weights, cancellation: cancellation)
             predictor = { input, height, width in
                 try session.predict(input: input, batchSize: 1, height: height, width: width)

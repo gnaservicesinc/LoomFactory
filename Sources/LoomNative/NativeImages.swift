@@ -165,7 +165,7 @@ public enum NativeImages {
 
     /// Fused single-pass crop + flip + conversion directly from cached raw
     /// pixel bytes to NCHW Float32, eliminating intermediate HWC allocations.
-    private static func fastCropNCHW(_ image: NativeRawPixels, transform: NativeCropTransform, role: String,
+    static func fastCropNCHW(_ image: NativeRawPixels, transform: NativeCropTransform, role: String,
                                      url: URL, normalConvention: String, cancellation: NativeCancellation?) throws -> [Float]? {
         let size = transform.size, offsetX = transform.x, offsetY = transform.y
         guard size > 0, offsetX >= 0, offsetY >= 0,
@@ -442,13 +442,19 @@ public enum NativeImages {
         try numericPixels(storedPixels(url, cancellation: cancellation), region: nil, url: url, cancellation: cancellation)
     }
 
+    private static let heavyDecodeGate = NativeHeavyDecodeGate(limit: 1)
+
     private static func storedPixels(_ url: URL, cancellation: NativeCancellation?, imageCache: NativeImageCache? = nil) throws -> NativeRawPixels {
         try cancellation?.check()
         let rawPixelCache = (imageCache ?? defaultImageCache).rawPixels
         let key = try NativeRawPixelKey(url)
         return try rawPixelCache.loadOrDecode(key, cancellation: cancellation) {
-            try autoreleasepool {
+            let heavy = key.size >= 32 * 1024 * 1024
+            if heavy { try heavyDecodeGate.acquire(cancellation: cancellation) }
+            defer { if heavy { heavyDecodeGate.release() } }
+            return try autoreleasepool {
                 try cancellation?.check()
+                let decodeStart = ProcessInfo.processInfo.systemUptime
                 let supported = ["png", "jpg", "jpeg", "tif", "tiff", "exr", "heic", "heif", "bmp", "webp"]
                 guard supported.contains(url.pathExtension.lowercased()) else {
                     throw NativeIOError.unsupported("The native image decoder does not support \(url.pathExtension) texture sources.")
@@ -486,28 +492,146 @@ public enum NativeImages {
                       image.colorSpace?.model == .rgb || image.colorSpace?.model == .monochrome else {
                     throw NativeIOError.unsupported("Unsupported native pixel layout in \(url.lastPathComponent): \(bits)-bit components.")
                 }
-                let components = image.bitsPerPixel / bits
+                var components = image.bitsPerPixel / bits
                 let channels = image.colorSpace?.model == .rgb ? 3 : 1
                 let alpha = image.alphaInfo
-                let leadingAlpha = alpha == .first || alpha == .premultipliedFirst || alpha == .noneSkipFirst
+                var leadingAlpha = alpha == .first || alpha == .premultipliedFirst || alpha == .noneSkipFirst
                 let premultiplied = alpha == .premultipliedFirst || alpha == .premultipliedLast
-                let hasAlpha = alpha != .none && alpha != .noneSkipFirst && alpha != .noneSkipLast
+                var hasAlpha = alpha != .none && alpha != .noneSkipFirst && alpha != .noneSkipLast
                 guard components >= channels + (hasAlpha ? 1 : 0), components <= 4 else {
                     throw NativeIOError.unsupported("Unsupported native channel layout in \(url.lastPathComponent).")
                 }
-                let storage = data as Data
+                var storage = data as Data
                 guard storage.count >= image.bytesPerRow * image.height else { throw NativeIOError.invalid("Decoded image pixels are truncated.") }
+                var bitsPerPixel = image.bitsPerPixel
+                var bytesPerRow = image.bytesPerRow
+                var bitmapInfo = image.bitmapInfo.rawValue
+                // Strip padding/alpha channels from unpremultiplied 4-comp RGB or 2-comp Gray
+                // decodes while keeping 100% bit-exact precision (frees ~25-50% cache RAM).
+                if !premultiplied && ((channels == 3 && components == 4) || (channels == 1 && components == 2)) {
+                    let packed = try packUnpremultipliedPixels(
+                        storage, width: image.width, height: image.height, bits: bits,
+                        srcChannels: channels, srcComponents: components,
+                        srcBytesPerRow: bytesPerRow, srcBitsPerPixel: bitsPerPixel,
+                        bitmapInfo: bitmapInfo, leadingAlpha: leadingAlpha, cancellation: cancellation)
+                    storage = packed.data
+                    bitmapInfo = packed.bitmapInfo
+                    components = channels
+                    bitsPerPixel = bits * channels
+                    bytesPerRow = image.width * channels * (bits / 8)
+                    leadingAlpha = false
+                    hasAlpha = false
+                }
+                let decodeSeconds = ProcessInfo.processInfo.systemUptime - decodeStart
                 let stored = NativeRawPixels(key: key, width: image.width, height: image.height, channels: channels,
-                    bits: bits, components: components, bitsPerPixel: image.bitsPerPixel, bytesPerRow: image.bytesPerRow,
-                    bitmapInfo: image.bitmapInfo.rawValue, floating: floating, leadingAlpha: leadingAlpha,
-                    premultiplied: premultiplied, hasAlpha: hasAlpha, storage: storage)
+                    bits: bits, components: components, bitsPerPixel: bitsPerPixel, bytesPerRow: bytesPerRow,
+                    bitmapInfo: bitmapInfo, floating: floating, leadingAlpha: leadingAlpha,
+                    premultiplied: premultiplied, hasAlpha: hasAlpha, storage: storage, decodeSeconds: decodeSeconds)
                 guard try NativeRawPixelKey(url) == key else { throw NativeIOError.invalid("Source pixels changed while decoding \(url.lastPathComponent).") }
                 return stored
             }
         }
     }
 
-    private static func numericPixels(_ image: NativeRawPixels, region: NativeCropTransform?, url: URL,
+    static func packUnpremultipliedPixels(
+        _ storage: Data, width: Int, height: Int, bits: Int,
+        srcChannels: Int, srcComponents: Int, srcBytesPerRow: Int, srcBitsPerPixel: Int,
+        bitmapInfo: UInt32, leadingAlpha: Bool, cancellation: NativeCancellation?
+    ) throws -> (data: Data, bitmapInfo: UInt32) {
+        let compBytes = bits / 8
+        let srcPixelBytes = srcBitsPerPixel / 8
+        let dstPixelBytes = srcChannels * compBytes
+        let dstRowBytes = width * dstPixelBytes
+        let byteOrder = bitmapInfo & CGBitmapInfo.byteOrderMask.rawValue
+        let reversedBytes = bits == 8 && srcComponents == 4 && byteOrder == CGBitmapInfo.byteOrder32Little.rawValue
+        let chOffset = leadingAlpha ? 1 : 0
+        let packedBitmapInfo = reversedBytes ? (bitmapInfo & ~CGBitmapInfo.byteOrderMask.rawValue) : bitmapInfo
+        var packed = Data(count: dstRowBytes * height)
+        try packed.withUnsafeMutableBytes { dstBuf in
+            try storage.withUnsafeBytes { srcBuf in
+                guard let dstBase = dstBuf.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                      let srcBase = srcBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                if reversedBytes {
+                    let i0 = 3 - chOffset
+                    let i1 = 2 - chOffset
+                    let i2 = 1 - chOffset
+                    for y in 0..<height {
+                        if y & 63 == 0 { try cancellation?.check() }
+                        var src = srcBase.advanced(by: y * srcBytesPerRow)
+                        var dst = dstBase.advanced(by: y * dstRowBytes)
+                        for _ in 0..<width {
+                            dst[0] = src[i0]
+                            dst[1] = src[i1]
+                            dst[2] = src[i2]
+                            src = src.advanced(by: srcPixelBytes)
+                            dst = dst.advanced(by: 3)
+                        }
+                    }
+                } else {
+                    let srcByteOffset = chOffset * compBytes
+                    if dstPixelBytes == 6 {
+                        for y in 0..<height {
+                            if y & 63 == 0 { try cancellation?.check() }
+                            var src = srcBase.advanced(by: y * srcBytesPerRow + srcByteOffset)
+                            var dst = dstBase.advanced(by: y * dstRowBytes)
+                            for _ in 0..<width {
+                                memcpy(dst, src, 6)
+                                src = src.advanced(by: srcPixelBytes)
+                                dst = dst.advanced(by: 6)
+                            }
+                        }
+                    } else if dstPixelBytes == 3 {
+                        for y in 0..<height {
+                            if y & 63 == 0 { try cancellation?.check() }
+                            var src = srcBase.advanced(by: y * srcBytesPerRow + srcByteOffset)
+                            var dst = dstBase.advanced(by: y * dstRowBytes)
+                            for _ in 0..<width {
+                                dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]
+                                src = src.advanced(by: srcPixelBytes)
+                                dst = dst.advanced(by: 3)
+                            }
+                        }
+                    } else if dstPixelBytes == 2 {
+                        for y in 0..<height {
+                            if y & 63 == 0 { try cancellation?.check() }
+                            var src = srcBase.advanced(by: y * srcBytesPerRow + srcByteOffset)
+                            var dst = dstBase.advanced(by: y * dstRowBytes)
+                            for _ in 0..<width {
+                                dst[0] = src[0]; dst[1] = src[1]
+                                src = src.advanced(by: srcPixelBytes)
+                                dst = dst.advanced(by: 2)
+                            }
+                        }
+                    } else if dstPixelBytes == 1 {
+                        for y in 0..<height {
+                            if y & 63 == 0 { try cancellation?.check() }
+                            var src = srcBase.advanced(by: y * srcBytesPerRow + srcByteOffset)
+                            var dst = dstBase.advanced(by: y * dstRowBytes)
+                            for _ in 0..<width {
+                                dst[0] = src[0]
+                                src = src.advanced(by: srcPixelBytes)
+                                dst = dst.advanced(by: 1)
+                            }
+                        }
+                    } else {
+                        for y in 0..<height {
+                            if y & 63 == 0 { try cancellation?.check() }
+                            var src = srcBase.advanced(by: y * srcBytesPerRow + srcByteOffset)
+                            var dst = dstBase.advanced(by: y * dstRowBytes)
+                            for _ in 0..<width {
+                                memcpy(dst, src, dstPixelBytes)
+                                src = src.advanced(by: srcPixelBytes)
+                                dst = dst.advanced(by: dstPixelBytes)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return (packed, packedBitmapInfo)
+    }
+
+    static func numericPixels(_ image: NativeRawPixels, region: NativeCropTransform?, url: URL,
                                        cancellation: NativeCancellation?) throws -> NativeImage {
         let width = region?.size ?? image.width, height = region?.size ?? image.height
         let offsetX = region?.x ?? 0, offsetY = region?.y ?? 0
@@ -721,6 +845,57 @@ struct NativeRawPixels: Sendable {
     let bitmapInfo: UInt32
     let floating: Bool, leadingAlpha: Bool, premultiplied: Bool, hasAlpha: Bool
     let storage: Data
+    let decodeSeconds: Double
+
+    init(key: NativeRawPixelKey, width: Int, height: Int, channels: Int, bits: Int, components: Int,
+         bitsPerPixel: Int, bytesPerRow: Int, bitmapInfo: UInt32, floating: Bool,
+         leadingAlpha: Bool, premultiplied: Bool, hasAlpha: Bool, storage: Data,
+         decodeSeconds: Double = 0) {
+        self.key = key; self.width = width; self.height = height; self.channels = channels
+        self.bits = bits; self.components = components; self.bitsPerPixel = bitsPerPixel
+        self.bytesPerRow = bytesPerRow; self.bitmapInfo = bitmapInfo; self.floating = floating
+        self.leadingAlpha = leadingAlpha; self.premultiplied = premultiplied; self.hasAlpha = hasAlpha
+        self.storage = storage; self.decodeSeconds = decodeSeconds
+    }
+}
+
+/// Bounds concurrent heavy (>= 32 MiB) image decodes so pre-decoding workers do
+/// not create simultaneous multi-gigabyte ImageIO scratch spikes.
+final class NativeHeavyDecodeGate: @unchecked Sendable {
+    private let condition = NSCondition()
+    private let limit: Int
+    private var active = 0
+
+    init(limit: Int = 1) {
+        self.limit = max(1, limit)
+    }
+
+    func acquire(cancellation: NativeCancellation? = nil) throws {
+        try cancellation?.check()
+        condition.lock()
+        while active >= limit {
+            if cancellation?.isCancelled == true {
+                condition.unlock()
+                throw CancellationError()
+            }
+            _ = condition.wait(until: Date(timeIntervalSinceNow: 0.05))
+        }
+        active += 1
+        condition.unlock()
+    }
+
+    func release() {
+        condition.lock()
+        active = max(0, active - 1)
+        condition.signal()
+        condition.unlock()
+    }
+
+    func withGate<T>(cancellation: NativeCancellation? = nil, body: () throws -> T) throws -> T {
+        try acquire(cancellation: cancellation)
+        defer { release() }
+        return try body()
+    }
 }
 
 final class NativeRawPixelCache: @unchecked Sendable {
@@ -769,13 +944,45 @@ final class NativeRawPixelCache: @unchecked Sendable {
         condition.lock(); defer { condition.unlock() }
         insertUnlocked(value)
     }
+    static func decodeTier(for seconds: Double) -> Int {
+        if seconds < 0.25 { return 0 }
+        if seconds < 2.0 { return 1 }
+        if seconds < 6.0 { return 2 }
+        return 3
+    }
     private func insertUnlocked(_ value: NativeRawPixels) {
         guard value.storage.count <= limit else { return }
         if let previous = storage.removeValue(forKey: value.key) { bytes -= previous.storage.count }
         order.removeAll { $0 == value.key }
-        while bytes + value.storage.count > limit, let old = order.first {
-            if let removed = storage.removeValue(forKey: old) { bytes -= removed.storage.count }
-            order.removeFirst()
+        if bytes + value.storage.count > limit {
+            let incomingTier = Self.decodeTier(for: value.decodeSeconds)
+            var candidates: [NativeRawPixelKey] = []
+            for tier in 0..<incomingTier {
+                for key in order where Self.decodeTier(for: storage[key]?.decodeSeconds ?? 0) == tier {
+                    candidates.append(key)
+                }
+            }
+            if incomingTier < 2 {
+                for key in order where Self.decodeTier(for: storage[key]?.decodeSeconds ?? 0) == incomingTier {
+                    candidates.append(key)
+                }
+            }
+            var reclaimable = limit - bytes
+            for candidate in candidates {
+                reclaimable += storage[candidate]?.storage.count ?? 0
+            }
+            guard reclaimable >= value.storage.count else { return }
+            var evicted = Set<NativeRawPixelKey>()
+            for candidate in candidates {
+                guard bytes + value.storage.count > limit else { break }
+                if let removed = storage.removeValue(forKey: candidate) {
+                    bytes -= removed.storage.count
+                }
+                evicted.insert(candidate)
+            }
+            if !evicted.isEmpty {
+                order.removeAll { evicted.contains($0) }
+            }
         }
         storage[value.key] = value; order.append(value.key); bytes += value.storage.count
     }

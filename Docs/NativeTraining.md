@@ -207,5 +207,13 @@ epoch), and deterministic prefetched `validationCropsPerImage`.
 
 `loom-factory-material-compact-naf-v2` pairs these optimizations with local
 5×5 reflect-padded `LSCA`, 4 dilated middle blocks `[1, 2, 2, 1]`,
-`PixelShuffle(2x)` + ICNR initialization, a scaled stem skip, and `sharp-detail-v2`
-loss, supporting exact context-tiled 2K–16K test inference (`halo=144, phase=8`).
+`PixelShuffle(2x)` + ICNR initialization, a zero-initialized scaled stem skip
+(`stem_scale = 0.0`), and exact context-tiled 2K–16K test inference
+(`halo=144, phase=8`). It defaults to `linear-detail-v1` (with `sharp-detail-v2`
+available opt-in). To prevent 8K/16K cache thrashing and re-decode delays across
+epochs, `NativeImages` strips unused padding/alpha channels from unpremultiplied
+4-component RGB and 2-component Gray decodes at exact native bit depth (~25–50%
+RAM reduction), protects expensive 8K/16K entries via decode-cost-aware cache
+eviction, bounds concurrent heavy (`>= 32 MiB`) decodes through
+`NativeHeavyDecodeGate`, and prefetches up to 12 lightweight 1K crops ahead
+(capped at 256 MiB).

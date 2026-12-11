@@ -9,7 +9,7 @@ enum NativeFactoryTraining {
                     map: MapRole, plan: TrainingDataPlan, settings: TrainingSettings, resume: URL?,
                     cancellation: NativeCancellation, progress: @escaping @Sendable (TrainingEvent) -> Void,
                     prepareAhead: Bool = true, control: TrainingRunControl? = nil,
-                    preparationCapacity: Int = 2, startSelectionMessage: String? = nil) throws -> ModelArtifact {
+                    preparationCapacity: Int = 12, startSelectionMessage: String? = nil) throws -> ModelArtifact {
         var runSettings = settings
         runSettings.cropRefresh = .perEpoch
         runSettings.rotateCrops = false
@@ -39,7 +39,10 @@ enum NativeFactoryTraining {
             checkpointEveryEpochs: settings.checkpointEveryEpochs, startSeconds: clock())
         let imageCache = NativeImageCache(policy: settings.cacheImagesInMemory
             ? .bounded(byteLimit: settings.imageCacheLimitMB * 1024 * 1024) : .stream)
-        let preparationDepth = min(2, max(1, preparationCapacity))
+        let cropBytesPerBatch = max(1, settings.batchSize * settings.imageSize * settings.imageSize * (map == .normal ? 24 : 16))
+        let memoryCappedDepth = max(2, (256 * 1024 * 1024) / cropBytesPerBatch)
+        let preparationDepth = min(16, min(memoryCappedDepth, max(1, preparationCapacity)))
+        let validationDepth = min(4, preparationDepth)
         let preparation = NativePreparationPipeline<FactoryPreparedBatch>(cancellation: cancellation, capacity: preparationDepth)
         let runMetadata = try TrainingRunFiles.metadata(at: output)
         var versionJSON: [String: Any] = ["run_id": id, "run_label": runMetadata?.label ?? ""]
@@ -550,7 +553,7 @@ enum NativeFactoryTraining {
                     tracker.begin(stage: .validating, index: 0, now: clock())
                     emit(.init(type: "status", message: "Validating \(validationVisits.count) held-out \(validationVisits.count == 1 ? "image" : "images")…"))
                     var sum = 0.0
-                    let validationPreparation = NativePreparationPipeline<FactoryPreparedBatch>(cancellation: cancellation, capacity: preparationDepth)
+                    let validationPreparation = NativePreparationPipeline<FactoryPreparedBatch>(cancellation: cancellation, capacity: validationDepth)
                     defer { validationPreparation.close() }
                     func submitValidation(_ visit: FactoryValidationVisit) throws {
                         try verify(visit.pair)
@@ -563,7 +566,7 @@ enum NativeFactoryTraining {
                         }
                     }
                     var nextValIndex = 0
-                    for visit in validationVisits.prefix(preparationDepth) {
+                    for visit in validationVisits.prefix(validationDepth) {
                         try submitValidation(visit); nextValIndex += 1
                     }
                     for (index, visit) in validationVisits.enumerated() {

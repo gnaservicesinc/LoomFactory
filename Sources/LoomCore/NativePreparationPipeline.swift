@@ -22,7 +22,7 @@ final class NativePreparationPipeline<Value: Sendable>: @unchecked Sendable {
     init(cancellation: NativeCancellation, capacity: Int = 1) {
         self.cancellation = cancellation
         self.workerCancellation = NativeCancellation(parent: cancellation)
-        self.capacity = min(2, max(1, capacity))
+        self.capacity = min(16, max(1, capacity))
     }
 
     /// Starts preparation without waiting for it. The capacity includes running

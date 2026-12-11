@@ -265,6 +265,14 @@ final class TrainingAuditAndFeaturesTests: XCTestCase {
         XCTAssertEqual(failures.value, 0)
     }
 
+    func testCompactV2DefaultsToLinearDetailV1() {
+        var settings = TrainingSettings(modelArchitecture: NativeArchitecture.compactV2Identifier)
+        XCTAssertEqual(settings.scalarLoss, .linearDetailV1)
+        settings.scalarLoss = .absoluteV1
+        settings.useFullResolutionForFreshRun(map: .depth)
+        XCTAssertEqual(settings.scalarLoss, .linearDetailV1)
+    }
+
     private func makeMaterialDataset(resolutions: [Int], includeValidation: Bool) throws -> URL {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("loom-audit-" + UUID().uuidString)
         let materials = includeValidation ? ["brick_a", "brick_b"] : ["brick_a"]

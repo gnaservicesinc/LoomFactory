@@ -512,7 +512,7 @@ struct TrainingPanel: View {
             model.settings.training.modelArchitecture = network.rawValue
             model.settings.training.modelBlocks = network.blocks
             if network.isCompact {
-                model.settings.training.scalarLoss = network == .compactNAFV2 ? .sharpDetailV2 : .linearDetailV1
+                model.settings.training.scalarLoss = .linearDetailV1
                 model.settings.training.learningRate = 0.0001
                 model.settings.training.weightDecay = 0
                 model.settings.training.gradientClipPolicy = .off

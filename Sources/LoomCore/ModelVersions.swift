@@ -301,7 +301,7 @@ extension LoomProject {
                 guard scalarLossOverride == nil || scalarLossOverride!.isCompactObjective else {
                     throw LoomError("Compact native models require their linear pixel and detail objective. Choose a residual model to use another objective.")
                 }
-                let defaultCompactLoss: NativeScalarLoss = fresh.modelArchitecture == NativeArchitecture.compactV2Identifier ? .sharpDetailV2 : .linearDetailV1
+                let defaultCompactLoss: NativeScalarLoss = .linearDetailV1
                 fresh.scalarLoss = scalarLossOverride ?? (settings.scalarLoss.isCompactObjective ? settings.scalarLoss : defaultCompactLoss)
             } else {
                 guard scalarLossOverride == nil || map != .normal else {
