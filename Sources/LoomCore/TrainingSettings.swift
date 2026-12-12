@@ -10,6 +10,10 @@ public enum TrainingNetwork: String, Codable, CaseIterable, Sendable, Identifiab
     case compactNAFV2 = "loom-factory-material-compact-naf-v2"
     public var id: String { rawValue }
     public var isCompact: Bool { self == .compactNAF || self == .compactNAFV2 }
+    public func defaultObjective(for map: MapRole) -> NativeScalarLoss {
+        if isCompact { return .linearDetailV1 }
+        return map == .roughness ? .logitCrossEntropyV2 : .absoluteV1
+    }
     public var displayName: String {
         switch self {
         case .pyramid: "Pyramid (experimental)"

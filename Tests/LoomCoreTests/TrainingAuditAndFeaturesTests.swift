@@ -271,6 +271,10 @@ final class TrainingAuditAndFeaturesTests: XCTestCase {
         settings.scalarLoss = .absoluteV1
         settings.useFullResolutionForFreshRun(map: .depth)
         XCTAssertEqual(settings.scalarLoss, .linearDetailV1)
+        XCTAssertEqual(TrainingNetwork.compactNAF.defaultObjective(for: .depth), .linearDetailV1)
+        XCTAssertEqual(TrainingNetwork.compactNAFV2.defaultObjective(for: .normal), .linearDetailV1)
+        XCTAssertEqual(TrainingNetwork.residual.defaultObjective(for: .depth), .absoluteV1)
+        XCTAssertEqual(TrainingNetwork.residual.defaultObjective(for: .roughness), .logitCrossEntropyV2)
     }
 
     private func makeMaterialDataset(resolutions: [Int], includeValidation: Bool) throws -> URL {

@@ -10,8 +10,7 @@ public enum NativeImageCachePolicy: Sendable, Equatable {
 /// One run owns its cache so another source project's memory choice cannot
 /// change it. Images enter on demand; construction never loads the corpus.
 public final class NativeImageCache: @unchecked Sendable {
-    /// Requested limits are admitted up to half of physical RAM. Callers show
-    /// this effective limit when a request exceeds that safety ceiling.
+    /// Honors the configured byte limit directly when `.bounded`.
     public let effectiveByteLimit: Int
     let rawPixels: NativeRawPixelCache
 
@@ -20,10 +19,9 @@ public final class NativeImageCache: @unchecked Sendable {
     }
 
     init(policy: NativeImageCachePolicy, physicalMemory: UInt64) {
-        let ceiling = Int(min(UInt64(Int.max), physicalMemory / 2))
         switch policy {
         case .stream: effectiveByteLimit = 0
-        case .bounded(let requested): effectiveByteLimit = min(ceiling, max(0, requested))
+        case .bounded(let requested): effectiveByteLimit = max(0, requested)
         }
         rawPixels = NativeRawPixelCache(limit: effectiveByteLimit)
     }

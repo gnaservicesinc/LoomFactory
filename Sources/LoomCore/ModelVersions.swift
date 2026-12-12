@@ -297,21 +297,23 @@ extension LoomProject {
                               settings: TrainingSettings, scalarLossOverride: NativeScalarLoss? = nil) throws -> (settings: TrainingSettings, resume: TrainingResume?) {
         guard start != .fresh else {
             var fresh = settings
+            let network = TrainingNetwork(rawValue: fresh.modelArchitecture)
             if fresh.isCompactArchitecture {
                 guard scalarLossOverride == nil || scalarLossOverride!.isCompactObjective else {
-                    throw LoomError("Compact native models require their linear pixel and detail objective. Choose a residual model to use another objective.")
+                    throw LoomError("Compact native models require a compact training objective. Choose a residual model to use another objective.")
                 }
-                let defaultCompactLoss: NativeScalarLoss = .linearDetailV1
+                let defaultCompactLoss = network?.defaultObjective(for: map) ?? .linearDetailV1
                 fresh.scalarLoss = scalarLossOverride ?? (settings.scalarLoss.isCompactObjective ? settings.scalarLoss : defaultCompactLoss)
             } else {
                 guard scalarLossOverride == nil || map != .normal else {
                     throw LoomError("Scalar training objectives apply to depth and roughness. Normal maps retain their angular objective.")
                 }
                 guard !(scalarLossOverride?.isCompactObjective ?? false) else {
-                    throw LoomError("The linear pixel and detail objective requires a fresh compact native model.")
+                    throw LoomError("Compact training objectives require a fresh compact native model.")
                 }
                 if map != .normal {
-                    fresh.scalarLoss = scalarLossOverride ?? (settings.scalarLoss.isCompactObjective ? (map == .roughness ? .logitCrossEntropyV2 : .absoluteV1) : settings.scalarLoss)
+                    let defaultScalarLoss = network?.defaultObjective(for: map) ?? (map == .roughness ? .logitCrossEntropyV2 : .absoluteV1)
+                    fresh.scalarLoss = scalarLossOverride ?? (settings.scalarLoss.isCompactObjective ? defaultScalarLoss : settings.scalarLoss)
                 } else if fresh.scalarLoss.isCompactObjective {
                     fresh.scalarLoss = .absoluteV1
                 }

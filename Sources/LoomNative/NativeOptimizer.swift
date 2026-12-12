@@ -17,12 +17,12 @@ public enum NativeScalarLoss: String, Codable, CaseIterable, Sendable {
 
     public var displayName: String {
         switch self {
-        case .absoluteV1: "Original absolute error (v1)"
-        case .logitCrossEntropyV2: "Stable pixel loss (v2)"
-        case .nativeDetailV3: "Native pixel detail (v3)"
-        case .linearDetailV1: "Linear pixel and detail loss"
-        case .squaredStructureV1: "Squared pixel and structure (experimental)"
-        case .sharpDetailV2: "Sharp multi-scale & diagonal detail (v2)"
+        case .absoluteV1: "L1 Absolute Error"
+        case .logitCrossEntropyV2: "Logit Cross-Entropy"
+        case .nativeDetailV3: "Native Detail (experimental)"
+        case .linearDetailV1: "Linear L1 + Detail"
+        case .squaredStructureV1: "Squared Structure (experimental)"
+        case .sharpDetailV2: "Multi-Scale & Diagonal L1 (experimental)"
         }
     }
 }

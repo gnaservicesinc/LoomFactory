@@ -123,7 +123,7 @@ struct TrainingPanel: View {
             }
             if model.settings.training.cacheImagesInMemory {
                 numberRow("Image cache limit (MiB)", value: $model.settings.training.imageCacheLimitMB,
-                    detail: "Maximum decoded source pixels retained, capped at half of physical RAM to leave room for training. Off streams images with bounded prefetch.", identifier: "training.imageCacheLimitMB")
+                    detail: "Maximum decoded source pixels kept in RAM. Leave enough headroom for Metal training memory; off streams images with bounded prefetch.", identifier: "training.imageCacheLimitMB")
             }
             numberRow("Epochs", value: $model.settings.training.epochs, detail: "One pass through the training images.", identifier: "training.epochs")
             row("Training device", detail: "Native MPSGraph training uses the Apple GPU.") {
@@ -171,30 +171,40 @@ struct TrainingPanel: View {
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             if selectedNetwork.isCompact {
+                let defaultObjective = selectedNetwork.defaultObjective(for: model.selectedMap)
+                let fallbackObjective = continuing
+                    ? ((model.effectiveStartMode == .exportedModel
+                        ? model.selectedTrainingVersion?.settings?.scalarLoss
+                        : model.selectedCheckpoint?.scalarLoss) ?? defaultObjective)
+                    : (model.settings.training.scalarLoss.isCompactObjective ? model.settings.training.scalarLoss : defaultObjective)
+                let defaultLabel = continuing ? "Saved (\(fallbackObjective.displayName))" : "Default (\(fallbackObjective.displayName))"
                 Picker("Training objective", selection: $model.trainingScalarLossOverride) {
-                    Text(continuing ? "Keep saved objective" : "Keep configured objective").tag(Optional<NativeScalarLoss>.none)
-                    Text("Sharp multi-scale & diagonal detail (v2)").tag(Optional(NativeScalarLoss.sharpDetailV2))
-                    Text("Linear pixel and detail (v1)").tag(Optional(NativeScalarLoss.linearDetailV1))
-                    Text("Squared pixel and structure (experimental)").tag(Optional(NativeScalarLoss.squaredStructureV1))
+                    Text(defaultLabel).tag(Optional<NativeScalarLoss>.none)
+                    Text(objectiveOptionLabel(.linearDetailV1, defaultObjective: defaultObjective)).tag(Optional(NativeScalarLoss.linearDetailV1))
+                    Text(objectiveOptionLabel(.sharpDetailV2, defaultObjective: defaultObjective)).tag(Optional(NativeScalarLoss.sharpDetailV2))
+                    Text(objectiveOptionLabel(.squaredStructureV1, defaultObjective: defaultObjective)).tag(Optional(NativeScalarLoss.squaredStructureV1))
                 }.accessibilityIdentifier("training.compactLoss")
                 Text(compactObjectiveDescription(model.effectiveTrainingSettings.scalarLoss))
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } else if model.selectedMap != .normal {
+                let defaultObjective = selectedNetwork.defaultObjective(for: model.selectedMap)
+                let fallbackObjective = continuing
+                    ? ((model.effectiveStartMode == .exportedModel
+                        ? model.selectedTrainingVersion?.settings?.scalarLoss
+                        : model.selectedCheckpoint?.scalarLoss) ?? defaultObjective)
+                    : (!model.settings.training.scalarLoss.isCompactObjective ? model.settings.training.scalarLoss : defaultObjective)
+                let defaultLabel = continuing ? "Saved (\(fallbackObjective.displayName))" : "Default (\(fallbackObjective.displayName))"
                 Picker("Training objective", selection: $model.trainingScalarLossOverride) {
-                    Text(continuing ? "Keep saved objective" : "Keep configured objective").tag(Optional<NativeScalarLoss>.none)
-                    Text("Original absolute error (v1)").tag(Optional(NativeScalarLoss.absoluteV1))
-                    Text("Stable pixel loss (v2)").tag(Optional(NativeScalarLoss.logitCrossEntropyV2))
-                    Text("Native pixel detail (v3, experimental)").tag(Optional(NativeScalarLoss.nativeDetailV3))
+                    Text(defaultLabel).tag(Optional<NativeScalarLoss>.none)
+                    Text(objectiveOptionLabel(.absoluteV1, defaultObjective: defaultObjective)).tag(Optional(NativeScalarLoss.absoluteV1))
+                    Text(objectiveOptionLabel(.logitCrossEntropyV2, defaultObjective: defaultObjective)).tag(Optional(NativeScalarLoss.logitCrossEntropyV2))
+                    Text(objectiveOptionLabel(.nativeDetailV3, defaultObjective: defaultObjective)).tag(Optional(NativeScalarLoss.nativeDetailV3))
                 }.accessibilityIdentifier("training.scalarLoss")
-                Text(model.effectiveTrainingSettings.scalarLoss == .nativeDetailV3
-                    ? "Compares original pixel values and signed differences at 1, 2 and 4 pixels. Check whole-material outputs against the original version before choosing this candidate."
-                    : model.effectiveTrainingSettings.scalarLoss == .absoluteV1
-                        ? "Preserves the original absolute-error objective recorded by this version."
-                        : "Compares pixel values with a saturation-resistant objective. Saved versions retain their recorded objective unless changed here.")
+                Text(scalarObjectiveDescription(model.effectiveTrainingSettings.scalarLoss))
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 if continuing, model.trainingScalarLossOverride != nil,
                    model.effectiveTrainingSettings.scalarLoss != model.selectedTrainingVersion?.savedSettings?.scalarLoss {
-                    Text("Changing the objective keeps the selected weights and starts a new optimizer and epoch schedule. Earlier losses retain their original objective label in the saved history.")
+                    Text("Changing the objective keeps the selected weights and starts a new optimizer and epoch schedule.")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("training.changedScalarLoss")
                 }
@@ -512,12 +522,12 @@ struct TrainingPanel: View {
             model.settings.training.modelArchitecture = network.rawValue
             model.settings.training.modelBlocks = network.blocks
             if network.isCompact {
-                model.settings.training.scalarLoss = .linearDetailV1
+                model.settings.training.scalarLoss = network.defaultObjective(for: model.selectedMap)
                 model.settings.training.learningRate = 0.0001
                 model.settings.training.weightDecay = 0
                 model.settings.training.gradientClipPolicy = .off
             } else if model.settings.training.scalarLoss.isCompactObjective {
-                model.settings.training.scalarLoss = model.selectedMap == .roughness ? .logitCrossEntropyV2 : .absoluteV1
+                model.settings.training.scalarLoss = network.defaultObjective(for: model.selectedMap)
             }
             model.trainingScalarLossOverride = nil
             if let width = currentPreset?.width(network: network) {
@@ -554,14 +564,29 @@ struct TrainingPanel: View {
         Binding(get: { model.settings.training.validationFraction * 100 }, set: { model.settings.training.validationFraction = $0 / 100 })
     }
 
+    private func objectiveOptionLabel(_ loss: NativeScalarLoss, defaultObjective: NativeScalarLoss) -> String {
+        loss == defaultObjective ? "\(loss.displayName) (Default)" : loss.displayName
+    }
+
     private func compactObjectiveDescription(_ loss: NativeScalarLoss) -> String {
         switch loss {
         case .sharpDetailV2:
-            return "Combines raw linear L1, signed axis differences at 1, 2, 4, 8, 16 and 32 pixels, and diagonal gradients at 1, 2 and 4 pixels (plus vector alignment for normal maps) to preserve crisp edges."
+            return "L1 error + 6-scale axis & 3-scale diagonal differences (with normal-vector alignment)."
         case .squaredStructureV1:
-            return "Experimental squared pixel and signed structure errors at native offsets 1, 4, 16 and 64. This changes the objective, not the source pixels. Compare all three maps before selecting a candidate."
+            return "Experimental squared error across native offsets 1, 4, 16 and 64."
         default:
-            return "Training compares original pixel values and signed detail at 1, 2, 4 and 8 pixels. The linear output keeps corrective gradients without sigmoid saturation."
+            return "L1 error + signed pixel differences at offsets 1, 2, 4 and 8."
+        }
+    }
+
+    private func scalarObjectiveDescription(_ loss: NativeScalarLoss) -> String {
+        switch loss {
+        case .nativeDetailV3:
+            return "Original-scale pixel values + signed differences at offsets 1, 2 and 4."
+        case .absoluteV1:
+            return "Direct L1 pixel error without logit scaling."
+        default:
+            return "Logit-space pixel loss to prevent 0/1 saturation."
         }
     }
 

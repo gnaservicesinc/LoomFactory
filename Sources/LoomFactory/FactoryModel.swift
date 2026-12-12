@@ -339,16 +339,17 @@ final class FactoryModel {
                 value.scalarLoss = checkpoint.scalarLoss
             }
         }
+        let defaultObjective = (TrainingNetwork(rawValue: value.modelArchitecture) ?? .residual).defaultObjective(for: selectedMap)
         if value.isCompactArchitecture {
             if let trainingScalarLossOverride, trainingScalarLossOverride.isCompactObjective {
                 value.scalarLoss = trainingScalarLossOverride
             } else if !value.scalarLoss.isCompactObjective {
-                value.scalarLoss = .linearDetailV1
+                value.scalarLoss = defaultObjective
             }
         } else if selectedMap != .normal, let trainingScalarLossOverride {
             value.scalarLoss = trainingScalarLossOverride
         } else if value.scalarLoss.isCompactObjective {
-            value.scalarLoss = selectedMap == .roughness ? .logitCrossEntropyV2 : .absoluteV1
+            value.scalarLoss = defaultObjective
         }
         return value
     }
