@@ -112,7 +112,7 @@ struct TrainingPanel: View {
                     Text("Match category (up to 8K)").tag(0)
                 }.labelsHidden().accessibilityIdentifier("training.sourceResolutionLevels")
             }
-            row("Prepare source images", detail: "Check and download missing diffuse and selected target maps, then refresh dataset counts. Powered by Poly Haven.") {
+            row("Prepare source images", detail: "Check and download missing diffuse and selected target maps, then refresh dataset counts.") {
                 Button("Check & Download") { model.prepareTrainingSources() }
                     .disabled(model.selectedDataset == nil || model.selectedCategoryIsClosed || model.busy || model.effectiveTrainingSettings.validationIssue != nil)
                     .accessibilityIdentifier("training.prepareSources")

@@ -128,7 +128,7 @@ authoritative. Alternate diffuse color variants retain their own filenames.
 refreshes the visible pair counts. Preparation supports cancellation and records
 events in `.loom-factory/source-preparation.log`. Missing published formats and
 unrecognized/custom provider names are reported explicitly; their current local
-files continue to determine usable pairs. Powered by [Poly Haven](https://polyhaven.com/our-api).
+files continue to determine usable pairs.
 
 Core ML export serializes the selected graph and float32 weights in Swift.
 Apple Core ML compiles the exported `.mlmodel`, and numerical tests compare native
