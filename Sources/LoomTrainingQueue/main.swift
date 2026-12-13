@@ -130,6 +130,7 @@ func writeJSON(_ value: Any, _ url: URL) throws {
                     : try await project.cleanupApprovedCheckpoints()
                 let record: [String: Any] = ["preview": args[0] == "--preview-approved-cleanup",
                     "runs": summary.runCount, "checkpoints": summary.checkpointCount,
+                    "unfinished_runs": summary.unfinishedRunCount,
                     "files": summary.fileCount, "bytes": summary.byteCount]
                 print(String(decoding: try JSONSerialization.data(withJSONObject: record, options: [.sortedKeys]), as: UTF8.self))
             } else if args.count == 5, ["--select-model", "--select-checkpoint", "--export-best-checkpoint"].contains(args[0]),

@@ -233,6 +233,69 @@ final class CheckpointCleanupTests: XCTestCase {
         XCTAssertEqual(secondPass.byteCount, 0)
     }
 
+    func testCleanupRemovesUnfinishedCheckpointRunsInApprovedSlotWithoutTouchingCompletedOrOtherSlots() async throws {
+        let f = try await Fixture(); defer { f.remove() }
+        let approvedExport = try f.standaloneExportedModel("checkpoint-model-approved", map: .depth)
+        let otherCompleted = try f.run("completed-unapproved-depth")
+        let staleExport = try f.standaloneExportedModel("checkpoint-model-stale", map: .normal)
+        let ckpt1 = try f.unfinishedRun("ckpt-1", map: .depth)
+        let ckpt2 = try f.unfinishedRun("ckpt-2", map: .depth)
+        let ckptNormal = try f.unfinishedRun("ckpt-normal-stale-slot", map: .normal)
+        let ckptRoughness = try f.unfinishedRun("ckpt-roughness-unapproved-slot", map: .roughness)
+
+        let approvalSummary = try await f.project.setModelApproval(runID: approvedExport.id, approved: true)
+        XCTAssertFalse(approvalSummary.hasWork)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ckpt1.path), "setModelApproval alone must not remove other unfinished runs")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ckpt2.path))
+
+        _ = try await f.project.setModelApproval(runID: staleExport.id, approved: true)
+        try Data("changed normal export".utf8).write(to: staleExport.directory.appendingPathComponent("model.mlmodel"))
+
+        let preview = try await f.project.approvedCheckpointCleanupPreview()
+        XCTAssertTrue(preview.hasWork)
+        XCTAssertEqual(preview.unfinishedRunCount, 2)
+        XCTAssertEqual(preview.checkpointCount, 0)
+        XCTAssertEqual(preview.runCount, 2)
+        XCTAssertGreaterThan(preview.byteCount, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ckpt1.path), "Preview must be read-only")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ckpt2.path))
+
+        let result = try await f.project.cleanupApprovedCheckpoints()
+        XCTAssertEqual(result, preview)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: ckpt1.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: ckpt2.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: approvedExport.directory.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: otherCompleted.directory.path), "Unapproved completed models must remain")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: staleExport.directory.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ckptNormal.path), "Unfinished runs in stale-approved slots must remain")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ckptRoughness.path), "Unfinished runs in unapproved slots must remain")
+        XCTAssertEqual(try Data(contentsOf: f.original), Data("original image bytes".utf8))
+        XCTAssertEqual(try Data(contentsOf: f.savedTest), Data("saved A/B output".utf8))
+
+        let repeated = try await f.project.cleanupApprovedCheckpoints()
+        XCTAssertFalse(repeated.hasWork)
+        XCTAssertEqual(repeated.unfinishedRunCount, 0)
+        XCTAssertEqual(repeated.fileCount, 0)
+        XCTAssertEqual(repeated.byteCount, 0)
+    }
+
+    func testSymlinkInsideUnfinishedCheckpointRunBlocksEntireCleanup() async throws {
+        let f = try await Fixture(); defer { f.remove() }
+        let approvedExport = try f.standaloneExportedModel("checkpoint-model-approved", map: .depth)
+        let goodRun = try f.unfinishedRun("ckpt-good", map: .depth)
+        let linkedRun = try f.unfinishedRun("ckpt-linked", map: .depth)
+        try FileManager.default.createSymbolicLink(at: linkedRun.appendingPathComponent("sneaky-link.png"), withDestinationURL: f.original)
+        _ = try await f.project.setModelApproval(runID: approvedExport.id, approved: true)
+
+        do {
+            _ = try await f.project.cleanupApprovedCheckpoints()
+            XCTFail("Symlink in unfinished checkpoint run must block batch cleanup")
+        } catch {}
+        XCTAssertTrue(FileManager.default.fileExists(atPath: goodRun.path), "Batch validation failure must prevent any deletion")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: linkedRun.path))
+        XCTAssertEqual(try Data(contentsOf: f.original), Data("original image bytes".utf8))
+    }
+
     private struct Fixture {
         let root: URL, project: LoomProject, projectID: String
         let datasetID = ImageMetadataStore.categoryID("Bricks")
@@ -274,6 +337,38 @@ final class CheckpointCleanupTests: XCTestCase {
                 directory: directory, epochs: 3, loss: 0.1, coreMLPath: "model.mlmodel", weightsPath: "model.safetensors", architecture: architecture.identifier)
             try JSONEncoder().encode(artifact).write(to: directory.appendingPathComponent("artifact.json"))
             return artifact
+        }
+        func standaloneExportedModel(_ id: String, map: MapRole = .depth) throws -> ModelArtifact {
+            let directory = project.projectFolder.appendingPathComponent("runs/" + id, isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let architecture = try NativeArchitecture(mapKind: map.rawValue, width: 8, blocks: 1)
+            try Data("exported weights".utf8).write(to: directory.appendingPathComponent("model.safetensors"))
+            try Data("exported coreml".utf8).write(to: directory.appendingPathComponent("model.mlmodel"))
+            let descriptor: [String: Any] = ["schema": "loom-factory-model-v1", "status": "completed", "project_id": projectID,
+                "kind": "map", "dataset_id": datasetID, "map": map.rawValue, "architecture": architecture.identifier,
+                "architecture_config": architecture.descriptor, "image_size": 32,
+                "weights_path": "model.safetensors", "coreml_path": "model.mlmodel", "input_name": "rgb", "output_name": "material_map"]
+            try NativeFactoryTraining.writeJSON(descriptor, to: directory.appendingPathComponent("model.json"))
+            let artifact = ModelArtifact(id: id, kind: "map", datasetID: datasetID, datasetName: "Bricks", map: map,
+                directory: directory, epochs: 3, loss: 0.1, coreMLPath: "model.mlmodel", weightsPath: "model.safetensors", architecture: architecture.identifier)
+            try JSONEncoder().encode(artifact).write(to: directory.appendingPathComponent("artifact.json"))
+            return artifact
+        }
+        func unfinishedRun(_ id: String, map: MapRole = .depth) throws -> URL {
+            let directory = project.projectFolder.appendingPathComponent("runs/" + id, isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let architecture = try NativeArchitecture(mapKind: map.rawValue, width: 8, blocks: 1)
+            let tensor = NativeTensor(shape: [1], values: [0.25])
+            let descriptor: [String: Any] = ["schema": "loom-factory-checkpoint-v1", "project_id": projectID,
+                "kind": "map", "run_id": id, "dataset_id": datasetID, "map": map.rawValue, "status": "saved_stopped",
+                "architecture": architecture.identifier, "architecture_config": architecture.descriptor,
+                "settings": NativeFactoryTraining.settingsJSON(TrainingSettings(imageSize: 32, modelWidth: 8, modelBlocks: 1)),
+                "epochs_completed": 1, "updates": 10, "history": [["epoch": 1, "loss": 0.2]]]
+            try TrainingCheckpointFiles.write(weights: ["weight": tensor], optimizer: ["moment": tensor],
+                descriptor: descriptor, directory: directory)
+            try NativeFactoryTraining.writeJSON(["project_id": projectID, "dataset_id": datasetID, "map_kind": map.rawValue],
+                to: directory.appendingPathComponent("request.json"))
+            return directory
         }
         func approveWithoutCleanup(_ artifacts: [ModelArtifact]) async throws {
             for artifact in artifacts {

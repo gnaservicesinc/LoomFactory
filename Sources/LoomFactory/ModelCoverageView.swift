@@ -116,7 +116,7 @@ struct ModelCoverageView: View {
                 if let selectedEntry { selectedModelActions(selectedEntry) }
                 summary
                 HStack {
-                    Text("Approval keeps only the latest resumable checkpoint. Older checkpoints are permanently removed.")
+                    Text("Approval keeps each approved model's latest checkpoint. Clean approved checkpoints removes older checkpoints and unfinished checkpoint runs for approved models.")
                         .font(.caption).foregroundStyle(.secondary)
                     Spacer()
                     Button("Clean approved checkpoints…", systemImage: "internaldrive") {
@@ -166,18 +166,37 @@ struct ModelCoverageView: View {
         .onChange(of: search) { selectedEntryID = nil; selectedCandidateRunID = nil }
         .onChange(of: selectedEntryID) { selectedCandidateRunID = nil }
         .sheet(isPresented: $comparingModels) { ModelComparisonView(model: model) }
-        .confirmationDialog("Remove older checkpoints from approved models?", isPresented: Binding(
+        .confirmationDialog("Clean checkpoints for approved models?", isPresented: Binding(
             get: { cleanupPreview != nil }, set: { if !$0 { cleanupPreview = nil } }), titleVisibility: .visible) {
-                Button(cleanupPreview?.checkpointCount == 0 && (cleanupPreview?.fileCount ?? 0) > 0
-                    ? "Compact training logs (\(cleanupPreview?.formattedSize ?? "0 bytes"))"
-                    : "Remove \(cleanupPreview?.checkpointCount ?? 0) checkpoints", role: .destructive) {
+                Button(cleanupActionTitle(cleanupPreview), role: .destructive) {
                     cleanupPreview = nil
                     model.cleanupApprovedCheckpoints()
-                }.disabled(cleanupPreview?.fileCount == 0)
+                }.disabled(!(cleanupPreview?.hasWork ?? false))
                 Button("Cancel", role: .cancel) { cleanupPreview = nil }
             } message: {
-                Text("Reclaims approximately \(cleanupPreview?.formattedSize ?? "0 bytes") across \(cleanupPreview?.runCount ?? 0) approved models. Keeps each exported model, latest checkpoint, optimizer and best-validation state, training history, and saved tests. Deleted checkpoints cannot be recovered.")
+                Text(cleanupDialogMessage(cleanupPreview))
             }
+    }
+
+    private func cleanupActionTitle(_ preview: CheckpointCleanupSummary?) -> String {
+        guard let preview, preview.hasWork else { return "Nothing to clean" }
+        if preview.unfinishedRunCount > 0 && preview.checkpointCount > 0 {
+            return "Remove \(preview.unfinishedRunCount) runs & \(preview.checkpointCount) checkpoints (\(preview.formattedSize))"
+        }
+        if preview.unfinishedRunCount > 0 {
+            return "Remove \(preview.unfinishedRunCount) checkpoint \(preview.unfinishedRunCount == 1 ? "run" : "runs") (\(preview.formattedSize))"
+        }
+        if preview.checkpointCount == 0 && preview.fileCount > 0 {
+            return "Compact training logs (\(preview.formattedSize))"
+        }
+        return "Remove \(preview.checkpointCount) checkpoints (\(preview.formattedSize))"
+    }
+
+    private func cleanupDialogMessage(_ preview: CheckpointCleanupSummary?) -> String {
+        guard let preview, preview.hasWork else {
+            return "No older checkpoints or unfinished checkpoint runs to clean for currently approved models."
+        }
+        return "Reclaims approximately \(preview.formattedSize) across \(preview.runCount) runs associated with approved models. Removes older checkpoints inside approved models and unfinished checkpoint-only runs in approved slots. Keeps all completed models, each approved model's latest checkpoint, optimizer and best-validation state, training history, saved tests, and runs for unapproved models. Deleted files cannot be recovered."
     }
 
     private var summary: some View {
@@ -432,6 +451,9 @@ struct ModelCoverageCheckpointRow: View {
                 Spacer(minLength: 0)
                 Button("Show folder") { model.reveal(version.directory) }
                     .accessibilityIdentifier("coverage.revealCheckpoint.\(version.id)")
+                Button("Delete run…", role: .destructive) { model.confirmDeleteTrainingRun(version) }
+                    .disabled(model.busy)
+                    .accessibilityIdentifier("coverage.deleteCheckpoint.\(version.id)")
             }.controlSize(.small)
         }.padding(13).frame(maxWidth: .infinity, alignment: .leading)
             .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 9))
@@ -508,6 +530,11 @@ struct ModelCoverageCandidateRow: View {
                 }
                 Spacer(minLength: 0)
                 Button("Show folder") { model.reveal(candidate.artifact.directory) }
+                if let version {
+                    Button("Delete run…", role: .destructive) { model.confirmDeleteTrainingRun(version) }
+                        .disabled(model.busy)
+                        .accessibilityIdentifier("coverage.deleteCandidate.\(candidate.id)")
+                }
             }.controlSize(.small)
             HStack(spacing: 10) {
                 Button(candidate.isSelected ? "Chosen for use" : "Use without changing approval", systemImage: "checkmark.circle") {

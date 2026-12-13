@@ -3,10 +3,18 @@ import Foundation
 public struct CheckpointCleanupSummary: Sendable, Equatable {
     public var runCount: Int = 0
     public var checkpointCount: Int = 0
+    public var unfinishedRunCount: Int = 0
     public var fileCount: Int = 0
     public var byteCount: Int64 = 0
+    public var hasWork: Bool { fileCount > 0 || unfinishedRunCount > 0 }
     public var formattedSize: String { ByteCountFormatter.string(fromByteCount: byteCount, countStyle: .file) }
     public var message: String {
+        if unfinishedRunCount > 0 && checkpointCount > 0 {
+            return "Removed \(unfinishedRunCount) unfinished checkpoint \(unfinishedRunCount == 1 ? "run" : "runs") and \(checkpointCount) older \(checkpointCount == 1 ? "checkpoint" : "checkpoints") (\(formattedSize))."
+        }
+        if unfinishedRunCount > 0 {
+            return "Removed \(unfinishedRunCount) unfinished checkpoint \(unfinishedRunCount == 1 ? "run" : "runs") for approved models (\(formattedSize))."
+        }
         if checkpointCount == 0 && fileCount > 0 {
             return "Compacted training logs for \(runCount) approved models (\(formattedSize))."
         }
@@ -34,9 +42,44 @@ extension LoomProject {
 
     private func approvedCheckpointCleanupPlans() throws -> [CheckpointCleanup.Plan] {
         let management = try loadModelManagement()
-        return try loadArtifacts().filter {
+        let selection = try loadModelSelection()
+        let artifacts = try loadArtifacts()
+        let approvedMapArtifacts = artifacts.filter {
             $0.kind == "map" && modelApprovalState(for: $0, management: management).approved
-        }.map { try CheckpointCleanup.plan(artifact: $0, projectFolder: projectFolder, projectID: document.id) }
+        }
+        var plans = try approvedMapArtifacts.map {
+            try CheckpointCleanup.plan(artifact: $0, projectFolder: projectFolder, projectID: document.id)
+        }
+        let approvedSlots = Set(approvedMapArtifacts.compactMap { modelSlot(for: $0) })
+        guard !approvedSlots.isEmpty else { return plans }
+
+        var protectedRunIDs = Set(artifacts.map { $0.directory.lastPathComponent })
+        protectedRunIDs.formUnion(management.approvals.map(\.runID))
+        protectedRunIDs.formUnion(selection.models.map(\.runID))
+        if let classifierRunID = management.classifierRunID { protectedRunIDs.insert(classifierRunID) }
+        let artifactPaths = Set(artifacts.map { $0.directory.standardizedFileURL.resolvingSymlinksInPath().path })
+
+        var seenPaths: Set<String> = []
+        let unfinished = try loadCheckpoints()
+            .filter { checkpoint in
+                guard let product = ModelProductID.categoryProducts.first(where: { $0.map == checkpoint.map }),
+                      approvedSlots.contains(ModelSlot(group: .dataset(checkpoint.datasetID), product: product)) else {
+                    return false
+                }
+                let resolvedPath = checkpoint.directory.standardizedFileURL.resolvingSymlinksInPath().path
+                guard !protectedRunIDs.contains(checkpoint.directory.lastPathComponent),
+                      !artifactPaths.contains(resolvedPath),
+                      seenPaths.insert(resolvedPath).inserted else {
+                    return false
+                }
+                return true
+            }
+            .sorted { $0.directory.path < $1.directory.path }
+
+        for checkpoint in unfinished {
+            plans.append(try CheckpointCleanup.planUnfinishedRun(checkpoint: checkpoint, projectFolder: projectFolder, projectID: document.id))
+        }
+        return plans
     }
 }
 
@@ -50,6 +93,8 @@ enum CheckpointCleanup {
         var compactedLogURL: URL? = nil
         var compactedLogData: Data? = nil
         var compactedLogSavedBytes: Int64 = 0
+        var removesUnfinishedRun: Bool = false
+        var unfinishedFileCount: Int = 0
     }
 
     static func validateRoot(_ directory: URL) throws {
@@ -160,6 +205,92 @@ enum CheckpointCleanup {
             compactedLogURL: compactedLogURL, compactedLogData: compactedLogData, compactedLogSavedBytes: compactedLogSavedBytes)
     }
 
+    static func planUnfinishedRun(checkpoint: TrainingCheckpoint, projectFolder: URL, projectID: String) throws -> Plan {
+        try validateRoot(projectFolder)
+        try validateRoot(projectFolder.appendingPathComponent("runs", isDirectory: true))
+        let directory = try TrainingRunFiles.ownedRun(checkpoint.directory, projectFolder: projectFolder)
+        guard !hasCompletedModelFiles(in: directory) else {
+            throw LoomError("A checkpoint run contains a completed model; no checkpoints were removed.")
+        }
+        var verifiedCheckpointIdentity = false
+        for name in ["checkpoint.json", "request.json", "run-version.json"] {
+            let candidate = directory.appendingPathComponent(name)
+            guard FileManager.default.fileExists(atPath: candidate.path)
+                    || ((try? candidate.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true) else {
+                continue
+            }
+            let file = try TrainingRunFiles.containedFile(name, directory: directory)
+            guard let descriptor = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any] else {
+                throw LoomError("An unfinished checkpoint run's metadata could not be read safely; no checkpoints were removed.")
+            }
+            try validateUnfinishedRunIdentity(descriptor, checkpoint: checkpoint, projectID: projectID)
+            if name == "checkpoint.json" { verifiedCheckpointIdentity = true }
+        }
+        if !verifiedCheckpointIdentity {
+            let archives = try CheckpointArchive.descriptors(in: directory).filter { $0.lastPathComponent != "checkpoint.json" }
+            guard let first = archives.first else {
+                throw LoomError("An unfinished checkpoint run is missing its descriptor; no checkpoints were removed.")
+            }
+            let file = try TrainingRunFiles.containedFile(first.lastPathComponent, directory: directory)
+            guard let descriptor = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any] else {
+                throw LoomError("An unfinished checkpoint run's descriptor could not be read safely; no checkpoints were removed.")
+            }
+            try validateUnfinishedRunIdentity(descriptor, checkpoint: checkpoint, projectID: projectID)
+        }
+        guard let entries = FileManager.default.enumerator(at: directory,
+            includingPropertiesForKeys: [.isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey], options: []) else {
+            throw LoomError("An unfinished checkpoint run could not be inspected before removal.")
+        }
+        var fileCount = 0
+        var totalBytes: Int64 = 0
+        for case let entry as URL in entries {
+            let values = try entry.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey])
+            guard values.isSymbolicLink != true else {
+                throw LoomError("An unfinished checkpoint run contains a link; no checkpoints were removed.")
+            }
+            if values.isRegularFile == true {
+                fileCount += 1
+                totalBytes += Int64(values.fileSize ?? 0)
+            }
+        }
+        return Plan(directory: directory, checkpointCount: 0, files: [], byteCount: totalBytes,
+            removesUnfinishedRun: true, unfinishedFileCount: max(1, fileCount))
+    }
+
+    private static func hasCompletedModelFiles(in directory: URL) -> Bool {
+        for name in ["model.json", "artifact.json"] {
+            let url = directory.appendingPathComponent(name)
+            if FileManager.default.fileExists(atPath: url.path)
+                || ((try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func validateUnfinishedRunIdentity(_ descriptor: [String: Any], checkpoint: TrainingCheckpoint, projectID: String) throws {
+        if let owner = descriptor["project_id"] as? String ?? descriptor["projectID"] as? String {
+            guard owner == projectID else {
+                throw LoomError("An unfinished checkpoint belongs to another source project; no checkpoints were removed.")
+            }
+        } else if descriptor["schema"] as? String == "loom-factory-checkpoint-v1" {
+            throw LoomError("An unfinished checkpoint is missing its project identity; no checkpoints were removed.")
+        }
+        if let kind = descriptor["kind"] as? String, kind != "map" {
+            throw LoomError("Only map-training checkpoint runs can be cleaned here; no checkpoints were removed.")
+        }
+        if let dataset = descriptor["dataset_id"] as? String ?? descriptor["datasetID"] as? String {
+            guard dataset == checkpoint.datasetID else {
+                throw LoomError("An unfinished checkpoint dataset does not match; no checkpoints were removed.")
+            }
+        }
+        if let map = descriptor["map"] as? String ?? descriptor["map_kind"] as? String {
+            guard map == checkpoint.map.rawValue else {
+                throw LoomError("An unfinished checkpoint map role does not match; no checkpoints were removed.")
+            }
+        }
+    }
+
     private static func validateIdentity(_ descriptor: [String: Any], artifact: ModelArtifact, projectID: String) throws {
         guard descriptor["schema"] as? String == "loom-factory-checkpoint-v1",
               descriptor["project_id"] as? String == projectID, descriptor["kind"] as? String == "map",
@@ -195,6 +326,13 @@ enum CheckpointCleanup {
 
     static func summary(_ plans: [Plan]) -> CheckpointCleanupSummary {
         plans.reduce(into: CheckpointCleanupSummary()) { result, plan in
+            if plan.removesUnfinishedRun {
+                result.runCount += 1
+                result.unfinishedRunCount += 1
+                result.fileCount += plan.unfinishedFileCount
+                result.byteCount += plan.byteCount
+                return
+            }
             let logFileCount = plan.compactedLogData == nil ? 0 : 1
             if !plan.files.isEmpty || logFileCount > 0 { result.runCount += 1 }
             result.checkpointCount += plan.checkpointCount
@@ -205,10 +343,30 @@ enum CheckpointCleanup {
 
     static func execute(_ plans: [Plan]) throws -> CheckpointCleanupSummary {
         // All runs have been validated before the first deletion. Recheck file
-        // containment immediately before unlinking; never recurse into directories.
+        // containment immediately before unlinking; never follow symlinks.
         var removed = 0
         do {
             for plan in plans {
+                if plan.removesUnfinishedRun {
+                    try validateRoot(plan.directory.deletingLastPathComponent().deletingLastPathComponent())
+                    try validateRoot(plan.directory.deletingLastPathComponent())
+                    try validateRoot(plan.directory)
+                    guard !hasCompletedModelFiles(in: plan.directory) else {
+                        throw LoomError("A completed model was found inside an unfinished checkpoint folder.")
+                    }
+                    guard let entries = FileManager.default.enumerator(at: plan.directory,
+                        includingPropertiesForKeys: [.isSymbolicLinkKey], options: []) else {
+                        throw LoomError("The unfinished checkpoint run could not be verified before removal.")
+                    }
+                    for case let entry as URL in entries {
+                        guard try entry.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
+                            throw LoomError("An unfinished checkpoint run contains a link.")
+                        }
+                    }
+                    try FileManager.default.removeItem(at: plan.directory)
+                    removed += plan.unfinishedFileCount
+                    continue
+                }
                 if let history = plan.historyData {
                     try validateRoot(plan.directory.deletingLastPathComponent().deletingLastPathComponent())
                     try validateRoot(plan.directory.deletingLastPathComponent())
@@ -237,6 +395,10 @@ enum CheckpointCleanup {
                 }
             }
         } catch {
+            if removed > 0 {
+                TrainingRunFiles.clearCache()
+                ManagedArtifactFiles.clearCache()
+            }
             throw LoomError("Checkpoint cleanup stopped after removing \(removed) files: \(error.localizedDescription). The retained checkpoint and exported model were preserved; run cleanup again to finish.")
         }
         TrainingRunFiles.clearCache()

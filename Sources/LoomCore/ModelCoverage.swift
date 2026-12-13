@@ -275,7 +275,7 @@ extension LoomProject {
     }
 }
 
-private func modelSlot(for artifact: ModelArtifact) -> ModelSlot? {
+func modelSlot(for artifact: ModelArtifact) -> ModelSlot? {
     if artifact.kind == "classifier" { return ModelSlot(group: .project, product: .classifier) }
     guard artifact.kind == "map", let datasetID = artifact.datasetID, let map = artifact.map,
           let product = ModelProductID.categoryProducts.first(where: { $0.map == map }) else { return nil }
