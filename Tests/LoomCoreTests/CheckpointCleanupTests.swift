@@ -8,7 +8,7 @@ final class CheckpointCleanupTests: XCTestCase {
     func testApprovalKeepsExactLatestResumeStateExportHistoryAndSavedTests() async throws {
         let f = try await Fixture(); defer { f.remove() }
         let artifact = try f.run("approved")
-        let untouched = try f.run("unapproved")
+        let untouched = try f.run("unapproved", map: .normal)
         let latest = try TrainingRunFiles.descriptor(at: artifact.directory, source: .checkpoint)
         let retained = try f.retainedFiles(artifact, latest: latest)
         let unrelated = try f.bytes(in: untouched.directory)
@@ -39,7 +39,7 @@ final class CheckpointCleanupTests: XCTestCase {
 
     func testExistingApprovalPreviewIsReadOnlyAndStaleApprovalIsSkipped() async throws {
         let f = try await Fixture(); defer { f.remove() }
-        let approved = try f.run("approved"), stale = try f.run("stale"), unapproved = try f.run("unapproved")
+        let approved = try f.run("approved"), stale = try f.run("stale"), unapproved = try f.run("unapproved", map: .normal)
         try await f.approveWithoutCleanup([approved, stale])
         try Data("changed export".utf8).write(to: stale.directory.appendingPathComponent("model.mlmodel"))
         let before = try f.bytes(in: approved.directory), staleBefore = try f.bytes(in: stale.directory)
@@ -233,11 +233,16 @@ final class CheckpointCleanupTests: XCTestCase {
         XCTAssertEqual(secondPass.byteCount, 0)
     }
 
-    func testCleanupRemovesUnfinishedCheckpointRunsInApprovedSlotWithoutTouchingCompletedOrOtherSlots() async throws {
+    func testCleanupRemovesUnapprovedModelsAndUnfinishedRunsInApprovedSlotWithoutTouchingProtectedOrOtherSlots() async throws {
         let f = try await Fixture(); defer { f.remove() }
         let approvedExport = try f.standaloneExportedModel("checkpoint-model-approved", map: .depth)
-        let otherCompleted = try f.run("completed-unapproved-depth")
-        let staleExport = try f.standaloneExportedModel("checkpoint-model-stale", map: .normal)
+        let fullUnapprovedDepth = try f.run("completed-unapproved-depth", map: .depth)
+        let exportedUnapprovedDepth = try f.standaloneExportedModel("checkpoint-model-unapproved-depth", map: .depth)
+        let selectedUnapprovedDepth = try f.standaloneExportedModel("checkpoint-model-selected-depth", map: .depth)
+        let staleDepth = try f.standaloneExportedModel("checkpoint-model-stale-depth", map: .depth)
+        let staleNormal = try f.standaloneExportedModel("checkpoint-model-stale-normal", map: .normal)
+        let unapprovedNormal = try f.standaloneExportedModel("checkpoint-model-unapproved-normal", map: .normal)
+        let unapprovedRoughness = try f.run("completed-unapproved-roughness", map: .roughness)
         let ckpt1 = try f.unfinishedRun("ckpt-1", map: .depth)
         let ckpt2 = try f.unfinishedRun("ckpt-2", map: .depth)
         let ckptNormal = try f.unfinishedRun("ckpt-normal-stale-slot", map: .normal)
@@ -245,38 +250,79 @@ final class CheckpointCleanupTests: XCTestCase {
 
         let approvalSummary = try await f.project.setModelApproval(runID: approvedExport.id, approved: true)
         XCTAssertFalse(approvalSummary.hasWork)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: ckpt1.path), "setModelApproval alone must not remove other unfinished runs")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fullUnapprovedDepth.directory.path),
+            "setModelApproval alone must not remove other models in the slot")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: exportedUnapprovedDepth.directory.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ckpt1.path),
+            "setModelApproval alone must not remove other unfinished runs")
         XCTAssertTrue(FileManager.default.fileExists(atPath: ckpt2.path))
 
-        _ = try await f.project.setModelApproval(runID: staleExport.id, approved: true)
-        try Data("changed normal export".utf8).write(to: staleExport.directory.appendingPathComponent("model.mlmodel"))
+        try await f.project.selectModelVersion(runID: selectedUnapprovedDepth.id, datasetID: f.datasetID, map: .depth)
+        _ = try await f.project.setModelApproval(runID: staleDepth.id, approved: true)
+        try Data("changed depth export".utf8).write(to: staleDepth.directory.appendingPathComponent("model.mlmodel"))
+        _ = try await f.project.setModelApproval(runID: staleNormal.id, approved: true)
+        try Data("changed normal export".utf8).write(to: staleNormal.directory.appendingPathComponent("model.mlmodel"))
 
         let preview = try await f.project.approvedCheckpointCleanupPreview()
         XCTAssertTrue(preview.hasWork)
+        XCTAssertEqual(preview.unapprovedModelCount, 2)
         XCTAssertEqual(preview.unfinishedRunCount, 2)
         XCTAssertEqual(preview.checkpointCount, 0)
-        XCTAssertEqual(preview.runCount, 2)
+        XCTAssertEqual(preview.runCount, 4)
         XCTAssertGreaterThan(preview.byteCount, 0)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: ckpt1.path), "Preview must be read-only")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fullUnapprovedDepth.directory.path), "Preview must be read-only")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: exportedUnapprovedDepth.directory.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ckpt1.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: ckpt2.path))
 
         let result = try await f.project.cleanupApprovedCheckpoints()
         XCTAssertEqual(result, preview)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fullUnapprovedDepth.directory.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: exportedUnapprovedDepth.directory.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: ckpt1.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: ckpt2.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: approvedExport.directory.path))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: otherCompleted.directory.path), "Unapproved completed models must remain")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: staleExport.directory.path))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: ckptNormal.path), "Unfinished runs in stale-approved slots must remain")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: ckptRoughness.path), "Unfinished runs in unapproved slots must remain")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: selectedUnapprovedDepth.directory.path),
+            "Selected deployment model must remain even if unapproved")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: staleDepth.directory.path),
+            "Stale-approved model must remain")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: staleNormal.directory.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unapprovedNormal.directory.path),
+            "Unapproved models in stale-only slots must remain")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unapprovedRoughness.directory.path),
+            "Unapproved models in unapproved slots must remain")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ckptNormal.path),
+            "Unfinished runs in stale-approved slots must remain")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ckptRoughness.path),
+            "Unfinished runs in unapproved slots must remain")
         XCTAssertEqual(try Data(contentsOf: f.original), Data("original image bytes".utf8))
         XCTAssertEqual(try Data(contentsOf: f.savedTest), Data("saved A/B output".utf8))
 
         let repeated = try await f.project.cleanupApprovedCheckpoints()
         XCTAssertFalse(repeated.hasWork)
+        XCTAssertEqual(repeated.unapprovedModelCount, 0)
         XCTAssertEqual(repeated.unfinishedRunCount, 0)
         XCTAssertEqual(repeated.fileCount, 0)
         XCTAssertEqual(repeated.byteCount, 0)
+    }
+
+    func testSymlinkInsideUnapprovedModelBlocksEntireCleanup() async throws {
+        let f = try await Fixture(); defer { f.remove() }
+        let approvedExport = try f.standaloneExportedModel("checkpoint-model-approved", map: .depth)
+        let goodUnapproved = try f.standaloneExportedModel("checkpoint-model-good-unapproved", map: .depth)
+        let linkedUnapproved = try f.standaloneExportedModel("checkpoint-model-linked-unapproved", map: .depth)
+        try FileManager.default.createSymbolicLink(at: linkedUnapproved.directory.appendingPathComponent("sneaky-link.png"),
+            withDestinationURL: f.original)
+        _ = try await f.project.setModelApproval(runID: approvedExport.id, approved: true)
+
+        do {
+            _ = try await f.project.cleanupApprovedCheckpoints()
+            XCTFail("Symlink in unapproved model run must block batch cleanup")
+        } catch {}
+        XCTAssertTrue(FileManager.default.fileExists(atPath: goodUnapproved.directory.path),
+            "Batch validation failure must prevent any deletion")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: linkedUnapproved.directory.path))
+        XCTAssertEqual(try Data(contentsOf: f.original), Data("original image bytes".utf8))
     }
 
     func testSymlinkInsideUnfinishedCheckpointRunBlocksEntireCleanup() async throws {
@@ -312,14 +358,14 @@ final class CheckpointCleanupTests: XCTestCase {
             try Data("saved A/B output".utf8).write(to: savedTest)
         }
         func remove() { try? FileManager.default.removeItem(at: root) }
-        func run(_ id: String) throws -> ModelArtifact {
+        func run(_ id: String, map: MapRole = .depth) throws -> ModelArtifact {
             let directory = project.projectFolder.appendingPathComponent("runs/" + id, isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            let architecture = try NativeArchitecture(mapKind: "depth", width: 8, blocks: 1)
+            let architecture = try NativeArchitecture(mapKind: map.rawValue, width: 8, blocks: 1)
             for epoch in 1...3 {
                 let tensor = NativeTensor(shape: [1], values: [Float(epoch)])
                 let descriptor: [String: Any] = ["schema": "loom-factory-checkpoint-v1", "project_id": projectID,
-                    "kind": "map", "run_id": id, "dataset_id": datasetID, "map": "depth",
+                    "kind": "map", "run_id": id, "dataset_id": datasetID, "map": map.rawValue,
                     "architecture": architecture.identifier, "architecture_config": architecture.descriptor,
                     "settings": NativeFactoryTraining.settingsJSON(TrainingSettings(imageSize: 32, modelWidth: 8, modelBlocks: 1)),
                     "epochs_completed": epoch, "updates": epoch * 10, "history": [["epoch": epoch, "loss": 0.1]]]
@@ -329,11 +375,11 @@ final class CheckpointCleanupTests: XCTestCase {
             try Data("best export weights".utf8).write(to: directory.appendingPathComponent("model.safetensors"))
             try Data("native model export".utf8).write(to: directory.appendingPathComponent("model.mlmodel"))
             let descriptor: [String: Any] = ["schema": "loom-factory-model-v1", "status": "completed", "project_id": projectID,
-                "kind": "map", "dataset_id": datasetID, "map": "depth", "architecture": architecture.identifier,
+                "kind": "map", "dataset_id": datasetID, "map": map.rawValue, "architecture": architecture.identifier,
                 "architecture_config": architecture.descriptor, "image_size": 32,
                 "weights_path": "model.safetensors", "coreml_path": "model.mlmodel", "input_name": "rgb", "output_name": "material_map"]
             try NativeFactoryTraining.writeJSON(descriptor, to: directory.appendingPathComponent("model.json"))
-            let artifact = ModelArtifact(id: id, kind: "map", datasetID: datasetID, datasetName: "Bricks", map: .depth,
+            let artifact = ModelArtifact(id: id, kind: "map", datasetID: datasetID, datasetName: "Bricks", map: map,
                 directory: directory, epochs: 3, loss: 0.1, coreMLPath: "model.mlmodel", weightsPath: "model.safetensors", architecture: architecture.identifier)
             try JSONEncoder().encode(artifact).write(to: directory.appendingPathComponent("artifact.json"))
             return artifact

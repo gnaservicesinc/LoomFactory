@@ -116,7 +116,7 @@ struct ModelCoverageView: View {
                 if let selectedEntry { selectedModelActions(selectedEntry) }
                 summary
                 HStack {
-                    Text("Approval keeps each approved model's latest checkpoint. Clean approved checkpoints removes older checkpoints and unfinished checkpoint runs for approved models.")
+                    Text("Approval keeps each approved model's latest checkpoint. Clean approved checkpoints removes older checkpoints inside approved models, plus unapproved models and unfinished checkpoint runs in approved slots.")
                         .font(.caption).foregroundStyle(.secondary)
                     Spacer()
                     Button("Clean approved checkpoints…", systemImage: "internaldrive") {
@@ -180,23 +180,30 @@ struct ModelCoverageView: View {
 
     private func cleanupActionTitle(_ preview: CheckpointCleanupSummary?) -> String {
         guard let preview, preview.hasWork else { return "Nothing to clean" }
-        if preview.unfinishedRunCount > 0 && preview.checkpointCount > 0 {
-            return "Remove \(preview.unfinishedRunCount) runs & \(preview.checkpointCount) checkpoints (\(preview.formattedSize))"
+        var parts: [String] = []
+        if preview.unapprovedModelCount > 0 {
+            parts.append("\(preview.unapprovedModelCount) unapproved \(preview.unapprovedModelCount == 1 ? "model" : "models")")
         }
         if preview.unfinishedRunCount > 0 {
-            return "Remove \(preview.unfinishedRunCount) checkpoint \(preview.unfinishedRunCount == 1 ? "run" : "runs") (\(preview.formattedSize))"
+            parts.append("\(preview.unfinishedRunCount) checkpoint \(preview.unfinishedRunCount == 1 ? "run" : "runs")")
         }
-        if preview.checkpointCount == 0 && preview.fileCount > 0 {
+        if preview.checkpointCount > 0 {
+            parts.append("\(preview.checkpointCount) \(preview.checkpointCount == 1 ? "checkpoint" : "checkpoints")")
+        }
+        if !parts.isEmpty {
+            return "Remove \(parts.joined(separator: ", ")) (\(preview.formattedSize))"
+        }
+        if preview.fileCount > 0 {
             return "Compact training logs (\(preview.formattedSize))"
         }
-        return "Remove \(preview.checkpointCount) checkpoints (\(preview.formattedSize))"
+        return "Nothing to clean"
     }
 
     private func cleanupDialogMessage(_ preview: CheckpointCleanupSummary?) -> String {
         guard let preview, preview.hasWork else {
-            return "No older checkpoints or unfinished checkpoint runs to clean for currently approved models."
+            return "No older checkpoints, unapproved models, or unfinished checkpoint runs to clean for currently approved models."
         }
-        return "Reclaims approximately \(preview.formattedSize) across \(preview.runCount) runs associated with approved models. Removes older checkpoints inside approved models and unfinished checkpoint-only runs in approved slots. Keeps all completed models, each approved model's latest checkpoint, optimizer and best-validation state, training history, saved tests, and runs for unapproved models. Deleted files cannot be recovered."
+        return "Reclaims approximately \(preview.formattedSize) across \(preview.runCount) \(preview.runCount == 1 ? "run" : "runs") in approved slots. Removes older checkpoints inside approved models, unapproved models, and unfinished checkpoint runs in approved slots. Keeps approved models (with each model's latest checkpoint, optimizer, best-validation state, and training history), selected models, stale-approved models, saved tests, and runs in unapproved slots. Deleted files cannot be recovered."
     }
 
     private var summary: some View {
