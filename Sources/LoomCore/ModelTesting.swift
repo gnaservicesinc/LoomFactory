@@ -174,20 +174,28 @@ enum ModelTestWorker {
             throw LoomError("The selected weights changed before testing started. Choose the saved version again.")
         }
         let isWholeFieldCompact = model.architecture.isCompact && !model.architecture.isCompactV2
-        var memoryAdmission: [String: Any]?
-        var admittedDimensions: (width: Int, height: Int)?
-        if isWholeFieldCompact {
+        // Context tiles already handle arbitrary Compact v2 dimensions exactly.
+        let needsGrid = isWholeFieldCompact || (model.architecture.isCompactV2 && boundaryHandling == .legacy)
+        var grid: (sourceWidth: Int, sourceHeight: Int, width: Int, height: Int)?
+        if needsGrid {
             let options = [kCGImageSourceShouldCache: false] as CFDictionary
             guard let source = CGImageSourceCreateWithURL(original as CFURL, options),
                   let metadata = CGImageSourceCopyPropertiesAtIndex(source, 0, options) as? [CFString: Any],
-                  let width = (metadata[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
-                  let height = (metadata[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
-                  model.architecture.supportsGrid(height: height, width: width) else {
-                throw LoomError("Compact native model tests require native image dimensions of at least 32 pixels and multiples of eight. Choose a compatible original image.")
+                  let w = metadata[kCGImagePropertyPixelWidth] as? Int,
+                  let h = metadata[kCGImagePropertyPixelHeight] as? Int else {
+                throw LoomError("Could not read the dimensions of \(original.lastPathComponent).")
             }
+            let width = w - w % 8, height = h - h % 8
+            guard model.architecture.supportsGrid(height: height, width: width) else {
+                throw LoomError("Compact model tests need at least 32 pixels on each side. This image is \(w) × \(h).")
+            }
+            grid = (w, h, width, height)
+        }
+        var memoryAdmission: [String: Any]?
+        if isWholeFieldCompact, let grid {
             NativeImages.clearDecodedPixelCache()
             let metal = MTLCreateSystemDefaultDevice()
-            let required = CompactModelMemoryAdmission.forecast(width: width, height: height,
+            let required = CompactModelMemoryAdmission.forecast(width: grid.width, height: grid.height,
                 featureWidth: model.architecture.width, parameterCount: model.architecture.parameterCount)
             guard required != .max else {
                 throw LoomError("The compact memory forecast overflowed for these native image dimensions.")
@@ -202,19 +210,16 @@ enum ModelTestWorker {
             memoryAdmission = ["kind": "conservative-forecast-advisory-v1", "forecast_bytes": required,
                 "budget_bytes": budget, "attempted_over_budget": exceedsBudget,
                 "bytes_per_width_pixel": 256, "bytes_per_parameter": 12]
-            admittedDimensions = (width, height)
         }
-        let image = try autoreleasepool { try NativeImages.readRGB(from: original, cancellation: cancellation) }
+        let image = try autoreleasepool {
+            if let grid {
+                return try NativeImages.readCenteredRGB(from: original, sourceSize: (grid.sourceWidth, grid.sourceHeight),
+                    width: grid.width, height: grid.height, cancellation: cancellation)
+            }
+            return try NativeImages.readRGB(from: original, cancellation: cancellation)
+        }
         NativeImages.clearDecodedPixelCache()
         try cancellation.check()
-        if isWholeFieldCompact {
-            guard admittedDimensions?.width == image.width, admittedDimensions?.height == image.height else {
-                throw LoomError("The diffuse image dimensions changed after its memory preflight. Run the test again on the completed image.")
-            }
-            guard model.architecture.supportsGrid(height: image.height, width: image.width) else {
-                throw LoomError("Compact native model tests require native image dimensions of at least 32 pixels and multiples of eight. Choose a compatible original image.")
-            }
-        }
         let predictor: Predictor
         if let suppliedPredictor { predictor = suppliedPredictor }
         else {
@@ -247,7 +252,7 @@ enum ModelTestWorker {
                 if pixel % 65536 == 0 { try cancellation.check() }
                 for channel in 0..<3 { input[channel * plane + pixel] = image.values[pixel * 3 + channel] }
             }
-            progress(.init(type: "status", message: "Testing the complete native image field…"))
+            progress(.init(type: "status", message: "Testing \(image.width) × \(image.height) pixels in one pass…"))
             pixels = try predictor(input, image.height, image.width)
             guard pixels.count == plane * model.architecture.outputChannels,
                   pixels.allSatisfy(\.isFinite) else { throw LoomError("The saved compact model produced invalid native output pixels.") }
@@ -272,10 +277,6 @@ enum ModelTestWorker {
             tileSize = model.architecture.isCompactV2
                 ? max(32, min(1024, (model.imageSize / 8) * 8))
                 : min(1024, model.imageSize)
-            if model.architecture.isCompactV2,
-               image.width < 32 || image.height < 32 || image.width % 8 != 0 || image.height % 8 != 0 {
-                throw LoomError("Legacy overlap mode for Compact NAF v2 requires native image dimensions of at least 32 pixels and multiples of eight. Choose context-tiled boundary handling instead.")
-            }
             stitching = ModelTestBoundaryHandling.legacy.rawValue
             let plan = try ModelTestTilePlan(width: image.width, height: image.height, tileSize: tileSize)
             tileCount = plan.tiles.count; overlap = plan.overlap
@@ -305,12 +306,18 @@ enum ModelTestWorker {
         guard model.weightsSHA256 == (try NativeFactoryTraining.sha(model.weightsURL, cancellation: cancellation)) else {
             throw LoomError("The saved weights changed during testing. Choose the version again.")
         }
-        let note = (saturationNote.map { $0 + " " } ?? "")
+        let extent: String
+        if let grid, grid.width != grid.sourceWidth || grid.height != grid.sourceHeight {
+            extent = "Center crop of \(image.width) × \(image.height) pixels from \(grid.sourceWidth) × \(grid.sourceHeight)."
+        } else {
+            extent = "Original \(image.width) × \(image.height) resolution."
+        }
+        let note = (saturationNote.map { $0 + " " } ?? "") + extent + " "
             + (useWholeFieldCompact
-                ? "Original \(image.width) × \(image.height) resolution; one complete native field, with raw linear output. "
+                ? "One complete native field with raw linear output. "
                 : boundaryHandling == .context
-                    ? "Original \(image.width) × \(image.height) resolution; \(tileCount) context tiles. Border-affected margins are discarded; temporary context beyond the image is reflected. Original files and pixel scale are unchanged. "
-                    : "Original \(image.width) × \(image.height) resolution; \(tileCount) overlapping native tile\(tileCount == 1 ? "" : "s"). Legacy overlap blending includes tile-border predictions. ")
+                    ? "\(tileCount) context tiles. Border-affected margins are discarded. Temporary context beyond the image is reflected. Original files and pixel scale are unchanged. "
+                    : "\(tileCount) overlapping native tile\(tileCount == 1 ? "" : "s"). Legacy overlap blending includes tile-border predictions. ")
             + (model.map == .normal && !model.architecture.usesLinearOutput
                 ? (boundaryHandling == .context ? "OpenGL normal vectors are normalized after valid-core assembly. "
                     : "OpenGL normal vectors are normalized after blending. ") : "")
@@ -345,7 +352,7 @@ enum ModelTestWorker {
             tileSize: tileSize, tileCount: tileCount, note: note, previewURL: output.appendingPathComponent(previewName),
             checkpointID: model.checkpointID, inputSHA256: inputHash, boundaryHandling: stitching, modelName: model.modelName,
             epochsCompleted: model.epochsCompleted, updatesCompleted: model.updatesCompleted)
-        progress(.init(type: "completed", message: "Saved full-resolution \(model.map.rawValue) output", progress: 1))
+        progress(.init(type: "completed", message: "Saved \(image.width) × \(image.height) \(model.map.rawValue) output", progress: 1))
         return result
     }
 }

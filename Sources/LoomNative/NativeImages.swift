@@ -59,6 +59,19 @@ public enum NativeImages {
         return try rgb(image, url: url, cancellation: cancellation)
     }
 
+    /// Crop directly from the decoded source without resampling or allocating a full-size RGB copy.
+    package static func readCenteredRGB(from url: URL, sourceSize: (width: Int, height: Int),
+                                        width: Int, height: Int, cancellation: NativeCancellation?) throws -> NativeImage {
+        let pixels = try storedPixels(url, cancellation: cancellation)
+        guard pixels.width == sourceSize.width, pixels.height == sourceSize.height else {
+            throw NativeIOError.invalid("The diffuse image dimensions changed during model testing.")
+        }
+        let image = try numericPixels(pixels, width: width, height: height,
+            offsetX: (pixels.width - width) / 2, offsetY: (pixels.height - height) / 2,
+            url: url, cancellation: cancellation)
+        return try rgb(image, url: url, cancellation: cancellation)
+    }
+
     /// Exact native RGB crop with a caller-owned cache. Data preparation can
     /// stream large resolution levels without retaining the whole corpus or
     /// allocating a full-resolution Float32 RGB copy before cropping.
@@ -633,8 +646,13 @@ public enum NativeImages {
 
     static func numericPixels(_ image: NativeRawPixels, region: NativeCropTransform?, url: URL,
                                        cancellation: NativeCancellation?) throws -> NativeImage {
-        let width = region?.size ?? image.width, height = region?.size ?? image.height
-        let offsetX = region?.x ?? 0, offsetY = region?.y ?? 0
+        try numericPixels(image, width: region?.size ?? image.width, height: region?.size ?? image.height,
+            offsetX: region?.x ?? 0, offsetY: region?.y ?? 0, url: url, cancellation: cancellation)
+    }
+
+    private static func numericPixels(_ image: NativeRawPixels, width: Int, height: Int,
+                                      offsetX: Int, offsetY: Int, url: URL,
+                                      cancellation: NativeCancellation?) throws -> NativeImage {
         guard width > 0, height > 0, offsetX >= 0, offsetY >= 0,
               offsetX <= image.width - width, offsetY <= image.height - height else {
             throw NativeIOError.invalid("The selected exact crop is outside the native image: \(url.lastPathComponent).")
