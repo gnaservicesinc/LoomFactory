@@ -156,6 +156,9 @@ enum CompactModelMemoryAdmission {
 enum ModelTestWorker {
     typealias Predictor = (_ input: [Float], _ height: Int, _ width: Int) throws -> [Float]
 
+    // Larger tests can crash the system even when the memory forecast fits.
+    static let maximumSide = 2048
+
     /// An injected predictor exercises complete image/file contracts without GPU
     /// work. Shipping callers always construct the registered native network.
     static func run(model: ModelTestSelection, inputURL: URL, output: URL,
@@ -174,28 +177,28 @@ enum ModelTestWorker {
             throw LoomError("The selected weights changed before testing started. Choose the saved version again.")
         }
         let isWholeFieldCompact = model.architecture.isCompact && !model.architecture.isCompactV2
-        // Context tiles already handle arbitrary Compact v2 dimensions exactly.
+        // Only whole-field Compact and legacy Compact v2 require eight-pixel alignment.
         let needsGrid = isWholeFieldCompact || (model.architecture.isCompactV2 && boundaryHandling == .legacy)
-        var grid: (sourceWidth: Int, sourceHeight: Int, width: Int, height: Int)?
-        if needsGrid {
-            let options = [kCGImageSourceShouldCache: false] as CFDictionary
-            guard let source = CGImageSourceCreateWithURL(original as CFURL, options),
-                  let metadata = CGImageSourceCopyPropertiesAtIndex(source, 0, options) as? [CFString: Any],
-                  let w = metadata[kCGImagePropertyPixelWidth] as? Int,
-                  let h = metadata[kCGImagePropertyPixelHeight] as? Int else {
-                throw LoomError("Could not read the dimensions of \(original.lastPathComponent).")
-            }
-            let width = w - w % 8, height = h - h % 8
-            guard model.architecture.supportsGrid(height: height, width: width) else {
-                throw LoomError("Compact model tests need at least 32 pixels on each side. This image is \(w) × \(h).")
-            }
-            grid = (w, h, width, height)
+        let options = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithURL(original as CFURL, options),
+              let metadata = CGImageSourceCopyPropertiesAtIndex(source, 0, options) as? [CFString: Any],
+              let sourceWidth = metadata[kCGImagePropertyPixelWidth] as? Int,
+              let sourceHeight = metadata[kCGImagePropertyPixelHeight] as? Int else {
+            throw LoomError("Could not read the dimensions of \(original.lastPathComponent).")
+        }
+        func cropLength(_ length: Int) -> Int {
+            let capped = min(length, maximumSide)
+            return needsGrid ? capped - capped % 8 : capped
+        }
+        let width = cropLength(sourceWidth), height = cropLength(sourceHeight)
+        if needsGrid && !model.architecture.supportsGrid(height: height, width: width) {
+            throw LoomError("Compact model tests need at least 32 pixels on each side. This image is \(sourceWidth) × \(sourceHeight).")
         }
         var memoryAdmission: [String: Any]?
-        if isWholeFieldCompact, let grid {
+        if isWholeFieldCompact {
             NativeImages.clearDecodedPixelCache()
             let metal = MTLCreateSystemDefaultDevice()
-            let required = CompactModelMemoryAdmission.forecast(width: grid.width, height: grid.height,
+            let required = CompactModelMemoryAdmission.forecast(width: width, height: height,
                 featureWidth: model.architecture.width, parameterCount: model.architecture.parameterCount)
             guard required != .max else {
                 throw LoomError("The compact memory forecast overflowed for these native image dimensions.")
@@ -212,11 +215,8 @@ enum ModelTestWorker {
                 "bytes_per_width_pixel": 256, "bytes_per_parameter": 12]
         }
         let image = try autoreleasepool {
-            if let grid {
-                return try NativeImages.readCenteredRGB(from: original, sourceSize: (grid.sourceWidth, grid.sourceHeight),
-                    width: grid.width, height: grid.height, cancellation: cancellation)
-            }
-            return try NativeImages.readRGB(from: original, cancellation: cancellation)
+            try NativeImages.readCenteredRGB(from: original, sourceSize: (sourceWidth, sourceHeight),
+                width: width, height: height, cancellation: cancellation)
         }
         NativeImages.clearDecodedPixelCache()
         try cancellation.check()
@@ -307,8 +307,8 @@ enum ModelTestWorker {
             throw LoomError("The saved weights changed during testing. Choose the version again.")
         }
         let extent: String
-        if let grid, grid.width != grid.sourceWidth || grid.height != grid.sourceHeight {
-            extent = "Center crop of \(image.width) × \(image.height) pixels from \(grid.sourceWidth) × \(grid.sourceHeight)."
+        if width != sourceWidth || height != sourceHeight {
+            extent = "Center crop of \(width) × \(height) pixels from \(sourceWidth) × \(sourceHeight)."
         } else {
             extent = "Original \(image.width) × \(image.height) resolution."
         }

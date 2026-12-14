@@ -117,6 +117,23 @@ final class ModelTestingTests: XCTestCase {
         }
     }
 
+    func testTiledTestLimitsBothSidesBeforeGeneratingOutput() throws {
+        let fixture = try Fixture(imageSize: 512); defer { fixture.remove() }
+        let input = fixture.root.appendingPathComponent("oversized.png")
+        let width = 2064, height = 2073
+        var values = [Float](repeating: 0, count: width * height)
+        values[12 * width + 8] = 1
+        values[(12 + 2047) * width + 8 + 2047] = 1
+        try ModelTestImage.writePNG(values, channels: 1, width: width, height: height, to: input)
+        let result = try ModelTestWorker.run(model: fixture.selection(.model), inputURL: input,
+            output: fixture.root.appendingPathComponent("capped"),
+            cancellation: NativeCancellation(), progress: { _ in }) { pixels, h, w in Array(pixels.prefix(h * w)) }
+        XCTAssertEqual(result.width, 2048); XCTAssertEqual(result.height, 2048)
+        let output = try NativeImages.readTarget(from: result.outputURL, mapKind: "depth")
+        XCTAssertEqual(output.width, 2048); XCTAssertEqual(output.height, 2048)
+        XCTAssertEqual(output.values.first, 1); XCTAssertEqual(output.values.last, 1)
+    }
+
     func testSelectionRejectsOtherDatasetMapChangedArchitectureAndWeights() throws {
         let fixture = try Fixture(); defer { fixture.remove() }
         XCTAssertThrowsError(try ModelTestSelection.load(runID: fixture.runID, source: .checkpoint,
@@ -252,7 +269,7 @@ final class ModelTestingTests: XCTestCase {
         let width = 73, height = 49
         let map: MapRole
 
-        init(map: MapRole = .depth) throws {
+        init(map: MapRole = .depth, imageSize: Int = 32) throws {
             self.map = map
             let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("model-test-" + UUID().uuidString)
             try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
@@ -270,7 +287,7 @@ final class ModelTestingTests: XCTestCase {
             let weights = Dictionary(uniqueKeysWithValues: architecture.parameterShapes.map { name, shape in
                 (name, NativeTensor(shape: shape, values: [Float](repeating: 0, count: shape.reduce(1, *))))
             })
-            let settings = NativeFactoryTraining.settingsJSON(TrainingSettings(imageSize: 32, modelWidth: 8,
+            let settings = NativeFactoryTraining.settingsJSON(TrainingSettings(imageSize: imageSize, modelWidth: 8,
                 modelBlocks: 1, modelArchitecture: architecture.identifier))
             for source in [TrainingWeightSource.checkpoint, .model] {
                 let filename = source == .checkpoint ? "checkpoint" : "model"
@@ -280,7 +297,7 @@ final class ModelTestingTests: XCTestCase {
                     "project_id": projectID, "dataset_id": datasetID, "kind": "map", "map": map.rawValue,
                     "architecture": architecture.identifier, "architecture_config": architecture.descriptor,
                     "weights_path": filename + ".safetensors", "weights_sha256": TrainingRunFiles.sha256(weightFile),
-                    "image_size": 32, (source == .checkpoint ? "settings" : "training"): settings],
+                    "image_size": imageSize, (source == .checkpoint ? "settings" : "training"): settings],
                     to: run.appendingPathComponent(filename + ".json"))
             }
         }

@@ -16,7 +16,7 @@ struct ModelTestView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: FactoryStyle.spacing) {
-            FactoryPanel("Test a model", subtitle: "Run a saved model on a diffuse image and inspect its output at the original dimensions.") {
+            FactoryPanel("Test a model", subtitle: "Test images are center-cropped as needed to fit within 2,048 × 2,048 pixels. Originals stay unchanged.") {
                 modelSelection
                 inputSelection
                 if model.selectedTestVersion?.settings?.modelArchitecture != "loom-factory-material-compact-naf-v1" {

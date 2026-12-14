@@ -73,13 +73,13 @@ final class CompactModelContractTests: XCTestCase {
             && $0.checkpoint?.modelArchitecture == NativeArchitecture.compactIdentifier
             && $0.settings?.scalarLoss == .linearDetailV1 })
         let oddInput = folder.appendingPathComponent("odd.png")
-        try ModelTestImage.writePNG([Float](repeating: 0.4, count: 69 * 51 * 3), channels: 3,
-            width: 69, height: 51, to: oddInput)
+        try ModelTestImage.writePNG([Float](repeating: 0.4, count: 4099 * 51 * 3), channels: 3,
+            width: 4099, height: 51, to: oddInput)
         originals[oddInput] = try Data(contentsOf: oddInput)
         for source in [TrainingWeightSource.checkpoint, .model] {
             let result = try await project.testModel(datasetID: datasetID, map: .depth, runID: continued.id,
                 source: source, inputURL: oddInput, progress: { _ in })
-            XCTAssertEqual(result.width, 64); XCTAssertEqual(result.height, 48)
+            XCTAssertEqual(result.width, 2048); XCTAssertEqual(result.height, 48)
             let record = try NativeFactoryTraining.json(result.directory.appendingPathComponent("test.json"))
             XCTAssertEqual(record["architecture"] as? String, NativeArchitecture.compactIdentifier)
             XCTAssertEqual(record["stitching"] as? String, "whole-field-v1")
@@ -223,16 +223,18 @@ final class CompactModelContractTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: weights), weightBytes)
     }
 
-    func testCompactTestCenterCropsOnlyUnalignedEdgesAtNativePrecision() throws {
+    func testCompactTestCenterCropsToTwoKAndAlignedEdgesAtNativePrecision() throws {
         let folder = try temporaryDirectory(); defer { try? FileManager.default.removeItem(at: folder) }
         let weights = folder.appendingPathComponent("weights.safetensors"); try Data([1]).write(to: weights)
         let architecture = try NativeArchitecture(mapKind: "depth", width: 8, blocks: 1, identifier: NativeArchitecture.compactIdentifier)
         let model = try ModelTestSelection(runID: "compact-crop", source: .checkpoint, datasetID: "bricks", map: .depth,
             architecture: architecture, imageSize: 32, weightsURL: weights, weightsSHA256: TrainingRunFiles.sha256(weights))
         for (w, h, width, height, left, top) in [(65, 48, 64, 48, 0, 0), (71, 54, 64, 48, 3, 3),
-                                                (32, 37, 32, 32, 0, 2), (33, 33, 32, 32, 0, 0)] {
+                                                (32, 37, 32, 32, 0, 2), (33, 33, 32, 32, 0, 0),
+                                                (2048, 32, 2048, 32, 0, 0), (4096, 38, 2048, 32, 1024, 3),
+                                                (43, 4099, 40, 2048, 1, 1025)] {
             let input = folder.appendingPathComponent("input-\(w).png")
-            let values = (0..<(w * h * 3)).map { Float($0) / 65535 }
+            let values = (0..<(w * h * 3)).map { Float($0 % 65536) / 65535 }
             try ModelTestImage.writePNG(values, channels: 3, width: w, height: h, to: input)
             let original = try Data(contentsOf: input)
             let plane = width * height
@@ -245,7 +247,7 @@ final class CompactModelContractTests: XCTestCase {
             }
             var calls = 0
             let result = try ModelTestWorker.run(model: model, inputURL: input, output: folder.appendingPathComponent("test-\(w)"),
-                cancellation: NativeCancellation(), progress: { _ in }) { pixels, rows, columns in
+                cancellation: NativeCancellation(), progress: { _ in }, compactMemoryBudget: .max) { pixels, rows, columns in
                     calls += 1
                     XCTAssertEqual(columns, width); XCTAssertEqual(rows, height)
                     XCTAssertEqual(pixels, expected)
@@ -266,14 +268,14 @@ final class CompactModelContractTests: XCTestCase {
         }
     }
 
-    func testCompactV2KeepsAllContextPixelsAndCropsOnlyForLegacyOverlap() throws {
+    func testCompactV2CapsBothModesAndAlignsOnlyLegacyOverlap() throws {
         let folder = try temporaryDirectory(); defer { try? FileManager.default.removeItem(at: folder) }
         let input = folder.appendingPathComponent("input.png")
-        try ModelTestImage.writePNG([Float](repeating: 0.3, count: 47 * 34 * 3), channels: 3, width: 47, height: 34, to: input)
+        try ModelTestImage.writePNG([Float](repeating: 0.3, count: 47 * 2100 * 3), channels: 3, width: 47, height: 2100, to: input)
         let weights = folder.appendingPathComponent("weights.safetensors"); try Data([1]).write(to: weights)
         let model = try ModelTestSelection(runID: "compact-v2", source: .model, datasetID: "bricks", map: .depth,
             architecture: NativeArchitecture(mapKind: "depth", width: 8, blocks: 1, identifier: NativeArchitecture.compactV2Identifier),
-            imageSize: 32, weightsURL: weights, weightsSHA256: TrainingRunFiles.sha256(weights))
+            imageSize: 512, weightsURL: weights, weightsSHA256: TrainingRunFiles.sha256(weights))
         for mode in ModelTestBoundaryHandling.allCases {
             let result = try ModelTestWorker.run(model: model, inputURL: input, output: folder.appendingPathComponent(mode.rawValue),
                 cancellation: NativeCancellation(), progress: { _ in }, boundaryHandling: mode) { pixels, h, w in
@@ -281,7 +283,7 @@ final class CompactModelContractTests: XCTestCase {
                     return Array(pixels.prefix(h * w))
                 }
             XCTAssertEqual(result.width, mode == .context ? 47 : 40)
-            XCTAssertEqual(result.height, mode == .context ? 34 : 32)
+            XCTAssertEqual(result.height, 2048)
         }
     }
 

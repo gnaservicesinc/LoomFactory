@@ -98,7 +98,7 @@ private enum ComparisonWorker {
     }
 
     static func commonCropSize(_ models: [Model]) -> Int {
-        let size = models.map(\.imageSize).min()!
+        let size = min(ModelTestWorker.maximumSide, models.map(\.imageSize).min()!)
         // Compare the same original pixels at a grid both constructors accept.
         // Reducing the crop extent never resamples or pads a source image.
         return models.contains {
