@@ -94,19 +94,19 @@ struct ModelVersionRow: View {
             }
             HStack(spacing: 9) {
                 if version.artifact != nil || version.checkpoint != nil {
-                    Button("Test model") { model.showModelTesting(version) }
+                    Button("Test model") { model.showModelTesting(version) }.disabled(model.testControlsLocked)
                         .accessibilityIdentifier("training.version.test.\(version.id)")
                 }
                 if version.artifact?.weightsPath != nil {
-                    Button("Load exported model") { model.continueModelVersion(version, source: .exportedModel) }
+                    Button("Load exported model") { model.continueModelVersion(version, source: .exportedModel) }.disabled(model.busy)
                         .accessibilityIdentifier("training.version.continueModel.\(version.id)")
                 }
                 if version.checkpoint != nil {
-                    Button("Load checkpoint") { model.continueModelVersion(version, source: .checkpoint) }
+                    Button("Load checkpoint") { model.continueModelVersion(version, source: .checkpoint) }.disabled(model.busy)
                         .accessibilityIdentifier("training.version.continueCheckpoint.\(version.id)")
                 }
                 if version.artifact != nil {
-                    Button("Use for export") { model.useModelVersionForExport(version) }.disabled(version.isActive)
+                    Button("Use for export") { model.useModelVersionForExport(version) }.disabled(version.isActive || model.busy)
                         .accessibilityIdentifier("training.version.useForExport.\(version.id)")
                 }
                 Spacer(minLength: 0)
@@ -166,7 +166,7 @@ struct ModelComparisonView: View {
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("Close") { dismiss() }.keyboardShortcut(.cancelAction).disabled(model.busy)
+                Button("Close") { dismiss() }.keyboardShortcut(.cancelAction).disabled(model.testControlsLocked)
             }
             Divider()
             ScrollView {
@@ -180,10 +180,10 @@ struct ModelComparisonView: View {
                         Button("Compare same crop", systemImage: "rectangle.split.2x1") { model.compareModels() }
                             .buttonStyle(.borderedProminent).disabled(!model.canCompareModels)
                             .accessibilityIdentifier("comparison.start")
-                        if model.busy {
+                        if model.isTesting {
                             ProgressView().controlSize(.small)
-                            Text(model.activityTitle).font(.caption).foregroundStyle(.secondary)
-                            Button("Stop") { model.cancel() }
+                            Text(model.testStatus).font(.caption).foregroundStyle(.secondary)
+                            Button("Stop Comparison") { model.cancelTest() }
                         }
                     }
                     if let issue = model.comparisonIssue {
@@ -204,7 +204,7 @@ struct ModelComparisonView: View {
             }
         }.padding(24).frame(minWidth: 1050, idealWidth: 1160, minHeight: 700, idealHeight: 870)
             .background(.background)
-            .interactiveDismissDisabled(model.busy)
+            .interactiveDismissDisabled(model.testControlsLocked)
             .task(id: model.comparisonSelectionKey) { await model.loadComparisonPairs() }
     }
 
@@ -212,7 +212,7 @@ struct ModelComparisonView: View {
         HStack(alignment: .top, spacing: 20) {
             versionPicker("Model A", selection: Binding(get: { model.firstComparisonVersion?.id ?? "" }, set: { model.comparisonFirstVersionID = $0 }))
             versionPicker("Model B", selection: Binding(get: { model.secondComparisonVersion?.id ?? "" }, set: { model.comparisonSecondVersionID = $0 }), exclude: model.firstComparisonVersion?.id)
-        }.disabled(model.busy)
+        }.disabled(model.testControlsLocked)
     }
 
     private func versionPicker(_ title: String, selection: Binding<String>, exclude: String? = nil) -> some View {
@@ -243,7 +243,7 @@ struct ModelComparisonView: View {
                     ForEach(model.comparisonPairs) { pair in
                         Text(pair.label).tag(pair.id)
                     }
-                }.labelsHidden().disabled(model.busy).accessibilityIdentifier("comparison.pair")
+                }.labelsHidden().disabled(model.testControlsLocked).accessibilityIdentifier("comparison.pair")
                 if let pair = model.selectedComparisonPair {
                     membership(pair)
                     Text("Input: \(pair.inputURL.lastPathComponent) · Target: \(pair.targetURL.lastPathComponent)")

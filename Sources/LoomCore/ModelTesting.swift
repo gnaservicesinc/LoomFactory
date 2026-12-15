@@ -50,29 +50,65 @@ public struct ModelTestResult: Sendable {
     }
 }
 
+/// A test may borrow only its own project's running training worker. Standalone
+/// tests still take the normal cross-process lease.
+struct ModelTestSession: Sendable {
+    let control: TrainingRunControl?
+    let lease: TrainingQueueLease?
+    let cancellation = NativeCancellation()
+
+    func run<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            if let control {
+                do { return try await control.betweenUpdates(token: cancellation, work: work) }
+                catch is TrainingRunControl.WorkerFinished {
+                    guard control.lease != nil else { throw CancellationError() }
+                    try cancellation.check()
+                }
+            }
+            return try await Task.detached(priority: .userInitiated, operation: work).value
+        } onCancel: {
+            cancellation.cancel()
+            control?.cancelPendingTest(cancellation)
+        }
+    }
+}
+
 extension LoomProject {
+    func beginModelTest() throws -> ModelTestSession {
+        let control = activeTrainingControl
+        guard !modelTestActive, !operationActive || control != nil else {
+            throw LoomError("Wait for the current test or project operation to finish.")
+        }
+        let lease = control == nil ? try TrainingQueueLease.requireAvailable(projectFolder: projectFolder) : nil
+        let test = ModelTestSession(control: control, lease: lease)
+        modelTestActive = true
+        if control == nil { operationActive = true; activeTraining = test.cancellation }
+        return test
+    }
+
+    func endModelTest(_ test: ModelTestSession) {
+        modelTestActive = false
+        if activeTrainingControl == nil { operationActive = false; activeTraining = nil }
+        withExtendedLifetime(test) {}
+    }
+
     /// Tests either saved deployment weights or a checkpoint without training,
     /// changing the active export version, or importing/relabeling the image.
     public func testModel(datasetID: String, map: MapRole, runID: String, source: TrainingWeightSource,
                           inputURL: URL, checkpointID: String? = nil,
                           boundaryHandling: ModelTestBoundaryHandling = .context,
                           progress: @escaping @Sendable (TrainingEvent) -> Void) async throws -> ModelTestResult {
-        let operationLease = try TrainingQueueLease.requireAvailable(projectFolder: projectFolder)
-        defer { withExtendedLifetime(operationLease) {} }
-        guard !operationActive else { throw LoomError("Stop the current operation before testing a model.") }
+        let test = try beginModelTest()
+        defer { endModelTest(test) }
         let model = try ModelTestSelection.load(runID: runID, source: source, datasetID: datasetID,
             map: map, projectFolder: projectFolder, projectID: document.id, checkpointID: checkpointID)
         let output = projectFolder.appendingPathComponent("model-tests/" + UUID().uuidString.lowercased(), isDirectory: true)
-        let cancellation = NativeCancellation()
-        operationActive = true; activeTraining = cancellation
-        defer { operationActive = false; activeTraining = nil }
-        return try await withTaskCancellationHandler {
-            try Task.checkCancellation()
-            return try await Task.detached(priority: .userInitiated) {
-                try ModelTestWorker.run(model: model, inputURL: inputURL, output: output,
-                    cancellation: cancellation, progress: progress, boundaryHandling: boundaryHandling)
-            }.value
-        } onCancel: { cancellation.cancel() }
+        return try await test.run {
+            try ModelTestWorker.run(model: model, inputURL: inputURL, output: output,
+                cancellation: test.cancellation, progress: progress, boundaryHandling: boundaryHandling)
+        }
     }
 }
 

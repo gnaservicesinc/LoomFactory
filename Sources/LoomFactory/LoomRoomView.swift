@@ -79,7 +79,7 @@ struct LoomRoomView: View {
                     Button { model.importImages() } label: { Label("Import Images", systemImage: "square.and.arrow.down") }
                         .disabled(model.busy)
                     Button { model.refresh() } label: { Label("Refresh", systemImage: "arrow.clockwise") }
-                        .disabled(model.busy)
+                        .disabled(model.busy && !model.isTraining)
                 }
             }
         }
@@ -124,7 +124,7 @@ struct LoomRoomView: View {
                     Text(folder.path).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                 }
                 Button("Try Again", systemImage: "arrow.clockwise") { model.refresh() }
-                    .disabled(model.busy)
+                    .disabled(model.busy && !model.isTraining)
             }
         }
     }
@@ -160,11 +160,11 @@ struct LoomRoomView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            if model.busy {
+            if model.primaryBusy {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
                     Text(model.activityTitle).font(.callout).lineLimit(1).frame(maxWidth: 340)
-                    Button("Stop") { model.cancel() }
+                    Button(model.isTraining ? (model.hasSaveableTrainingCheckpoint ? "Save & Stop Training" : "Stop Training") : "Stop") { model.cancel() }
                 }
             } else if model.snapshot != nil {
                 FactoryStatus(text: "Project stored in source folder", symbol: "folder.badge.checkmark", color: .green)
@@ -243,7 +243,7 @@ struct LoomRoomView: View {
             Text("\(model.materialFolders.count.formatted()) materials · \(snapshot.images.count.formatted()) maps")
                 .font(.caption).foregroundStyle(.secondary)
             Spacer()
-            if model.busy {
+            if model.primaryBusy {
                 ProgressView().controlSize(.small)
                 Text(model.activityTitle).font(.caption).lineLimit(1).frame(maxWidth: 300)
                 Button(model.hasSaveableTrainingCheckpoint ? "Save & Stop" : "Stop") {
@@ -277,7 +277,7 @@ struct LoomRoomView: View {
         let mapCount = materials.reduce(0) { $0 + $1.imageCount }
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
-                Picker("Dataset", selection: $model.selectedDatasetID) {
+                Picker("Dataset", selection: $model.materialDatasetID) {
                     Text("All materials").tag("")
                     Text("Uncategorized").tag("unassigned")
                     if !snapshot.datasets.isEmpty { Divider() }
@@ -310,7 +310,7 @@ struct LoomRoomView: View {
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
         }.padding(16).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .onChange(of: model.selectedDatasetID) { model.selectVisibleImageIfNeeded() }
+        .onChange(of: model.materialDatasetID) { model.selectVisibleImageIfNeeded() }
         .onChange(of: model.imageSearch) { model.selectVisibleImageIfNeeded() }
     }
 
@@ -332,41 +332,43 @@ private struct ImageReviewPanel: View {
                 Text("Image review").font(.headline)
                 Text(image.displayName).font(.callout).foregroundStyle(.secondary).lineLimit(2)
             }
-            VStack(alignment: .leading, spacing: 5) {
-                Text("Dataset").font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                HStack {
-                    TextField("Category name", text: $category).textFieldStyle(.roundedBorder)
-                    Menu {
-                        Button("Uncategorized") { category = "" }
-                        ForEach(model.snapshot?.datasets ?? [], id: \.id) { dataset in
-                            Button(dataset.name) { category = dataset.name }
-                        }
-                    } label: { Image(systemName: "chevron.down") }.menuStyle(.borderlessButton).frame(width: 18)
+            Group {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Dataset").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                    HStack {
+                        TextField("Category name", text: $category).textFieldStyle(.roundedBorder)
+                        Menu {
+                            Button("Uncategorized") { category = "" }
+                            ForEach(model.snapshot?.datasets ?? [], id: \.id) { dataset in
+                                Button(dataset.name) { category = dataset.name }
+                            }
+                        } label: { Image(systemName: "chevron.down") }.menuStyle(.borderlessButton).frame(width: 18)
+                    }
                 }
-            }
-            Picker("Map type", selection: $role) {
-                ForEach(MapRole.allCases, id: \.self) { Text($0.displayName).tag($0) }
-            }
-            if let inference = image.mapTypeInference, role == image.role {
-                MapTypeInferenceNotice(inference: inference)
-            }
-            if role == .bump {
-                Text("Bump maps are kept for inspection and are excluded from depth training.")
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            }
-            if role == .normal {
-                Picker("Normal format", selection: $normalConvention) {
-                    Text("OpenGL").tag("opengl")
-                    Text("DirectX").tag("directx")
+                Picker("Map type", selection: $role) {
+                    ForEach(MapRole.allCases, id: \.self) { Text($0.displayName).tag($0) }
                 }
-            }
-            Toggle("Ignore this file", isOn: $ignored).toggleStyle(.checkbox)
-                .help("Keep this image available for inspection and leave it out of categorization, Create ML export and model training.")
-            Toggle("Reviewed", isOn: $verified).toggleStyle(.checkbox)
+                if let inference = image.mapTypeInference, role == image.role {
+                    MapTypeInferenceNotice(inference: inference)
+                }
+                if role == .bump {
+                    Text("Bump maps are kept for inspection and are excluded from depth training.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                if role == .normal {
+                    Picker("Normal format", selection: $normalConvention) {
+                        Text("OpenGL").tag("opengl")
+                        Text("DirectX").tag("directx")
+                    }
+                }
+                Toggle("Ignore this file", isOn: $ignored).toggleStyle(.checkbox)
+                    .help("Keep this image available for inspection and leave it out of categorization, Create ML export and model training.")
+            }.disabled(model.busy)
+            Toggle("Reviewed", isOn: $verified).toggleStyle(.checkbox).disabled(model.reviewLocked)
                 .help("Optional record that you checked this material. Training uses its dataset tag and matching maps.")
             VStack(alignment: .leading, spacing: 5) {
                 Text("Review note").font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                TextEditor(text: $note).font(.callout).frame(minHeight: 60, maxHeight: 90)
+                TextEditor(text: $note).disabled(model.reviewLocked).font(.callout).frame(minHeight: 60, maxHeight: 90)
                     .scrollContentBackground(.hidden).padding(6)
                     .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 7))
             }
@@ -377,9 +379,9 @@ private struct ImageReviewPanel: View {
                 Button("Show File") { model.reveal(image.url) }
                 Spacer()
                 Button("Save Review") { model.review(image: image, category: category, role: role, normalConvention: normalConvention, verified: verified, note: note, ignored: ignored) }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.borderedProminent).disabled(model.reviewLocked)
             }
-        }.padding(.leading, 16).disabled(model.busy)
+        }.padding(.leading, 16)
             .task(id: "\(image.id)|\(image.category ?? "")|\(image.verified)|\(image.ignored)|\(image.role.rawValue)|\(image.normalConvention ?? "")|\(image.note)") {
                 category = image.category ?? ""
                 note = image.note

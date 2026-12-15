@@ -23,43 +23,43 @@ extension LoomProject {
                                    boundaryHandling: ModelTestBoundaryHandling = .context,
                                    progress: @escaping @Sendable (TrainingEvent) -> Void,
                                    didSave: @escaping @Sendable (CheckpointProgression) -> Void = { _ in }) async throws -> CheckpointProgression {
-        let lease = try TrainingQueueLease.requireAvailable(projectFolder: projectFolder)
-        defer { withExtendedLifetime(lease) {} }
-        guard !operationActive else { throw LoomError("Stop the current operation before testing checkpoints.") }
+        let test = try beginModelTest()
+        defer { endModelTest(test) }
         let directory = try TrainingRunFiles.runDirectory(runID, projectFolder: projectFolder)
         let checkpoints = try loadCheckpointVersions(directory: directory)
         guard !checkpoints.isEmpty else { throw LoomError("This run has no saved checkpoints to test.") }
         let output = projectFolder.appendingPathComponent("model-tests/progression-" + UUID().uuidString.lowercased(), isDirectory: true)
         let projectID = document.id, projectFolder = self.projectFolder
-        let cancellation = NativeCancellation()
-        operationActive = true; activeTraining = cancellation
-        defer { operationActive = false; activeTraining = nil }
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
-            return try await Task.detached(priority: .userInitiated) {
-                try CheckpointProgressionWorker.run(checkpoints: checkpoints, inputURL: inputURL, output: output,
-                    cancellation: cancellation, boundaryHandling: boundaryHandling, progress: progress, didSave: didSave) { checkpoint in
+            return try await CheckpointProgressionWorker.run(checkpoints: checkpoints, inputURL: inputURL, output: output,
+                cancellation: test.cancellation, boundaryHandling: boundaryHandling, progress: progress, didSave: didSave,
+                load: { checkpoint in
                     try ModelTestSelection.load(runID: runID, source: .checkpoint, datasetID: datasetID, map: map,
                         projectFolder: projectFolder, projectID: projectID, checkpointID: checkpoint.revisionID)
-                }
-            }.value
-        } onCancel: { cancellation.cancel() }
+                }, runner: { model, input, output, cancellation, boundary, progress in
+                    // Yield to training between individual checkpoints, even in a long sweep.
+                    try await test.run {
+                        try autoreleasepool {
+                            try ModelTestWorker.run(model: model, inputURL: input, output: output,
+                                cancellation: cancellation, progress: progress, boundaryHandling: boundary)
+                        }
+                    }
+                })
+        } onCancel: { test.cancellation.cancel() }
     }
 }
 
 enum CheckpointProgressionWorker {
-    typealias Runner = (ModelTestSelection, URL, URL, NativeCancellation, ModelTestBoundaryHandling,
-                       @escaping @Sendable (TrainingEvent) -> Void) throws -> ModelTestResult
+    typealias Runner = @Sendable (ModelTestSelection, URL, URL, NativeCancellation, ModelTestBoundaryHandling,
+                       @escaping @Sendable (TrainingEvent) -> Void) async throws -> ModelTestResult
 
     static func run(checkpoints: [TrainingCheckpoint], inputURL: URL, output: URL,
                     cancellation: NativeCancellation, boundaryHandling: ModelTestBoundaryHandling,
                     progress: @escaping @Sendable (TrainingEvent) -> Void,
                     didSave: @escaping @Sendable (CheckpointProgression) -> Void = { _ in },
-                    load: (TrainingCheckpoint) throws -> ModelTestSelection,
-                    runner: Runner = { model, input, output, cancellation, boundary, progress in
-                        try ModelTestWorker.run(model: model, inputURL: input, output: output,
-                            cancellation: cancellation, progress: progress, boundaryHandling: boundary)
-                    }) throws -> CheckpointProgression {
+                    load: @Sendable (TrainingCheckpoint) throws -> ModelTestSelection,
+                    runner: Runner) async throws -> CheckpointProgression {
         let ordered = checkpoints.sorted {
             if $0.totalUpdatesCompleted != $1.totalUpdatesCompleted { return $0.totalUpdatesCompleted < $1.totalUpdatesCompleted }
             if $0.totalEpochsCompleted != $1.totalEpochsCompleted { return $0.totalEpochsCompleted < $1.totalEpochsCompleted }
@@ -109,16 +109,14 @@ enum CheckpointProgressionWorker {
                 let destination = output.appendingPathComponent(String(format: "%03d-epoch-%06d-update-%09d", index + 1,
                     checkpoint.totalEpochsCompleted, checkpoint.totalUpdatesCompleted), isDirectory: true)
                 let model = try load(checkpoint)
-                let result = try autoreleasepool {
-                    try runner(model, input, destination, cancellation, boundaryHandling) { event in
-                        progress(.init(type: "status", message: "Checkpoint \(index + 1) of \(ordered.count) · epoch \(checkpoint.totalEpochsCompleted) · \(event.message)",
-                            progress: (Double(index) + (event.progress ?? 0)) / Double(ordered.count)))
-                    }
+                let result = try await runner(model, input, destination, cancellation, boundaryHandling) { event in
+                    progress(.init(type: "status", message: "Checkpoint \(index + 1) of \(ordered.count) · epoch \(checkpoint.totalEpochsCompleted) · \(event.message)",
+                        progress: (Double(index) + (event.progress ?? 0)) / Double(ordered.count)))
                 }
                 guard result.inputSHA256 == hash else { throw LoomError("The input image changed during the checkpoint sweep.") }
                 outputs.append(.init(checkpoint: checkpoint, result: result, issue: nil))
             } catch {
-                if cancellation.isCancelled { cancelled = true; break }
+                if cancellation.isCancelled || error is CancellationError { cancelled = true; break }
                 outputs.append(.init(checkpoint: checkpoint, result: nil, issue: error.localizedDescription))
                 // Never compare outputs from different versions of the input.
                 if (try? NativeFactoryTraining.sha(input, cancellation: cancellation)) != hash {

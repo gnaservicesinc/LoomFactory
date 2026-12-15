@@ -3,7 +3,7 @@ import Foundation
 extension LoomProject {
     /// Review applies to physical material folders, including maps hidden by a
     /// search or file filter. It is informational and never changes membership.
-    public func setMaterialReviewed(imageIDs: [String], verified: Bool) throws {
+    public func setMaterialReviewed(imageIDs: [String], verified: Bool, note: String? = nil) throws {
         let requested = Set(imageIDs)
         guard !requested.isEmpty else { throw LoomError("Choose a material to review.") }
         let images = try scanImages()
@@ -21,9 +21,11 @@ extension LoomProject {
         }
         var written: [(URL, ImageMetadata)] = []
         do {
-            for (url, original) in originals where original.verified != verified {
+            for (url, original) in originals {
                 var updated = original
                 updated.verified = verified
+                if let note { updated.note = note }
+                guard updated.verified != original.verified || updated.note != original.note else { continue }
                 try ImageMetadataStore.write(updated, to: url)
                 written.append((url, original))
             }

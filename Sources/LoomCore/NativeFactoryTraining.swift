@@ -326,7 +326,11 @@ enum NativeFactoryTraining {
             }
         }
         func serviceCheckpointRequest() throws {
-            guard update > 0, let control, let stop = control.beginRequest() else { return }
+            guard update > 0, let control else { return }
+            guard let stop = control.beginRequest() else {
+                control.servicePendingTest()
+                return
+            }
             emit(.init(type: "checkpoint_saving", message: stop ? "Saving latest checkpoint before stopping…" : "Saving requested checkpoint…", update: update))
             do {
                 try checkpoint(stop ? "saved_stopped" : "training", epochComplete: false)
@@ -337,7 +341,7 @@ enum NativeFactoryTraining {
             }
             control.complete(.success(.init(runDirectory: output, completedUpdates: update + inherited.updates, stopped: stop)))
             emit(.init(type: "checkpoint_saved", message: "Checkpoint saved at total update \(inherited.updates + update)\(stop ? "; stopping training" : "; training continues")", update: update))
-            if stop { cancellation.cancel(); throw TrainingSavedStop() }
+            if stop { cancellation.cancel(); throw TrainingSavedStop(runID: id) }
         }
         func automaticCheckpoint(_ status: String, epochComplete: Bool = true) {
             do { try checkpoint(status, epochComplete: epochComplete) }

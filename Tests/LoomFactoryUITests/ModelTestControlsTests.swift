@@ -182,7 +182,7 @@ struct ModelTestControlsTests {
     }
 
     @Test @MainActor
-    func defaultTestVersionRefreshesOriginalMapWhenTrainingMapChangesWithoutAnExplicitRun() async throws {
+    func defaultTestVersionKeepsItsOriginalMapUntilTheTestMapChanges() async throws {
         let fixture = try await ModelTestControlsFixture()
         defer { fixture.remove() }
         let depthTarget = fixture.source.appendingPathComponent("brick_depth.exr")
@@ -250,6 +250,9 @@ struct ModelTestControlsTests {
         #expect(model.settings.training == expectedSettings)
         model.workspaceSection = .testing
         #expect(model.selectedTestVersionID.isEmpty)
+        #expect(model.selectedTestVersion?.map == .depth)
+        #expect(model.testOriginalMap.image?.url == depthTarget)
+        model.setModelTestMap(.normal)
         #expect(model.selectedTestVersion?.map == .normal)
         #expect(model.testInputURL == fixture.sourceInput)
         for _ in 0..<250 {

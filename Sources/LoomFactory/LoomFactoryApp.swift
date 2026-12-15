@@ -30,7 +30,7 @@ struct LoomFactoryApp: App {
                     .keyboardShortcut("p", modifiers: [.command, .shift])
                     .disabled(model.snapshot == nil)
                 Button("Refresh Source Folder") { model.refresh() }
-                    .keyboardShortcut("r").disabled(model.snapshot == nil || model.busy)
+                    .keyboardShortcut("r").disabled(model.snapshot == nil || (model.busy && !model.isTraining))
             }
             CommandGroup(replacing: .saveItem) {
                 Button("Save Checkpoint") { model.saveCheckpoint() }

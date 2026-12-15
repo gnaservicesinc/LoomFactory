@@ -302,7 +302,7 @@ struct MaterialBrowser: View {
                         .font(.caption).foregroundStyle(full.isReviewed ? .green : .secondary)
                 }
                 .buttonStyle(.borderless)
-                .disabled(model.busy)
+                .disabled(model.reviewLocked)
                 .help(full.isReviewed ? "Mark this material as not reviewed" : "Mark all maps in this material as reviewed")
                 .accessibilityIdentifier(row.id + ".review")
             }

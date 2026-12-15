@@ -53,7 +53,7 @@ struct MaterialSelectionViewer: View {
                     Label(reviewed ? "Reviewed" : "Mark Reviewed", systemImage: reviewed ? "checkmark.circle.fill" : "checkmark.circle")
                 }
                 .buttonStyle(.borderedProminent).tint(reviewed ? .green : FactoryStyle.accent)
-                .disabled(model.busy)
+                .disabled(model.reviewLocked)
                 .help(reviewed ? "Mark this material as not reviewed" : "Mark every map in this material as reviewed")
                 .accessibilityIdentifier("materials.markReviewed")
             }

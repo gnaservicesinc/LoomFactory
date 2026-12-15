@@ -56,7 +56,7 @@ final class CheckpointArchiveTests: XCTestCase {
         for stop in [false, true] {
             let cancellation = NativeCancellation()
             let output = fixture.root.appendingPathComponent(stop ? "stopped" : "failed")
-            let value = try CheckpointProgressionWorker.run(checkpoints: checkpoints, inputURL: input, output: output,
+            let value = try await CheckpointProgressionWorker.run(checkpoints: checkpoints, inputURL: input, output: output,
                 cancellation: cancellation, boundaryHandling: .context, progress: { _ in }, load: { checkpoint in
                     if !stop && checkpoint.epochsCompleted == 50 { throw LoomError("Broken checkpoint fixture") }
                     return try ModelTestSelection.load(runID: fixture.runID, source: .checkpoint, datasetID: fixture.datasetID,
@@ -95,7 +95,7 @@ final class CheckpointArchiveTests: XCTestCase {
         let input = fixture.root.appendingPathComponent("input.png")
         try ModelTestImage.writePNG([Float](repeating: 0.4, count: 32 * 32 * 3), channels: 3, width: 32, height: 32, to: input)
         let checkpoints = try await fixture.project.checkpointVersions(runID: fixture.runID)
-        let value = try CheckpointProgressionWorker.run(checkpoints: checkpoints, inputURL: input,
+        let value = try await CheckpointProgressionWorker.run(checkpoints: checkpoints, inputURL: input,
             output: fixture.root.appendingPathComponent("changed-input"), cancellation: NativeCancellation(),
             boundaryHandling: .context, progress: { _ in }, load: { checkpoint in
                 try ModelTestSelection.load(runID: fixture.runID, source: .checkpoint, datasetID: fixture.datasetID,

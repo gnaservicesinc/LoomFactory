@@ -40,7 +40,7 @@ struct PhotoEnhancerSheet: View {
                     Text(model.photoDatasetSummary).font(.caption).foregroundStyle(.secondary)
                     Text("Use close-ups of surfaces such as stone, wood, brick, fabric and metal. Keep whole physical surfaces in one split; ordinary room/object photos are diagnostics. Noisy/clean pairs teach repair. Lighting needs a neutral reference of the same surface; a cleaner camera image can still contain shadows and glare.")
                         .font(.caption).foregroundStyle(.secondary)
-                }
+                }.disabled(model.busy)
                 Section("2 · Train a small residual RGB model") {
                     Picker("Compact NAF width", selection: $settings.width) { ForEach([16,22,32,46], id: \.self) { Text("\($0) channels").tag($0) } }
                         .disabled(resume != nil)
@@ -57,12 +57,12 @@ struct PhotoEnhancerSheet: View {
                     if let resume { Text(resume.path).font(.caption).textSelection(.enabled) }
                     Text("Continuation restores the exact latest weights, optimizer and sampler in a new child run. Data, seed and optimizer semantics must match. Initial output is the unchanged photo; no pretrained weights are claimed.")
                         .font(.caption).foregroundStyle(.secondary)
-                }
+                }.disabled(model.busy)
                 Section("3 · Review and hand off") {
                     HStack {
                         Button("Test Saved Enhancer…") { testSaved() }
                         Button("Test Checkpoint…") { testCheckpoint() }
-                    }
+                    }.disabled(model.testControlsLocked)
                     Text("Runs live in .loom-factory/photo-runs. Keep the latest checkpoint for continuation and the best export for A/B review. Best RGB error is a diagnostic; useful material appearance and clean-input preservation decide quality.")
                         .font(.caption)
                     if let output = model.lastPhotoEnhancerDirectory {
@@ -71,17 +71,25 @@ struct PhotoEnhancerSheet: View {
                     Text("The export contains enhancer.json, Enhancer.mlmodel and native weights, with product identity and checksums. No model is approved or selected automatically.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-            }.formStyle(.grouped).disabled(model.busy)
+            }.formStyle(.grouped)
             if let issue { Text(issue).foregroundStyle(.red).textSelection(.enabled) }
-            if model.busy {
+            if model.isTesting {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text(model.testStatus).lineLimit(2)
+                    Spacer()
+                    Button("Stop Test") { model.cancelTest() }
+                }
+            }
+            if model.primaryBusy {
                 HStack { ProgressView().controlSize(.small); Text(model.activityTitle).lineLimit(2); Spacer()
                     if model.isTraining {
                         Button("Checkpoint") { model.saveCheckpoint() }.disabled(model.checkpointRequestPending)
-                        Button("Save & Stop") { model.saveAndStopTraining() }.disabled(model.checkpointRequestPending)
+                        Button("Save & Stop") { model.saveAndStopTraining() }.disabled(model.checkpointRequestPending || !model.hasSaveableTrainingCheckpoint)
                     }
                 }
             }
-            HStack { Button("Close") { dismiss() }.disabled(model.busy); Spacer()
+            HStack { Button("Close") { dismiss() }.disabled(model.busy && !model.isTraining); Spacer()
                 Button("Train Enhancer") {
                     guard let dataset else { return }
                     do { try settings.validate(); issue = nil; model.trainPhotoEnhancer(dataset: dataset, settings: settings, resume: resume) }
@@ -90,7 +98,7 @@ struct PhotoEnhancerSheet: View {
                     .accessibilityIdentifier("loom.trainPhotoEnhancer")
             }
         }.padding(24).frame(width: 820, height: 820)
-            .background(Color(nsColor: .windowBackgroundColor)).interactiveDismissDisabled(model.busy)
+            .background(Color(nsColor: .windowBackgroundColor)).interactiveDismissDisabled(model.busy && !model.isTraining)
     }
     private func testCheckpoint() {
         let panel = NSOpenPanel(); panel.allowedContentTypes = [.json]; panel.message = "Choose a photo checkpoint.json. You can inspect latest or best weights."

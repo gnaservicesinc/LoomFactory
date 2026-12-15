@@ -4,6 +4,56 @@ import XCTest
 @testable import LoomCore
 
 final class TrainingCheckpointControlTests: XCTestCase {
+    func testQueuedTestCancellationDoesNotConsumeCheckpointRequestOrNextTurn() async throws {
+        let control = TrainingRunControl()
+        defer { control.finish() }
+        let checkpoint = Task { try await control.request(stop: false) }
+        try await waitForPending(control)
+        let cancelled = ModelTestSession(control: control, lease: nil)
+        let first = Task { try await cancelled.run { XCTFail("Cancelled inference ran") } }
+        try await waitForTest(control)
+        first.cancel()
+        do { try await first.value; XCTFail("Test did not cancel") } catch is CancellationError {}
+        XCTAssertFalse(control.hasPendingTest)
+        XCTAssertEqual(control.beginRequest(), false)
+        control.complete(.success(.init(runDirectory: URL(fileURLWithPath: "/tmp"), completedUpdates: 3, stopped: false)))
+        let receipt = try await checkpoint.value
+        XCTAssertEqual(receipt.completedUpdates, 3)
+
+        let next = ModelTestSession(control: control, lease: nil)
+        let pending = Task { try await next.run { 42 } }
+        try await waitForTest(control)
+        control.servicePendingTest()
+        let value = try await pending.value
+        XCTAssertEqual(value, 42)
+        XCTAssertFalse(control.hasPendingTest)
+    }
+
+    func testSweepKeepsExclusiveLeaseIfTrainingEndsWithATestQueued() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let control = TrainingRunControl(lease: try TrainingQueueLease.requireAvailable(projectFolder: folder))
+        let sweep = ModelTestSession(control: control, lease: nil)
+        let pending = Task { try await sweep.run { 1 } }
+        try await waitForTest(control)
+        control.finish()
+        let first = try await pending.value
+        let second = try await sweep.run { () -> Int in
+            XCTAssertThrowsError(try TrainingQueueLease.requireAvailable(projectFolder: folder))
+            return 2
+        }
+        XCTAssertEqual([first, second], [1, 2])
+    }
+
+    private func waitForTest(_ control: TrainingRunControl) async throws {
+        for _ in 0..<1000 {
+            if control.hasPendingTest { return }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        throw LoomError("Test did not queue")
+    }
+
     func testRequestsQueuedWhileSavingAreNotAcknowledgedByTheEarlierSave() async throws {
         let control = TrainingRunControl()
         let first = Task { try await control.request(stop: false) }

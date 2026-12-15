@@ -63,6 +63,7 @@ public actor LoomProject {
     var activeTraining: NativeCancellation?
     var activeTrainingControl: TrainingRunControl?
     var operationActive = false
+    var modelTestActive = false
     private var mapTypePredictor: (any MapTypePredictor)?
     private var mapTypeClassifierWasResolved = false
     private var failedMapTypePredictions: Set<String> = []

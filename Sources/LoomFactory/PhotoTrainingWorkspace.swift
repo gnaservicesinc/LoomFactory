@@ -39,11 +39,10 @@ struct PhotoTrainingWorkspace: View {
     private func actions(for kind: PhotoEnhancerKind) -> some View {
         HStack {
             Button(kind == .repair ? "Train Repair…" : "Train Lighting…") { train(kind) }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.borderedProminent).disabled(model.testControlsLocked)
                 .accessibilityIdentifier("loom.trainPhoto.\(kind.rawValue)")
-            Button("Generate Training Pairs…") { generatePairs(kind) }
+            Button("Generate Training Pairs…") { generatePairs(kind) }.disabled(model.busy)
                 .accessibilityIdentifier("loom.generatePhotoPairs.\(kind.rawValue)")
         }
-        .disabled(model.busy)
     }
 }

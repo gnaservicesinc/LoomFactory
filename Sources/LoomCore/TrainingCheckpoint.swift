@@ -120,13 +120,20 @@ public struct TrainingCheckpointReceipt: Sendable, Equatable {
 /// owner consumes them only at a completed optimizer update.
 final class TrainingRunControl: @unchecked Sendable {
     let runID: String?
+    // A test can retain the lease until its last checkpoint, even if training
+    // finishes during a sweep. A borrowed overnight queue permit cannot outlive its run.
+    let lease: TrainingQueueLease?
     private let lock = NSLock()
     private var requests: [(stop: Bool, continuation: CheckedContinuation<TrainingCheckpointReceipt, Error>)] = []
     private var inFlight: [(stop: Bool, continuation: CheckedContinuation<TrainingCheckpointReceipt, Error>)] = []
     private var saving = false
     private var finished = false
+    private var pendingTest: (token: NativeCancellation, run: @Sendable (Bool) -> Void)?
 
-    init(runID: String? = nil) { self.runID = runID }
+    init(runID: String? = nil, lease: TrainingQueueLease? = nil) {
+        self.runID = runID
+        self.lease = lease
+    }
 
     func request(stop: Bool) async throws -> TrainingCheckpointReceipt {
         try await withCheckedThrowingContinuation { continuation in
@@ -161,20 +168,67 @@ final class TrainingRunControl: @unchecked Sendable {
         for request in pending { request.continuation.resume(with: result) }
     }
 
+    struct WorkerFinished: Error {}
+    var hasPendingTest: Bool { lock.withLock { pendingTest != nil } }
+
+    /// Only the training worker can grant a turn. Inference and continuation
+    /// delivery both happen outside the checkpoint lock.
+    func betweenUpdates<T: Sendable>(token: NativeCancellation,
+                                     work: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            let run: @Sendable (Bool) -> Void = { granted in
+                continuation.resume(with: Result {
+                    try token.check()
+                    guard granted else { throw WorkerFinished() }
+                    return try autoreleasepool(invoking: work)
+                })
+            }
+            let issue: Error? = lock.withLock {
+                if token.isCancelled { return CancellationError() }
+                if finished { return WorkerFinished() }
+                if pendingTest != nil { return LoomError("A model test is already queued.") }
+                pendingTest = (token, run)
+                return nil
+            }
+            if let issue { continuation.resume(throwing: issue) }
+        }
+    }
+
+    func servicePendingTest() {
+        let test = lock.withLock {
+            defer { pendingTest = nil }
+            return pendingTest
+        }
+        test?.run(true)
+    }
+
+    func cancelPendingTest(_ token: NativeCancellation) {
+        let test = lock.withLock { () -> (@Sendable (Bool) -> Void)? in
+            guard pendingTest?.token === token else { return nil }
+            defer { pendingTest = nil }
+            return pendingTest?.run
+        }
+        test?(false)
+    }
+
     func finish() {
-        let pending = lock.withLock {
+        let (pending, test) = lock.withLock {
             finished = true
             let pending = requests + inFlight
             requests.removeAll(); inFlight.removeAll(); saving = false
-            return pending
+            defer { pendingTest = nil }
+            return (pending, pendingTest)
         }
+        test?.run(false)
         for request in pending {
             request.continuation.resume(throwing: LoomError("Training finished before this checkpoint request could be saved. Check the latest saved version."))
         }
     }
 }
 
-public struct TrainingSavedStop: Error, Sendable {}
+public struct TrainingSavedStop: Error, Sendable {
+    public let runID: String
+}
 
 /// Every successful save keeps its immutable descriptor and tensor revisions.
 /// The atomic checkpoint.json alias continues to identify the latest save.

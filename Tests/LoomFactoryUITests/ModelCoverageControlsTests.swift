@@ -294,6 +294,8 @@ struct ModelCoverageControlsTests {
         #expect(model.workspaceSection == .testing)
         #expect(model.selectedTestVersionID == candidate.id)
         #expect(model.selectedTestVersion?.map == .depth)
+        #expect(model.selectedDatasetID == fixture.normalSlot.datasetID)
+        #expect(model.selectedMap == .normal)
     }
 
     @Test @MainActor

@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import ImageIO
 import LoomCore
+import LoomNative
 import SwiftUI
 import Testing
 import UniformTypeIdentifiers
@@ -93,6 +94,116 @@ struct TrainingCheckpointUITests {
         try render(model, name: "checkpoint-controls-stopped.png")
     }
 
+    @Test @MainActor
+    func independentTabsAndLiveReviewAndTestingSurviveSaveStopAndCompletion() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("live-review-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bricks = root.appendingPathComponent("brick"), wood = root.appendingPathComponent("wood")
+        try createPair(bricks)
+        try createPair(wood, category: "Wood")
+        let wide = root.appendingPathComponent("wide")
+        try createPair(wide, width: 3024, height: 51)
+        let model = FactoryModel(rememberSourceFolder: false)
+        model.openFolder(root)
+        try await waitUntil { !model.busy }
+        let brickID = ImageMetadataStore.categoryID("Bricks"), woodID = ImageMetadataStore.categoryID("Wood")
+        model.selectedDatasetID = brickID
+        model.setTrainingStartMode(.fresh)
+        model.settings.training = .init(imageSize: 32, epochs: 1000, shuffleEachEpoch: false,
+            modelWidth: 8, modelBlocks: 1, validationFraction: 0, checkpointEveryEpochs: 100,
+            modelArchitecture: NativeArchitecture.compactIdentifier)
+        model.setModelTestDataset(woodID)
+        model.setModelTestMap(.normal)
+        model.materialDatasetID = woodID
+        #expect(model.visibleImages.count == 2)
+        #expect(model.visibleImages.allSatisfy { $0.category == "Wood" })
+        #expect(model.selectedDatasetID == brickID && model.eligiblePairCount == 2)
+        model.trainMap()
+        try await waitUntil { model.hasSaveableTrainingCheckpoint || !model.isTraining }
+        try #require(model.isTraining)
+        defer { if model.isTraining { model.cancel() } }
+        model.workspaceSection = .materials
+        model.materialDatasetID = brickID
+        #expect(model.testDatasetID == woodID && model.testMap == .normal)
+        let image = try #require(model.visibleImages.first { $0.url.deletingLastPathComponent().path == bricks.path && $0.role == .diffuse })
+        #expect(!model.reviewLocked)
+        model.review(image: image, category: "Wood", role: .normal, normalConvention: "directx",
+            verified: true, note: "Reviewed during training", ignored: true)
+        try await waitUntil { !model.isSavingReview }
+        let reviewed = try #require(model.snapshot?.images.first { $0.id == image.id })
+        #expect(reviewed.verified && reviewed.note == "Reviewed during training")
+        #expect(reviewed.category == "Bricks" && reviewed.role == .diffuse && !reviewed.ignored)
+        #expect(model.eligiblePairCount == 2 && model.isTraining)
+        model.setMaterialReviewed(imageIDs: [image.id], verified: false)
+        try await waitUntil { !model.isSavingReview }
+        #expect(model.snapshot?.images.first { $0.id == image.id }?.verified == false)
+        #expect(model.snapshot?.images.first { $0.id == image.id }?.note == "Reviewed during training")
+        model.saveCheckpoint()
+        try await waitUntil { !model.checkpointRequestPending && model.lastCheckpointDirectory != nil }
+        try await waitUntil { model.snapshot?.modelVersions.first?.checkpoint != nil }
+        let running = try #require(model.snapshot?.modelVersions.first)
+        model.updateModelVersionMetadata(running, name: "Current brick model", notes: "Live checkpoint")
+        try await waitUntil { !model.isSavingReview }
+        #expect(model.snapshot?.modelVersions.first?.notes == "Live checkpoint")
+        model.showModelTesting(running)
+        model.setModelTestInput(image.url)
+        #expect(model.canTestModel && model.canTestAllCheckpoints)
+        let step = try #require(model.trainingProgress?.completedSteps)
+        model.testModel()
+        #expect(model.isTesting && model.isTraining)
+        model.cancelTest()
+        try await waitUntil { !model.isTesting }
+        #expect(model.isTraining && model.canTestModel && model.errorMessage == nil)
+        model.testModel()
+        try await waitUntil { !model.isTesting }
+        #expect(model.modelTestResult?.runID == running.id)
+        #expect(model.modelTestResult?.width == 64)
+        #expect(model.isTraining && model.errorMessage == nil)
+        try await waitUntil { (model.trainingProgress?.completedSteps ?? 0) > step }
+        model.testAllCheckpoints()
+        try await waitUntil { !model.isTesting }
+        #expect(model.checkpointProgression?.results.isEmpty == false)
+        #expect(model.isTraining && model.errorMessage == nil)
+        model.materialDatasetID = woodID
+        model.workspaceSection = .materials
+        model.setModelTestDataset(woodID)
+        model.setModelTestMap(.normal)
+        model.saveAndStopTraining()
+        await model.waitForTrainingToFinish()
+        #expect(model.workspaceSection == .materials && model.materialDatasetID == woodID)
+        #expect(model.testDatasetID == brickID && model.testMap == .depth)
+        #expect(model.selectedTestVersionID == running.id)
+        #expect(model.effectiveTestWeightSource == .checkpoint)
+        #expect(model.selectedTestCheckpoint?.status == "saved_stopped")
+        #expect(model.selectedTestCheckpoint?.revisionID == model.selectedTestVersion?.checkpoint?.revisionID)
+        #expect(model.errorMessage == nil && !model.busy)
+
+        model.setTrainingStartMode(.fresh)
+        model.settings.training.epochs = 1
+        model.trainMap()
+        await model.waitForTrainingToFinish()
+        #expect(model.selectedTestVersionID != running.id)
+        #expect(model.effectiveTestWeightSource == .model)
+        #expect(model.selectedTestVersion?.status == "completed")
+        #expect(model.materialDatasetID == woodID && model.workspaceSection == .training)
+        let source = try #require(model.testDiffuseImages.first { $0.url.deletingLastPathComponent().path == wide.path })
+        let original = try Data(contentsOf: source.url)
+        model.setModelTestInput(source.url)
+        model.testModel()
+        try await waitUntil { !model.isTesting }
+        #expect(model.errorMessage == nil)
+        #expect(model.modelTestResult?.width == 2048 && model.modelTestResult?.height == 48)
+        #expect(try Data(contentsOf: source.url) == original)
+    }
+
+    @MainActor private func waitUntil(_ ready: () -> Bool) async throws {
+        for _ in 0..<6000 {
+            if ready() { return }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(ready())
+    }
+
     @MainActor private func render(_ model: FactoryModel, name: String) throws {
         let size = NSSize(width: 460, height: 920)
         let view = NSHostingView(rootView: RunPanel(model: model).frame(width: size.width).padding(14))
@@ -111,19 +222,20 @@ struct TrainingCheckpointUITests {
         window.close()
     }
 
-    private func createPair(_ root: URL) throws {
+    private func createPair(_ root: URL, category: String = "Bricks", width: Int = 64, height: Int = 64) throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         for role in [MapRole.diffuse, .depth] {
-            let pixels = Data(repeating: 127, count: 64 * 64 * 3)
+            let pixels = Data(repeating: 127, count: width * height * 3)
             let provider = try #require(CGDataProvider(data: pixels as CFData))
-            let image = try #require(CGImage(width: 64, height: 64, bitsPerComponent: 8, bitsPerPixel: 24, bytesPerRow: 64 * 3,
+            let image = try #require(CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 24, bytesPerRow: width * 3,
                 space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
                 provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
             let file = root.appendingPathComponent("material_\(role.rawValue).png")
             let destination = try #require(CGImageDestinationCreateWithURL(file as CFURL, UTType.png.identifier as CFString, 1, nil))
             CGImageDestinationAddImage(destination, image, nil)
             #expect(CGImageDestinationFinalize(destination))
-            var metadata = ImageMetadata(pairingKey: "checkpoint-ui", role: role)
-            metadata.category = "Bricks"; metadata.roleWasManuallySelected = true; metadata.pairingWasManuallySelected = true
+            var metadata = ImageMetadata(pairingKey: root.lastPathComponent, role: role)
+            metadata.category = category; metadata.roleWasManuallySelected = true; metadata.pairingWasManuallySelected = true
             try ImageMetadataStore.write(metadata, to: file)
         }
     }

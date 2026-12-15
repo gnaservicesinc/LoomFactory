@@ -58,9 +58,8 @@ extension LoomProject {
 
     public func compareModels(firstArtifactID: String, secondArtifactID: String, pairID: String,
                               progress: @escaping @Sendable (TrainingEvent) -> Void) async throws -> ModelComparisonResult {
-        let operationLease = try TrainingQueueLease.requireAvailable(projectFolder: projectFolder)
-        defer { withExtendedLifetime(operationLease) {} }
-        guard !operationActive else { throw LoomError("Stop the current operation before comparing models.") }
+        let test = try beginModelTest()
+        defer { endModelTest(test) }
         let current = try snapshot()
         guard let first = current.artifacts.first(where: { $0.id == firstArtifactID }),
               let datasetID = first.datasetID, let map = first.map,
@@ -76,16 +75,10 @@ extension LoomProject {
         let option = ComparisonWorker.option(pair, first: memberships[0], second: memberships[1])
         let root = sourceFolder
         let output = projectFolder.appendingPathComponent("comparisons/" + UUID().uuidString.lowercased(), isDirectory: true)
-        let cancellation = NativeCancellation()
-        operationActive = true; activeTraining = cancellation
-        defer { operationActive = false; activeTraining = nil }
-        return try await withTaskCancellationHandler {
-            try Task.checkCancellation()
-            return try await Task.detached(priority: .userInitiated) {
-                try ComparisonWorker.run(models: models, pair: pair, option: option, dataset: dataset.name, map: map,
-                    root: root, output: output, size: size, cancellation: cancellation, progress: progress)
-            }.value
-        } onCancel: { cancellation.cancel() }
+        return try await test.run {
+            try ComparisonWorker.run(models: models, pair: pair, option: option, dataset: dataset.name, map: map,
+                root: root, output: output, size: size, cancellation: test.cancellation, progress: progress)
+        }
     }
 }
 

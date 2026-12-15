@@ -85,8 +85,6 @@ struct ModelCoverageView: View {
     @Bindable var model: FactoryModel
     @State private var filter: ModelCoverageFilter = .all
     @State private var search = ""
-    @State private var selectedEntryID: String?
-    @State private var selectedCandidateRunID: String?
     @State private var comparingModels = false
     @State private var cleanupPreview: CheckpointCleanupSummary?
     @State private var preparingCleanup = false
@@ -105,8 +103,7 @@ struct ModelCoverageView: View {
         return model.snapshot?.datasets.filter { matchingIDs.contains($0.id) }.map(\.id) ?? []
     }
     private var selectedEntry: ModelCoverageEntry? {
-        entries.first { $0.id == selectedEntryID } ??
-            matchingEntries.first { $0.slot.datasetID == model.selectedDatasetID && $0.slot.product.map == model.selectedMap } ??
+        entries.first { $0.id == model.coverageEntryID } ??
             matchingEntries.first
     }
 
@@ -161,10 +158,10 @@ struct ModelCoverageView: View {
             }
         }
         .accessibilityIdentifier("loom.modelCoverage")
-        .onChange(of: model.snapshot?.projectID) { selectedEntryID = nil; selectedCandidateRunID = nil; cleanupPreview = nil }
-        .onChange(of: filter) { selectedEntryID = nil; selectedCandidateRunID = nil }
-        .onChange(of: search) { selectedEntryID = nil; selectedCandidateRunID = nil }
-        .onChange(of: selectedEntryID) { selectedCandidateRunID = nil }
+        .onChange(of: model.snapshot?.projectID) { model.coverageEntryID = nil; model.coverageCandidateRunID = nil; cleanupPreview = nil }
+        .onChange(of: filter) { model.coverageEntryID = nil; model.coverageCandidateRunID = nil }
+        .onChange(of: search) { model.coverageEntryID = nil; model.coverageCandidateRunID = nil }
+        .onChange(of: model.coverageEntryID) { model.coverageCandidateRunID = nil }
         .sheet(isPresented: $comparingModels) { ModelComparisonView(model: model) }
         .confirmationDialog("Clean checkpoints for approved models?", isPresented: Binding(
             get: { cleanupPreview != nil }, set: { if !$0 { cleanupPreview = nil } }), titleVisibility: .visible) {
@@ -257,7 +254,7 @@ struct ModelCoverageView: View {
         let state = ModelCoveragePresentation(entry)
         let selected = selectedEntry?.id == entry.id
         return VStack(alignment: .leading, spacing: 8) {
-            Button { selectedEntryID = entry.id } label: {
+            Button { model.coverageEntryID = entry.id } label: {
             VStack(alignment: .leading, spacing: 5) {
                 Label(state.title, systemImage: state.symbol)
                     .font(.caption.weight(.semibold)).foregroundStyle(state.color)
@@ -282,7 +279,7 @@ struct ModelCoverageView: View {
                     .disabled(model.busy || state.isReady || !candidate.isAvailable || !candidate.canChoose)
                     .accessibilityIdentifier("coverage.quickApprove.\(entry.id)")
                 if entry.slot.product != .classifier {
-                    Button("Test output", systemImage: "play") { model.testCoverageModel(artifact: candidate.artifact) }
+                    Button("Test output", systemImage: "play") { model.testCoverageModel(artifact: candidate.artifact) }.disabled(model.testControlsLocked)
                         .controlSize(.small)
                         .accessibilityIdentifier("coverage.quickTest.\(entry.id)")
                 }
@@ -297,14 +294,14 @@ struct ModelCoverageView: View {
 
     private func selectedModelActions(_ entry: ModelCoverageEntry) -> some View {
         let state = ModelCoveragePresentation(entry)
-        let candidate = entry.candidates.first { $0.id == selectedCandidateRunID } ?? state.actionCandidate
+        let candidate = entry.candidates.first { $0.id == model.coverageCandidateRunID } ?? state.actionCandidate
         let ready = candidate.map { $0.isSelected && $0.isApproved && !$0.approvalIsStale && $0.isAvailable } ?? false
         return HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
                 Text("\(entry.groupName) · \(entry.slot.product.displayName)").font(.headline)
                 if let candidate {
                     Picker("Saved model", selection: Binding(
-                        get: { selectedCandidateRunID ?? candidate.id }, set: { selectedCandidateRunID = $0 }
+                        get: { candidate.id }, set: { model.coverageCandidateRunID = $0 }
                     )) {
                         ForEach(entry.candidates) { value in
                             let version = model.snapshot?.modelVersions.first { $0.id == value.id }
@@ -320,7 +317,7 @@ struct ModelCoverageView: View {
                     .disabled(model.busy || ready || !candidate.isAvailable || !candidate.canChoose)
                     .accessibilityIdentifier("coverage.primaryApprove")
                 if entry.slot.product != .classifier {
-                    Button("Test output", systemImage: "play") { model.testCoverageModel(artifact: candidate.artifact) }
+                    Button("Test output", systemImage: "play") { model.testCoverageModel(artifact: candidate.artifact) }.disabled(model.testControlsLocked)
                         .accessibilityIdentifier("coverage.primaryTest")
                 }
             }
@@ -358,10 +355,9 @@ struct ModelCoverageView: View {
                     .accessibilityIdentifier("coverage.train.\(entry.id)")
                 if comparisonVersions(entry).count >= 2 {
                     Button("Compare Two Runs…", systemImage: "rectangle.split.2x1") {
-                        selectTrainingContext(entry)
-                        model.prepareModelComparison()
+                        model.prepareModelComparison(from: comparisonVersions(entry).first)
                         comparingModels = true
-                    }.disabled(model.busy).accessibilityIdentifier("coverage.compare.\(entry.id)")
+                    }.disabled(model.testControlsLocked).accessibilityIdentifier("coverage.compare.\(entry.id)")
                 }
             }
             if let detail = entry.detail {
@@ -421,10 +417,6 @@ struct ModelCoverageView: View {
             $0.datasetID == entry.slot.datasetID && $0.map == entry.slot.product.map && $0.artifact == nil && $0.checkpoint != nil
         } ?? []
     }
-    private func selectTrainingContext(_ entry: ModelCoverageEntry) {
-        if let datasetID = entry.slot.datasetID { model.selectedDatasetID = datasetID }
-        if let map = entry.slot.product.map { model.selectedMap = map }
-    }
 }
 
 struct ModelCoverageCheckpointRow: View {
@@ -453,7 +445,7 @@ struct ModelCoverageCheckpointRow: View {
                     .accessibilityIdentifier("coverage.useCheckpoint.\(version.id)")
                 Button("Continue latest checkpoint", action: continueTraining).disabled(model.busy)
                     .accessibilityIdentifier("coverage.continueCheckpoint.\(version.id)")
-                Button("Test checkpoints") { model.showModelTesting(version) }
+                Button("Test checkpoints") { model.showModelTesting(version) }.disabled(model.testControlsLocked)
                     .accessibilityIdentifier("coverage.testCheckpoint.\(version.id)")
                 Spacer(minLength: 0)
                 Button("Show folder") { model.reveal(version.directory) }
@@ -523,7 +515,7 @@ struct ModelCoverageCandidateRow: View {
                     .disabled(model.busy || (candidate.isApproved && candidate.isSelected && !candidate.approvalIsStale) || !candidate.isAvailable || !candidate.canChoose)
                     .accessibilityIdentifier("coverage.approveAndUse.\(candidate.id)")
                 if entry.slot.product != .classifier {
-                    Button("Test output") { model.testCoverageModel(artifact: candidate.artifact) }
+                    Button("Test output") { model.testCoverageModel(artifact: candidate.artifact) }.disabled(model.testControlsLocked)
                         .accessibilityIdentifier("coverage.test.\(candidate.id)")
                 }
                 if let version, version.artifact?.weightsPath != nil {

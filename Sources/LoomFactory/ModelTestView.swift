@@ -23,7 +23,7 @@ struct ModelTestView: View {
                     Picker("Edge handling", selection: $model.testBoundaryHandling) {
                         Text("Use context; discard tile borders").tag(ModelTestBoundaryHandling.context)
                         Text("Legacy overlap blend (comparison)").tag(ModelTestBoundaryHandling.legacy)
-                    }.disabled(model.busy).accessibilityIdentifier("modelTest.boundaryHandling")
+                    }.disabled(model.testControlsLocked).accessibilityIdentifier("modelTest.boundaryHandling")
                 }
                 HStack(spacing: 12) {
                     Button("Run Model", systemImage: "play.fill") { model.testModel() }
@@ -36,14 +36,14 @@ struct ModelTestView: View {
                     Button("Compare Two Runs…", systemImage: "rectangle.split.2x1") {
                         model.prepareModelComparison(from: model.selectedTestVersion, inputURL: model.testInputURL)
                         comparingModels = true
-                    }.disabled(model.busy || model.selectedTestVersion?.artifact == nil ||
+                    }.disabled(model.testControlsLocked || model.selectedTestVersion?.artifact == nil ||
                                model.testableModelVersions.filter { $0.artifact?.weightsPath != nil }.count < 2)
                         .accessibilityIdentifier("modelTest.compareRuns")
-                    if model.busy {
-                        ProgressView(value: model.progress).frame(width: 170)
-                        Text(model.events.last?.message ?? model.activityTitle).font(.callout).foregroundStyle(.secondary)
+                    if model.isTesting {
+                        ProgressView(value: model.testProgress).frame(width: 170)
+                        Text(model.testStatus).font(.callout).foregroundStyle(.secondary)
                             .lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
-                        Button("Stop") { model.cancel() }.accessibilityIdentifier("modelTest.stop")
+                        Button("Stop Test") { model.cancelTest() }.accessibilityIdentifier("modelTest.stop")
                     }
                 }
                 if let issue = model.modelTestIssue {
@@ -52,7 +52,7 @@ struct ModelTestView: View {
                 }
                 HStack {
                     Button("Export to Blender…", systemImage: "cube.transparent") { choosingBlenderExport = true }
-                        .disabled(model.busy || model.blenderTestMaps.isEmpty)
+                        .disabled(model.testControlsLocked || model.blenderTestMaps.isEmpty)
                         .accessibilityIdentifier("modelTest.exportBlender")
                     Text("Test any saved model or checkpoint, then export its native maps. Test other map types on the same input to combine them.")
                         .font(.caption).foregroundStyle(.secondary)
@@ -66,7 +66,7 @@ struct ModelTestView: View {
                 }
             }
             if let progression = model.checkpointProgression {
-                CheckpointProgressionView(progression: progression, busy: model.busy,
+                CheckpointProgressionView(progression: progression, busy: model.testControlsLocked,
                     viewOutput: {
                         model.viewCheckpointOutput($0)
                         inspectingCheckpoint = true
@@ -219,7 +219,7 @@ struct ModelTestView: View {
                 }.font(.caption).foregroundStyle(.secondary)
                     .accessibilityIdentifier("modelTest.savedEpochs")
             }
-        }.disabled(model.busy)
+        }.disabled(model.testControlsLocked)
     }
 
     private var inputSelection: some View {
@@ -239,7 +239,7 @@ struct ModelTestView: View {
             }
             Text("You can test any material, including an image outside this project. Original files remain untouched; no paired target is needed.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-        }.disabled(model.busy)
+        }.disabled(model.testControlsLocked)
     }
 }
 

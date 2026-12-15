@@ -14,7 +14,7 @@ struct ModelVersionMetadata: Codable {
 
 extension LoomProject {
     public func updateModelVersionMetadata(runID: String, name: String, notes: String) throws {
-        guard !operationActive else { throw LoomError("Finish or stop the current operation before editing a saved run.") }
+        guard !operationActive || activeTrainingControl != nil || modelTestActive else { throw LoomError("Finish or stop the current operation before editing a saved run.") }
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanName.isEmpty else { throw LoomError("Give this model or checkpoint a name.") }
         guard try modelVersions().contains(where: { $0.id == runID }) else {

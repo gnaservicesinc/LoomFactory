@@ -69,10 +69,10 @@ extension LoomProject {
         defer { withExtendedLifetime(lease) {} }
         guard !operationActive else { throw LoomError("Another operation is running in this project.") }
         try settings.validate()
-        let id = UUID().uuidString.lowercased(), cancellation = NativeCancellation(), control = TrainingRunControl(runID: id)
+        let id = UUID().uuidString.lowercased(), cancellation = NativeCancellation(), control = TrainingRunControl(runID: id, lease: lease)
         let output = projectFolder.appendingPathComponent("photo-runs/" + id)
         operationActive = true; activeTraining = cancellation; activeTrainingControl = control
-        defer { control.finish(); operationActive = false; activeTraining = nil; activeTrainingControl = nil }
+        defer { control.finish(); operationActive = modelTestActive; activeTraining = nil; activeTrainingControl = nil }
         return try await withTaskCancellationHandler {
             try await Task.detached(priority: .utility) {
                 try PhotoEnhancerTrainer.run(dataset: dataset, output: output, settings: settings, resume: resume,
@@ -261,6 +261,7 @@ enum PhotoEnhancerTrainer {
                         } catch { control.complete(.failure(error)); throw error }
                         if stop { status = "saved_stopped"; break training }
                     }
+                    control.servicePendingTest()
                     if ProcessInfo.processInfo.systemUptime - lastSave >= 60 { try save("running") }
                 }
                 epoch += 1; nextPair = 0

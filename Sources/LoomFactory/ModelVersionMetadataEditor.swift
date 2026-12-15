@@ -26,7 +26,7 @@ struct ModelVersionMetadataEditor: View {
                     .accessibilityIdentifier("modelVersion.name.\(version.id)")
                 Button("Save name & notes") {
                     model.updateModelVersionMetadata(version, name: name, notes: notes)
-                }.disabled(model.busy || !changed || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }.disabled(model.reviewLocked || !changed || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     .accessibilityIdentifier("modelVersion.saveMetadata.\(version.id)")
             }
             HStack(alignment: .top, spacing: 12) {
@@ -37,6 +37,6 @@ struct ModelVersionMetadataEditor: View {
             }
         }.onChange(of: version.label) { name = version.label.isEmpty ? "Run \(version.id.prefix(8))" : version.label }
             .onChange(of: version.notes) { notes = version.notes }
-            .disabled(model.busy)
+            .disabled(model.reviewLocked)
     }
 }

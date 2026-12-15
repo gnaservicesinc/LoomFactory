@@ -18,7 +18,10 @@ extension LoomProject {
         guard !operationActive else { throw LoomError("An operation is already running in this source project. Stop it before starting another.") }
         guard MapRole.targets.contains(map) else { throw LoomError("Choose depth, roughness or normal training.") }
         operationActive = true
-        defer { operationActive = false }
+        let id = UUID().uuidString.lowercased()
+        let control = TrainingRunControl(runID: id, lease: operationLease)
+        activeTrainingControl = control
+        defer { control.finish(); activeTrainingControl = nil; operationActive = modelTestActive }
         var requestedStart = start ?? .fresh
         if start == nil, settings.continueLatestWeights == true {
             guard let checkpoint = try loadCheckpoints().first(where: { $0.datasetID == datasetID && $0.map == map }) else {
@@ -57,7 +60,6 @@ extension LoomProject {
         guard !plan.training.isEmpty else {
             throw LoomError("\(dataset.name) has no matching diffuse/\(map.displayName.lowercased()) pairs at \(settings.imageSize) × \(settings.imageSize). Check the dataset and map types, or choose a crop size that fits.")
         }
-        let id = UUID().uuidString.lowercased()
         let output = projectFolder.appendingPathComponent("runs/" + id, isDirectory: true)
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
         var metadata = TrainingRunMetadata(projectID: document.id, runID: id, datasetID: datasetID, map: map,
@@ -66,9 +68,8 @@ extension LoomProject {
             status: "running")
         try TrainingRunFiles.writeMetadata(metadata, at: output)
         let cancellation = NativeCancellation()
-        let control = TrainingRunControl(runID: id)
-        activeTraining = cancellation; activeTrainingControl = control
-        defer { control.finish(); activeTraining = nil; activeTrainingControl = nil }
+        activeTraining = cancellation
+        defer { activeTraining = nil }
         let root = sourceFolder, projectID = document.id, continued = prepared.resume?.weights
         // The actor remains available to Stop while the serial GPU worker runs.
         do {

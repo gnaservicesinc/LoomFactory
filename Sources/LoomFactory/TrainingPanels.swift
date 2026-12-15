@@ -18,7 +18,7 @@ struct TrainingPanel: View {
 
     var body: some View {
         FactoryPanel("Train a dataset", subtitle: "Train with native Swift and the Apple GPU from paired diffuse and material maps.") {
-            datasetSelection
+            datasetSelection.disabled(model.busy)
             if model.selectedCategoryIsClosed {
                 Label("This category is closed. Reopen it from Models to restore its sources before training.", systemImage: "archivebox")
                     .font(.callout).foregroundStyle(.orange).accessibilityIdentifier("training.closedCategory")
@@ -44,7 +44,6 @@ struct TrainingPanel: View {
                 .accessibilityIdentifier("training.start")
             TrainingRunDeletionControl(model: model)
         }
-        .disabled(model.busy)
         .sheet(isPresented: $comparingModels) { ModelComparisonView(model: model) }
     }
 
@@ -444,7 +443,7 @@ struct TrainingPanel: View {
                         model.prepareModelComparison()
                         comparingModels = true
                     }
-                        .disabled(model.exportedModelVersions.count < 2).accessibilityIdentifier("training.compare")
+                        .disabled(model.testControlsLocked || model.exportedModelVersions.count < 2).accessibilityIdentifier("training.compare")
                 }
                 Text("Select a saved run to rename, add notes, test, or load its checkpoint and settings.")
                     .font(.caption).foregroundStyle(.secondary)
@@ -627,7 +626,7 @@ struct TrainingPanel: View {
     @ViewBuilder private func trainingSection<Content: View>(_ title: String, symbol: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             Label(title, systemImage: symbol).font(.subheadline.weight(.semibold))
-            content()
+            content().disabled(model.busy)
         }.padding(.top, 5)
         Divider()
     }
@@ -823,7 +822,7 @@ struct CreateMLPanel: View {
                 Text("Updated \(classifier.createdAt.formatted(date: .abbreviated, time: .shortened))")
                     .font(.caption).foregroundStyle(.secondary)
             }
-        }.disabled(model.busy)
+        }
     }
 }
 
@@ -869,13 +868,13 @@ struct PackagePanel: View {
                 .frame(maxWidth: .infinity).buttonStyle(.bordered).controlSize(.large)
                 .disabled(model.busy || model.exportedPackage == nil || model.settings.huggingFaceRepository.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             if let url = model.publishedURL { Link("Open on Hugging Face", destination: url).font(.caption) }
-        }.disabled(model.busy)
+        }
     }
 
     private func labeledField(_ title: String, text: Binding<String>, prompt: String) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             Text(title).font(.caption.weight(.medium)).foregroundStyle(.secondary)
-            TextField(prompt, text: text).textFieldStyle(.roundedBorder)
+            TextField(prompt, text: text).textFieldStyle(.roundedBorder).disabled(model.busy)
         }
     }
 }
@@ -888,11 +887,11 @@ struct RunPanel: View {
     var body: some View {
         FactoryPanel("Run progress") {
             HStack(spacing: 14) {
-                if model.busy { ProgressView().controlSize(.small) }
+                if model.primaryBusy { ProgressView().controlSize(.small) }
                 Text(model.trainingProgress == nil || !model.isTraining ? model.activityTitle : "Training run")
                     .font(.callout).textSelection(.enabled)
                 Spacer()
-                if model.busy && !model.hasSaveableTrainingCheckpoint { Button("Stop") { model.cancel() }.accessibilityIdentifier("training.stop") }
+                if model.primaryBusy && !model.hasSaveableTrainingCheckpoint { Button("Stop") { model.cancel() }.accessibilityIdentifier("training.stop") }
             }
             if model.isTraining && model.trainingProgress != nil {
                 HStack(spacing: 10) {
@@ -920,7 +919,7 @@ struct RunPanel: View {
             }
             let metrics = TrainingRunMetrics(events: model.measurementEvents + model.events)
             if let progress = model.trainingProgress {
-                TrainingProgressView(progress: progress, isRunning: model.busy)
+                TrainingProgressView(progress: progress, isRunning: model.primaryBusy)
             }
             DisclosureGroup("Training measurements", isExpanded: $showMeasurements) {
               VStack(alignment: .leading, spacing: 7) {
