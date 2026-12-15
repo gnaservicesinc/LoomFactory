@@ -28,9 +28,25 @@ public struct NativeGraphExecutionMeasurements: Sendable {
     public fileprivate(set) var totalSeconds: Double = 0
     public fileprivate(set) var feedBufferAllocationCount: Int = 0
     public fileprivate(set) var resultBufferAllocationCount: Int = 0
+
+    fileprivate mutating func include(_ other: Self) {
+        feedSeconds += other.feedSeconds
+        resultSetupSeconds += other.resultSetupSeconds
+        encodingSeconds += other.encodingSeconds
+        waitSeconds += other.waitSeconds
+        gpuSpanSeconds += other.gpuSpanSeconds
+        scalarReadSeconds += other.scalarReadSeconds
+        feedBufferAllocationCount += other.feedBufferAllocationCount
+        resultBufferAllocationCount += other.resultBufferAllocationCount
+    }
 }
 
-private struct NativeBatchShape: Hashable { let batch: Int; let height: Int; let width: Int }
+private struct NativeBatchShape: Hashable {
+    let batch: Int
+    let height: Int
+    let width: Int
+    var tiles: NativeResidualTiles?
+}
 
 /// Every feed and persistent result owns contiguous Metal storage through the
 /// complete graph call. No checkpoint tensor depends on graph scratch storage.
@@ -58,7 +74,8 @@ final class NativeGraphStorage {
 
 extension MPSGraph {
     func trainingObjective(logits: MPSGraphTensor, prediction: MPSGraphTensor, target: MPSGraphTensor,
-                           architecture: NativeArchitecture, scalarLoss: NativeScalarLoss) -> MPSGraphTensor {
+                           architecture: NativeArchitecture, scalarLoss: NativeScalarLoss,
+                           tile: NativeTileLoss? = nil) -> MPSGraphTensor {
         if architecture.isCompact {
             switch scalarLoss {
             case .squaredStructureV1:
@@ -69,11 +86,11 @@ extension MPSGraph {
                 return linearDetailLoss(prediction: prediction, target: target)
             }
         } else if architecture.mapKind == "normal" || scalarLoss == .absoluteV1 {
-            return materialLoss(prediction: prediction, target: target, mapKind: architecture.mapKind)
+            return materialLoss(prediction: prediction, target: target, mapKind: architecture.mapKind, tile: tile)
         } else {
-            let level = scalarLogitCrossEntropy(logits: logits, target: target)
+            let level = scalarLogitCrossEntropy(logits: logits, target: target, tile: tile)
             return scalarLoss == .nativeDetailV3
-                ? addition(level, scaled(nativeDetailLoss(prediction: prediction, target: target), 2), name: nil)
+                ? addition(level, scaled(nativeDetailLoss(prediction: prediction, target: target, tile: tile), 2), name: nil)
                 : level
         }
     }
@@ -108,6 +125,7 @@ private final class NativeBatchGraph {
     let input: MPSGraphTensor
     let target: MPSGraphTensor
     let weight: MPSGraphTensor
+    let tile: NativeTileLoss?
     let prediction: MPSGraphTensor
     let loss: MPSGraphTensor
     var parameters: [String: MPSGraphTensor] = [:]
@@ -125,8 +143,15 @@ private final class NativeBatchGraph {
         let logits = graph.materialLogits(input: input, architecture: architecture, parameters: parameters,
             adapter: adapter, channelsLast: channelsLast)
         prediction = graph.materialPrediction(logits: logits, architecture: architecture)
+        if let grid = shape.tiles {
+            let mask = graph.placeholder(shape: [1, 1, shape.height, shape.width].map(NSNumber.init(value:)),
+                dataType: .float32, name: "pixel_weights")
+            tile = NativeTileLoss(grid: grid, mask: mask)
+        } else {
+            tile = nil
+        }
         loss = graph.trainingObjective(logits: logits, prediction: prediction, target: target,
-            architecture: architecture, scalarLoss: scalarLoss)
+            architecture: architecture, scalarLoss: scalarLoss, tile: tile)
         let weightedLoss = graph.multiplication(loss, weight, name: nil)
         let names = trainable.sorted()
         let gradients = graph.gradients(of: weightedLoss, with: names.map { parameters[$0]! }, name: nil)
@@ -332,16 +357,25 @@ public final class NativeTrainingSession {
         }
     }
 
+    private func trainingShape(input: [Float], target: [Float], batchSize: Int, height: Int, width: Int) throws -> NativeBatchShape {
+        _ = try validateBatch(input: input, target: target, batchSize: batchSize, height: height, width: width)
+        // Do not run the large graph even as a throwaway layout probe.
+        if let tiles = NativeResidualTiles(architecture: architecture, scalarLoss: options.scalarLoss,
+                                           batch: batchSize, height: height, width: width) {
+            return NativeBatchShape(batch: 1, height: tiles.tileHeight, width: tiles.tileWidth, tiles: tiles)
+        }
+        try calibrateLayoutIfEligible(input: input, target: target, batchSize: batchSize, height: height, width: width)
+        return NativeBatchShape(batch: batchSize, height: height, width: width)
+    }
+
     private func calibrateLayoutIfEligible(input: [Float], target: [Float], batchSize: Int, height: Int, width: Int) throws {
         guard automaticallySelectLayout, trainingLayoutSelection == nil, min(height, width) >= 512,
-              (1...256).contains(batchSize), (1...8192).contains(height), (1...8192).contains(width),
               UInt64(device.currentAllocatedSize) < device.recommendedMaxWorkingSetSize,
               UInt64(batchSize) * UInt64(height) * UInt64(width) * UInt64(architecture.width) * 4
                    * UInt64(2 * architecture.blocks + 12)
                    <= (device.recommendedMaxWorkingSetSize - UInt64(device.currentAllocatedSize)) / 2 else {
             return
         }
-        _ = try validateBatch(input: input, target: target, batchSize: batchSize, height: height, width: width)
         let selection = try NativeTrainingLayout.select(architecture: architecture, options: options,
             adapter: adapter, input: input, target: target,
             batch: batchSize, height: height, width: width, weights: { try self.weights() },
@@ -355,8 +389,8 @@ public final class NativeTrainingSession {
         trainingLayoutSelection = selection
     }
 
-    /// Single-graph fused forward + backward + optimizer (+ optional EMA) step
-    /// for `gradientAccumulation == 1`. Strictly synchronous 1-in-flight GPU call.
+    /// One optimizer update for a single batch. Only large residual batches
+    /// need separate backward calls before clipping, optimizer and EMA.
     @discardableResult
     public func trainStep(input: [Float], target: [Float], batchSize: Int, height: Int, width: Int,
                           learningRate: Double) throws -> (loss: Double, gradientNorm: Double) {
@@ -369,8 +403,18 @@ public final class NativeTrainingSession {
             guard learningRate.isFinite, learningRate >= 0, learningRate <= 1 else {
                 throw NativeTrainingError.invalid("A finite learning rate is required for a fused training step.")
             }
-            try calibrateLayoutIfEligible(input: input, target: target, batchSize: batchSize, height: height, width: width)
-            let compiled = try fusedStepGraph(input: input, target: target, batchSize: batchSize, height: height, width: width)
+            let shape = try trainingShape(input: input, target: target, batchSize: batchSize, height: height, width: width)
+            if shape.tiles != nil {
+                defer { resetAccumulatedGradients() }
+                let loss = try accumulate(input: input, target: target, shape: shape, weight: 1, start: executionStart)
+                var measurements = lastExecutionMeasurements!
+                let norm = try applyGradients(learningRate: learningRate)
+                measurements.include(lastExecutionMeasurements!)
+                measurements.totalSeconds = ProcessInfo.processInfo.systemUptime - executionStart
+                lastExecutionMeasurements = measurements
+                return (loss, norm)
+            }
+            let compiled = try fusedStepGraph(shape: shape)
             compiled.storage.beginOperation()
             var feeds: [MPSGraphTensor: NativeTensorStorage] = [:]
             for (name, placeholder) in compiled.parameters { feeds[placeholder] = parameters[name]! }
@@ -423,25 +467,57 @@ public final class NativeTrainingSession {
             let executionStart = ProcessInfo.processInfo.systemUptime
             try cancellation.check()
             guard weight.isFinite, weight > 0 else { throw NativeTrainingError.invalid("Gradient accumulation weight must be positive and finite.") }
-            try calibrateLayoutIfEligible(input: input, target: target, batchSize: batchSize, height: height, width: width)
-            let compiled = try batchGraph(input: input, target: target, batchSize: batchSize, height: height, width: width)
-            compiled.storage.beginOperation()
-            var feeds = parameterFeeds(compiled.parameters, useEMA: false)
-            feeds[compiled.input] = try cachedFeed(input, tensor: compiled.input, storage: compiled.storage)
-            feeds[compiled.target] = try cachedFeed(target, tensor: compiled.target, storage: compiled.storage)
-            feeds[compiled.weight] = try cachedFeed([weight], tensor: compiled.weight, storage: compiled.storage)
-            for (name, placeholder) in compiled.accumulators { feeds[placeholder] = accumulation[name]! }
-            try cancellation.check()
-            let results = try runGraph(compiled.graph, storage: compiled.storage, feeds: feeds, targets: compiled.trainingTargets,
-                                       feedSeconds: ProcessInfo.processInfo.systemUptime - executionStart)
-            let loss = Double(readScalar(results[compiled.loss]!))
-            guard loss.isFinite else { throw NativeTrainingError.nonFinite("Training produced a non-finite loss. The previous checkpoint remains intact.") }
-            try cancellation.check()
-            for (name, result) in compiled.accumulated { accumulation[name] = results[result]! }
-            accumulatedBatches += 1
-            lastExecutionMeasurements?.totalSeconds = ProcessInfo.processInfo.systemUptime - executionStart
-            return loss
+            let shape = try trainingShape(input: input, target: target, batchSize: batchSize, height: height, width: width)
+            return try accumulate(input: input, target: target, shape: shape, weight: weight, start: executionStart)
         }
+    }
+
+    private func accumulate(input: [Float], target: [Float], shape: NativeBatchShape,
+                            weight: Float, start: Double) throws -> Double {
+        let compiled = try batchGraph(shape: shape)
+        var measurements = NativeGraphExecutionMeasurements()
+        var loss = 0.0
+        var feedStart = start
+        func add(_ rgb: [Float], _ expected: [Float], mask: [Float]?) throws {
+            try autoreleasepool {
+                try cancellation.check()
+                compiled.storage.beginOperation()
+                var feeds = parameterFeeds(compiled.parameters, useEMA: false)
+                feeds[compiled.input] = try cachedFeed(rgb, tensor: compiled.input, storage: compiled.storage)
+                feeds[compiled.target] = try cachedFeed(expected, tensor: compiled.target, storage: compiled.storage)
+                if let tile = compiled.tile, let mask {
+                    feeds[tile.mask] = try cachedFeed(mask, tensor: tile.mask, storage: compiled.storage)
+                }
+                feeds[compiled.weight] = try cachedFeed([weight], tensor: compiled.weight, storage: compiled.storage)
+                for (name, placeholder) in compiled.accumulators { feeds[placeholder] = accumulation[name]! }
+                try cancellation.check()
+                let results = try runGraph(compiled.graph, storage: compiled.storage, feeds: feeds, targets: compiled.trainingTargets,
+                                           feedSeconds: ProcessInfo.processInfo.systemUptime - feedStart)
+                loss += Double(readScalar(results[compiled.loss]!))
+                guard loss.isFinite else { throw NativeTrainingError.nonFinite("Training produced a non-finite loss. The previous checkpoint remains intact.") }
+                try cancellation.check()
+                for (name, result) in compiled.accumulated { accumulation[name] = results[result]! }
+                measurements.include(lastExecutionMeasurements!)
+                feedStart = ProcessInfo.processInfo.systemUptime
+            }
+        }
+        if let tiles = shape.tiles {
+            do {
+                try tiles.forEach(input: input, target: target, outputChannels: architecture.outputChannels) {
+                    try add($0, $1, mask: $2)
+                }
+            } catch {
+                // A partially written accumulation window must never be applied.
+                resetAccumulatedGradients()
+                throw error
+            }
+        } else {
+            try add(input, target, mask: nil)
+        }
+        accumulatedBatches += 1
+        measurements.totalSeconds = ProcessInfo.processInfo.systemUptime - start
+        lastExecutionMeasurements = measurements
+        return loss
     }
 
     @discardableResult
@@ -729,9 +805,7 @@ public final class NativeTrainingSession {
             fusedGraphs.removeAll()
         }
     }
-    private func batchGraph(input: [Float], target: [Float]?, batchSize: Int, height: Int, width: Int) throws -> NativeBatchGraph {
-        _ = try validateBatch(input: input, target: target, batchSize: batchSize, height: height, width: width)
-        let shape = NativeBatchShape(batch: batchSize, height: height, width: width)
+    private func batchGraph(shape: NativeBatchShape) throws -> NativeBatchGraph {
         if let compiled = batchGraphs[shape] { return compiled }
         try cancellation.check()
         enforceTrainingGraphBudget()
@@ -741,9 +815,7 @@ public final class NativeTrainingSession {
         batchGraphs[shape] = compiled
         return compiled
     }
-    private func fusedStepGraph(input: [Float], target: [Float], batchSize: Int, height: Int, width: Int) throws -> NativeFusedStepGraph {
-        _ = try validateBatch(input: input, target: target, batchSize: batchSize, height: height, width: width)
-        let shape = NativeBatchShape(batch: batchSize, height: height, width: width)
+    private func fusedStepGraph(shape: NativeBatchShape) throws -> NativeFusedStepGraph {
         if let compiled = fusedGraphs[shape] { return compiled }
         try cancellation.check()
         enforceTrainingGraphBudget()

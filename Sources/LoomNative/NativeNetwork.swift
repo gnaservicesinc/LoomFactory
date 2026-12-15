@@ -196,6 +196,13 @@ struct NativeRandom {
     }
 }
 
+/// The mask is zero in the halo and 1 / (batch * height * width) for
+/// the pixels owned by this tile. Sums therefore have full-batch units.
+struct NativeTileLoss {
+    let grid: NativeResidualTiles
+    let mask: MPSGraphTensor
+}
+
 extension MPSGraph {
     func scalar(_ value: Double) -> MPSGraphTensor { constant(value, dataType: .float32) }
     func scaled(_ value: MPSGraphTensor, _ scale: Double) -> MPSGraphTensor {
@@ -314,7 +321,15 @@ extension MPSGraph {
         }
         return result
     }
-    func materialLoss(prediction: MPSGraphTensor, target: MPSGraphTensor, mapKind: String) -> MPSGraphTensor {
+    private func pixelMean(_ error: MPSGraphTensor, tile: NativeTileLoss?) -> MPSGraphTensor {
+        if let tile {
+            return reductionSum(with: multiplication(error, tile.mask, name: nil), axes: nil, name: nil)
+        }
+        return mean(of: error, axes: [0, 1, 2, 3], name: nil)
+    }
+
+    func materialLoss(prediction: MPSGraphTensor, target: MPSGraphTensor, mapKind: String,
+                      tile: NativeTileLoss?) -> MPSGraphTensor {
         let error: MPSGraphTensor
         if mapKind == "normal" {
             let predicted = normalizedVector(subtraction(scaled(prediction, 2), scalar(1), name: nil))
@@ -324,14 +339,15 @@ extension MPSGraph {
         } else {
             error = absolute(with: subtraction(prediction, target, name: nil), name: nil)
         }
-        return mean(of: error, axes: [0, 1, 2, 3], name: nil)
+        return pixelMean(error, tile: tile)
     }
     /// Soft-target BCE evaluated from logits. Its derivative is sigmoid(z)-y,
     /// so an incorrectly saturated white/black scalar map can still recover.
     /// The positive/negative parts cancel |z|'s derivative at z=0 and avoid
     /// subtracting large products near target endpoints. The exponential cannot
     /// overflow. Targets are used without normalization.
-    func scalarLogitCrossEntropy(logits: MPSGraphTensor, target: MPSGraphTensor) -> MPSGraphTensor {
+    func scalarLogitCrossEntropy(logits: MPSGraphTensor, target: MPSGraphTensor,
+                                 tile: NativeTileLoss?) -> MPSGraphTensor {
         let absolute = absolute(with: logits, name: nil)
         let positive = addition(scaled(absolute, 0.5), scaled(logits, 0.5), name: nil)
         let negative = subtraction(scaled(absolute, 0.5), scaled(logits, 0.5), name: nil)
@@ -339,7 +355,7 @@ extension MPSGraph {
             multiplication(target, negative, name: nil), name: nil)
         let softplusTail = logarithm(with: addition(scalar(1),
             exponent(with: scaled(absolute, -1), name: nil), name: nil), name: nil)
-        return mean(of: addition(linear, softplusTail, name: nil), axes: [0, 1, 2, 3], name: nil)
+        return pixelMean(addition(linear, softplusTail, name: nil), tile: tile)
     }
 
     /// Match signed native pixel differences at 1, 2 and 4 pixels in both axes.
@@ -348,7 +364,8 @@ extension MPSGraph {
     /// Averaging directions/offsets keeps the contract independent of image size.
     /// Combined with logit BCE, saturated wrong predictions still have a
     /// corrective level gradient even when sigmoid's detail gradient vanishes.
-    func nativeDetailLoss(prediction: MPSGraphTensor, target: MPSGraphTensor) -> MPSGraphTensor {
+    func nativeDetailLoss(prediction: MPSGraphTensor, target: MPSGraphTensor,
+                          tile: NativeTileLoss?) -> MPSGraphTensor {
         let shape = prediction.shape!.map(\.intValue)
         let residual = subtraction(prediction, target, name: nil)
         var terms: [MPSGraphTensor] = []
@@ -361,8 +378,19 @@ extension MPSGraph {
                 ends[axis] -= offset
                 let left = sliceTensor(residual, starts: [0, 0, 0, 0],
                     ends: ends.map(NSNumber.init(value:)), strides: [1, 1, 1, 1], name: nil)
-                terms.append(mean(of: absolute(with: subtraction(right, left, name: nil), name: nil),
-                    axes: [0, 1, 2, 3], name: nil))
+                let error = absolute(with: subtraction(right, left, name: nil), name: nil)
+                if let tile {
+                    // A pair belongs to its left/top pixel, even when the
+                    // other end is in the halo. Normalize by valid pairs on
+                    // the whole image, excluding the final offset positions.
+                    let mask = sliceTensor(tile.mask, starts: [0, 0, 0, 0],
+                        ends: ends.map(NSNumber.init(value:)), strides: [1, 1, 1, 1], name: nil)
+                    let length = axis == 2 ? tile.grid.height : tile.grid.width
+                    let sum = reductionSum(with: multiplication(error, mask, name: nil), axes: nil, name: nil)
+                    terms.append(scaled(sum, Double(length) / Double(length - offset)))
+                } else {
+                    terms.append(mean(of: error, axes: [0, 1, 2, 3], name: nil))
+                }
             }
         }
         guard let first = terms.first else { return scalar(0) }

@@ -246,6 +246,7 @@ final class NativeTrainingTests: XCTestCase {
         let generated = try NativeTrainingSession(architecture: architecture, options: options, seed: 42)
         let initial = try generated.weights()
         let reloaded = try NativeTrainingSession(architecture: architecture, options: options, seed: 7, weights: initial)
+        let singleStep = try NativeTrainingSession(architecture: architecture, options: options, seed: 42)
         let expectedLosses = [0.09165072441101074, 0.4429701566696167, 0.3618987798690796]
         let expectedNorms = [1.4644880294799805, 0.40909165143966675, 1.7472360134124756]
         for step in 0..<3 {
@@ -256,7 +257,13 @@ final class NativeTrainingTests: XCTestCase {
                 XCTAssertEqual(loss, expectedLosses[step], accuracy: 2e-6)
                 XCTAssertEqual(norm, expectedNorms[step], accuracy: 2e-5)
             }
+            let result = try singleStep.trainStep(input: pair.input.values, target: pair.target.values,
+                batchSize: 1, height: 1024, width: 1024, learningRate: 0.001)
+            XCTAssertEqual(result.loss, expectedLosses[step], accuracy: 2e-6)
+            XCTAssertEqual(result.gradientNorm, expectedNorms[step], accuracy: 2e-5)
+            XCTAssertEqual(singleStep.updateCount, step + 1)
         }
+        XCTAssertTrue(try generated.weights() == singleStep.weights(), "Single-step and accumulated updates must agree")
         XCTAssertTrue(try generated.weights() == reloaded.weights(), "Fresh and reloaded state must produce identical weights")
         XCTAssertEqual(try [inputURL, targetURL].map(hash), originalHashes)
     }
