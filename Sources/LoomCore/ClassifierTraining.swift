@@ -7,6 +7,7 @@ extension LoomProject {
     public func trainClassifier(settings: ClassifierSettings,
                                 progress: @escaping @Sendable (TrainingEvent) -> Void) async throws -> ModelArtifact {
         guard !operationActive else { throw LoomError("Finish or stop the current operation before training a classifier.") }
+        let settings = settings.forTraining
         if let issue = settings.validationIssue { throw LoomError(issue) }
         let lease = try TrainingQueueLease.requireAvailable(projectFolder: projectFolder)
         defer { withExtendedLifetime(lease) {} }
@@ -19,7 +20,7 @@ extension LoomProject {
         guard plan.categories.count >= 2 else {
             throw LoomError("Tag diffuse images in separate material folders with at least two different categories.")
         }
-        let model = try NativeClassifier(size: settings.imageSize, width: settings.width, labels: plan.categories.map(\.id), network: settings.network)
+        let model = try NativeClassifier(size: settings.imageSize, width: settings.width, labels: plan.categories.map(\.id))
         let id = UUID().uuidString.lowercased()
         let output = projectFolder.appendingPathComponent("runs/" + id, isDirectory: true)
         let stage = projectFolder.appendingPathComponent(".classifier-" + id, isDirectory: true)
@@ -37,11 +38,7 @@ extension LoomProject {
         try cancellation.check()
         let nativeURL = stage.appendingPathComponent("model.mlmodel")
         let weightsURL = stage.appendingPathComponent("weights.safetensors")
-        var architecture: [String: Any] = ["id": model.identifier, "width": model.width, "image_size": model.size]
-        if model.network == .visionMLP {
-            architecture["vision_scene_version"] = 2
-            architecture["hidden_units"] = model.width * 8
-        }
+        let architecture: [String: Any] = ["id": model.identifier, "width": model.width, "image_size": model.size]
         let report = result.report
         let artifact = ModelArtifact(id: id, kind: "classifier", datasetID: nil, datasetName: nil, map: nil,
             directory: output, epochs: report.savedEpoch, loss: result.loss, coreMLPath: nativeURL.lastPathComponent,
@@ -114,11 +111,7 @@ private struct ClassifierTraining {
         progress(.init(type: "start", message: "\(plan.trainingCount) training materials · \(plan.validationCount) validation · \(plan.examplesPerEpoch) views per epoch",
                        progress: 0, totalUpdates: total, effectiveBatchSize: batchSize))
 
-        if model.network == .visionMLP {
-            try images.prepareFeatures(model: model, plan: plan, settings: settings, stage: stage,
-                                       cancellation: cancellation, progress: progress)
-        }
-        let setupShare = model.network == .visionMLP ? 0.25 : 0.0
+        let validation = plan.validation.map { ClassifierExample(sample: $0, label: labels[$0.categoryID]!, view: 0) }
         var savedEpoch = 0, completed = 0, bestCorrect = -1
         var bestLoss = Double.infinity, savedLoss = 0.0, savedAccuracy = 0.0
         var weights = [String: NativeTensor]()
@@ -127,16 +120,10 @@ private struct ClassifierTraining {
             try cancellation.check()
             let examples = plan.epoch(using: &random, views: settings.views)
             var loss = 0.0, correct = 0
-            for start in stride(from: 0, to: examples.count, by: batchSize) {
-                let batch = examples[start..<min(start + batchSize, examples.count)]
-                var inputs = [Float](), targets = [Float](repeating: 0, count: batch.count * classes)
-                inputs.reserveCapacity(batch.count * model.inputCount)
-                for (i, example) in batch.enumerated() {
-                    try cancellation.check()
-                    try images.append(example.sample.file, view: example.view, transform: settings.transform,
-                                      random: &random, to: &inputs)
-                    targets[i * classes + example.label] = 1
-                }
+            try images.forEachBatch(examples, batchSize: batchSize, transform: settings.transform,
+                                    random: &random, cancellation: cancellation) { batch, inputs in
+                var targets = [Float](repeating: 0, count: batch.count * classes)
+                for (i, example) in batch.enumerated() { targets[i * classes + example.label] = 1 }
                 let rate = NativeTrainingOptions.learningRate(base: settings.learningRate, step: session.updates,
                     totalSteps: total, stepsPerEpoch: steps, warmupEpochs: 0, schedule: "cosine", minimumRatio: 0.05)
                 try cancellation.check()
@@ -147,22 +134,17 @@ private struct ClassifierTraining {
                     if winner(result.probabilities, row: i, classes: classes) == example.label { correct += 1 }
                 }
                 progress(.init(type: "step", message: "Epoch \(epoch) of \(settings.epochs) · \(batch.endIndex) of \(examples.count) views",
-                    progress: setupShare + (0.98 - setupShare) * Double(session.updates) / Double(total), epoch: epoch,
+                    progress: 0.98 * Double(session.updates) / Double(total), epoch: epoch,
                     learningRate: rate, stepLoss: stepLoss, update: session.updates, totalUpdates: total))
             }
             loss /= Double(examples.count)
             let accuracy = Double(correct) / Double(examples.count)
             var validationCorrect = 0, validationLoss = 0.0
-            for start in stride(from: 0, to: plan.validationCount, by: batchSize) {
-                let batch = plan.validation[start..<min(start + batchSize, plan.validationCount)]
-                var inputs = [Float]()
-                for sample in batch {
-                    try cancellation.check()
-                    try images.append(sample.file, view: 0, transform: false, random: &random, to: &inputs)
-                }
+            try images.forEachBatch(validation, batchSize: batchSize, transform: false,
+                                    random: &random, cancellation: cancellation) { batch, inputs in
                 let scores = try session.run(inputs: inputs).probabilities
-                for (i, sample) in batch.enumerated() {
-                    let label = labels[sample.categoryID]!
+                for (i, example) in batch.enumerated() {
+                    let label = example.label
                     validationLoss -= log(max(1e-30, Double(scores[i * classes + label])))
                     if winner(scores, row: i, classes: classes) == label { validationCorrect += 1 }
                 }

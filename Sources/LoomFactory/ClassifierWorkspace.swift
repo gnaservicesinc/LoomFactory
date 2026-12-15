@@ -31,7 +31,7 @@ private struct ClassifierTrainingPanel: View {
 
     var body: some View {
         let plan = model.classifierPlan
-        FactoryPanel("Train a material classifier", subtitle: "Use the tagged diffuse images in this folder. Each run saves a new model.") {
+        FactoryPanel("Train Texture CNN", subtitle: "Use the tagged diffuse images in this folder. Each run saves a new model.") {
             HStack(spacing: 28) {
                 metric("Categories", plan.categories.count)
                 metric("Training materials", plan.trainingCount)
@@ -39,27 +39,18 @@ private struct ClassifierTrainingPanel: View {
                 metric("Views per epoch", plan.examplesPerEpoch)
             }
             Divider()
-            Picker("Network", selection: $settings.network) {
-                ForEach(ClassifierNetwork.allCases, id: \.self) { Text($0.name).tag($0) }
-            }.pickerStyle(.segmented).disabled(model.busy).accessibilityIdentifier("classifier.network")
-            Text(settings.network == .visionMLP
-                ? "Train two dense layers on fixed Vision features. Each crop is prepared once and reused across epochs."
-                : "Train all five convolution stages from scratch. Fresh crops are sampled every epoch.")
+            Text("Train five convolution stages from scratch. Each epoch samples fresh crops.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 12) {
                 GridRow {
                     Text("RGB input")
-                    if settings.network == .textureCNN {
-                        Picker("RGB input", selection: $settings.imageSize) {
-                            ForEach([64, 128, 192, 256], id: \.self) { Text("\($0) × \($0)") }
-                        }.labelsHidden()
-                    } else {
-                        Text("360 × 360").foregroundStyle(.secondary)
-                    }
+                    Picker("RGB input", selection: $settings.imageSize) {
+                        ForEach([64, 128, 192, 256], id: \.self) { Text("\($0) × \($0)") }
+                    }.labelsHidden()
                     Text("Model width")
                     Picker("Model width", selection: $settings.width) {
                         ForEach([8, 16, 32], id: \.self) { width in
-                            Text(settings.network == .visionMLP ? "\(width * 8) units" : "\(width) channels").tag(width)
+                            Text("\(width) channels").tag(width)
                         }
                     }.labelsHidden()
                 }
@@ -84,7 +75,6 @@ private struct ClassifierTrainingPanel: View {
                 Toggle("Balance categories", isOn: $settings.balance)
                     .help("Repeat materials from smaller categories up to eight times to even out the training set.")
                 Toggle("Random flips and rotations", isOn: $settings.transform)
-                    .disabled(settings.network == .visionMLP && settings.views == 1)
             }.disabled(model.busy)
             Text("AdamW with cosine decay. Each material contributes one full view plus any extra crops. Validation uses whole materials held out before cropping.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -204,7 +194,7 @@ struct ClassifierModelPanel: View {
                     if let report = artifact.classifierReport { results(report) }
                     HStack {
                         Button("Show Model", systemImage: "folder") { model.reveal(artifact.directory) }
-                        if !inPackage, let report = artifact.classifierReport {
+                        if !inPackage, let report = artifact.classifierReport, report.settings.network == .textureCNN {
                             Button("Reuse Settings") { model.settings.classifier = report.settings }.disabled(model.busy)
                         }
                     }
@@ -225,17 +215,17 @@ struct ClassifierModelPanel: View {
     private func title(_ artifact: ModelArtifact) -> String {
         let date = artifact.createdAt.formatted(.dateTime.month(.abbreviated).day().hour().minute())
         let score = artifact.classifierReport?.validationAccuracy.map { " · \($0.formatted(.percent.precision(.fractionLength(1))))" } ?? ""
-        let name = artifact.classifierReport?.settings.network.name ?? "Imported"
+        let name = artifact.classifierReport.map { $0.settings.network == .textureCNN ? "Texture CNN" : "Legacy" } ?? "Imported"
         return "\(name)\(score) · \(artifact.id.prefix(6)) · \(date)"
     }
 
     @ViewBuilder private func results(_ report: ClassifierReport) -> some View {
         let total = report.categories.reduce(0) { $0 + $1.validation }
         let correct = report.correctByCategory.values.reduce(0, +)
-        let size = report.settings.inputSize
-        let width = report.settings.network == .visionMLP ? "\(report.settings.width * 8) units" : "\(report.settings.width) channels"
+        let size = report.settings.imageSize
+        let details = report.settings.network == .textureCNN ? "\(size) × \(size) · \(report.settings.width) channels" : "Legacy model"
         VStack(alignment: .leading, spacing: 8) {
-            Text("\(size) × \(size) · \(width) · epoch \(report.savedEpoch) of \(report.completedEpochs)")
+            Text("\(details) · epoch \(report.savedEpoch) of \(report.completedEpochs)")
                 .foregroundStyle(.secondary)
             LabeledContent("Training accuracy", value: report.trainingAccuracy.formatted(.percent.precision(.fractionLength(1))))
             if let score = report.validationAccuracy {

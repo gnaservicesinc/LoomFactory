@@ -43,7 +43,7 @@ Missing weights are shown before training. Manual normal-map review includes
 an explicit OpenGL or DirectX format selection.
 
 The **Classifier** workspace trains the shared category model directly from
-tagged diffuse images. Choose a network, inspect the material counts, set the
+tagged diffuse images. Inspect the material counts, set the Texture CNN
 training controls and click **Train Classifier**. The **Active classifier**
 picker controls both categorization and package export. A pinned model stays
 active when another run finishes. **Use latest saved model** restores automatic

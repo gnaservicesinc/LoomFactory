@@ -219,13 +219,12 @@ func classifierTensor(_ file: URL, width: Int, height: Int) throws -> MLMultiArr
     return array
 }
 
-func classifierPixelBuffer(_ file: URL, width: Int, height: Int, format: OSType,
-                           view: ClassifierTransform? = nil) throws -> CVPixelBuffer {
+func classifierPixelBuffer(_ file: URL, width: Int, height: Int, format: OSType) throws -> CVPixelBuffer {
     guard width > 0, height > 0,
           let source = CGImageSourceCreateWithURL(file as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
           let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceThumbnailMaxPixelSize: view?.side ?? max(width, height),
+            kCGImageSourceThumbnailMaxPixelSize: max(width, height),
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true
           ] as CFDictionary) else {
@@ -248,14 +247,6 @@ func classifierPixelBuffer(_ file: URL, width: Int, height: Int, format: OSType,
         throw LoomError("Could not render the categorizer preview.")
     }
     context.interpolationQuality = .high
-    if let view {
-        context.translateBy(x: CGFloat(width) / 2, y: CGFloat(height) / 2)
-        context.rotate(by: CGFloat(view.turns) * .pi / 2)
-        context.scaleBy(x: view.mirror ? -1 : 1, y: 1)
-        context.draw(image, in: CGRect(x: -view.x - width / 2, y: -view.y - height / 2,
-                                       width: view.side, height: view.side))
-    } else {
-        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-    }
+    context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
     return buffer
 }

@@ -2,24 +2,17 @@ import Foundation
 import Metal
 import MetalPerformanceShadersGraph
 
-public enum ClassifierNetwork: String, Codable, CaseIterable, Sendable {
+/// Stored identifiers also recognize old artifacts for checksum and package validation.
+public enum ClassifierNetwork: String, Codable, Sendable {
     case textureCNN = "loom-factory-texture-cnn-v1"
-    case visionMLP = "loom-factory-vision-mlp-v1"
-
-    public var name: String {
-        switch self {
-        case .textureCNN: "Texture CNN"
-        case .visionMLP: "Vision + MLP"
-        }
-    }
+    case legacy = "loom-factory-vision-mlp-v1"
 }
 
 /// Texture statistics at five receptive fields, with no position-dependent
 /// dense layer. Training and Core ML share the parameter order and image grid.
 public struct NativeClassifier: Sendable {
-    public let network: ClassifierNetwork
-    public var identifier: String { network.rawValue }
-    public var inputCount: Int { network == .visionMLP ? 768 : size * size * 3 }
+    public var identifier: String { ClassifierNetwork.textureCNN.rawValue }
+    public var inputCount: Int { size * size * 3 }
     public let size: Int
     public let width: Int
     public let labels: [String]
@@ -27,22 +20,14 @@ public struct NativeClassifier: Sendable {
     let shapes: [String: [Int]]
     static let epsilon = 0.00001
 
-    public init(size: Int, width: Int, labels: [String], network: ClassifierNetwork = .textureCNN) throws {
+    public init(size: Int, width: Int, labels: [String]) throws {
         guard [64, 128, 192, 256].contains(size), [8, 16, 32].contains(width),
               labels.count >= 2, Set(labels).count == labels.count, !labels.contains("") else {
             throw NativeTrainingError.invalid("Choose a supported classifier size, width and at least two distinct categories.")
         }
-        self.network = network
-        self.size = network == .visionMLP ? 360 : size
+        self.size = size
         self.width = width
         self.labels = labels
-        if network == .visionMLP {
-            let hidden = width * 8
-            channels = [hidden]
-            shapes = ["hidden.weight": [hidden, 768, 1, 1], "hidden.bias": [hidden],
-                      "head.weight": [labels.count, hidden, 1, 1], "head.bias": [labels.count]]
-            return
-        }
         channels = [1, 2, 3, 4, 6].map { width * $0 }
         var shapes = [String: [Int]]()
         var previous = 3
@@ -91,40 +76,33 @@ private final class ClassifierGraph {
         for key in model.shapes.keys.sorted() {
             parameters[key] = input(key, model.shapes[key]!)
         }
-        let pooled: MPSGraphTensor
-        if model.network == .visionMLP {
-            let features = input("input", [batch, 1, 1, 768])
-            let hidden = g.convolution(features, weight: parameters["hidden.weight"]!, kernel: 1, channelsLast: true)
-            pooled = g.leakyReLU(with: g.addition(hidden, parameters["hidden.bias"]!, name: nil), alpha: 0.1, name: nil)
-        } else {
-            let rgb = input("input", [batch, 3, model.size, model.size])
-            let momentum = training ? input("momentum", []) : nil
-            var value = g.transpose(g.subtraction(g.scaled(rgb, 2), g.scalar(1), name: nil),
-                                    permutation: [0, 2, 3, 1], name: nil)
-            var features = [MPSGraphTensor]()
-            for i in model.channels.indices {
-                let key = "stage\(i)"
-                let convolution = g.convolution(value, weight: parameters[key + ".weight"]!,
-                                                  kernel: 3, stride: 2, channelsLast: true)
-                let axes: [NSNumber] = [0, 1, 2]
-                let mean = training ? g.mean(of: convolution, axes: axes, name: nil) : parameters[key + ".mean"]!
-                let centered = g.subtraction(convolution, mean, name: nil)
-                let variance = training ? g.mean(of: g.square(with: centered, name: nil), axes: axes, name: nil)
-                                        : parameters[key + ".variance"]!
-                if let momentum {
-                    for (suffix, statistic) in [(".mean", mean), (".variance", variance)] {
-                        let old = parameters[key + suffix]!
-                        let delta = g.subtraction(g.reshape(statistic, shape: [-1], name: nil), old, name: nil)
-                        outputs[key + suffix] = g.addition(old, g.multiplication(momentum, delta, name: nil), name: nil)
-                    }
+        let rgb = input("input", [batch, 3, model.size, model.size])
+        let momentum = training ? input("momentum", []) : nil
+        var value = g.transpose(g.subtraction(g.scaled(rgb, 2), g.scalar(1), name: nil),
+                                permutation: [0, 2, 3, 1], name: nil)
+        var features = [MPSGraphTensor]()
+        for i in model.channels.indices {
+            let key = "stage\(i)"
+            let convolution = g.convolution(value, weight: parameters[key + ".weight"]!,
+                                              kernel: 3, stride: 2, channelsLast: true)
+            let axes: [NSNumber] = [0, 1, 2]
+            let mean = training ? g.mean(of: convolution, axes: axes, name: nil) : parameters[key + ".mean"]!
+            let centered = g.subtraction(convolution, mean, name: nil)
+            let variance = training ? g.mean(of: g.square(with: centered, name: nil), axes: axes, name: nil)
+                                    : parameters[key + ".variance"]!
+            if let momentum {
+                for (suffix, statistic) in [(".mean", mean), (".variance", variance)] {
+                    let old = parameters[key + suffix]!
+                    let delta = g.subtraction(g.reshape(statistic, shape: [-1], name: nil), old, name: nil)
+                    outputs[key + suffix] = g.addition(old, g.multiplication(momentum, delta, name: nil), name: nil)
                 }
-                let scale = g.squareRoot(with: g.addition(variance, g.scalar(NativeClassifier.epsilon), name: nil), name: nil)
-                let normalized = g.division(centered, scale, name: nil)
-                value = g.leakyReLU(with: g.addition(normalized, parameters[key + ".bias"]!, name: nil), alpha: 0.1, name: nil)
-                features.append(g.mean(of: value, axes: [1, 2], name: nil))
             }
-            pooled = g.concatTensors(features, dimension: 3, name: nil)
+            let scale = g.squareRoot(with: g.addition(variance, g.scalar(NativeClassifier.epsilon), name: nil), name: nil)
+            let normalized = g.division(centered, scale, name: nil)
+            value = g.leakyReLU(with: g.addition(normalized, parameters[key + ".bias"]!, name: nil), alpha: 0.1, name: nil)
+            features.append(g.mean(of: value, axes: [1, 2], name: nil))
         }
+        let pooled = g.concatTensors(features, dimension: 3, name: nil)
         let scores = g.convolution(pooled, weight: parameters["head.weight"]!, kernel: 1, channelsLast: true)
         let logits = g.reshape(g.addition(scores, parameters["head.bias"]!, name: nil),
                                shape: [NSNumber(value: batch), -1], name: nil)
@@ -180,11 +158,13 @@ public final class NativeClassifierSession {
         }
     }
 
-    private func storage(_ values: [Float], _ shape: [NSNumber]) throws -> NativeTensorStorage {
-        let buffer = values.withUnsafeBytes {
-            queue.device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared)
+    private func storage(_ values: [Float], _ shape: [NSNumber], reusing existing: MTLBuffer? = nil) throws -> NativeTensorStorage {
+        let length = values.count * MemoryLayout<Float>.stride
+        guard let buffer = existing ?? queue.device.makeBuffer(length: length, options: .storageModeShared),
+              buffer.length == length else {
+            throw NativeTrainingError.unavailable("Could not allocate classifier input storage.")
         }
-        guard let buffer else { throw NativeTrainingError.unavailable("Could not allocate classifier input storage.") }
+        values.withUnsafeBytes { buffer.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
         return NativeTensorStorage(data: MPSGraphTensorData(buffer, shape: shape, dataType: .float32), backingBuffer: buffer)
     }
 
@@ -226,8 +206,15 @@ public final class NativeClassifierSession {
             }
             var feeds = [MPSGraphTensor: NativeTensorStorage]()
             for (name, tensor) in net.inputs {
-                if let data = state[name] { feeds[tensor] = data }
-                else { feeds[tensor] = try storage(input[name]!, tensor.shape!) }
+                if let data = state[name] {
+                    feeds[tensor] = data
+                } else {
+                    // Each fixed batch shape owns its input buffers. The previous
+                    // synchronous graph call has completed before we refill them.
+                    let feed = try storage(input[name]!, tensor.shape!, reusing: net.storage.feeds[tensor])
+                    net.storage.feeds[tensor] = feed.backingBuffer
+                    feeds[tensor] = feed
+                }
             }
             let (results, _) = try NativeTrainingSession.executeGraph(net.graph, storage: net.storage, feeds: feeds,
                 targets: Array(net.outputs.values), queue: queue)

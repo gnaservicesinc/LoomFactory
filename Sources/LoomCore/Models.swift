@@ -24,8 +24,8 @@ public struct ProjectSettings: Codable, Sendable, Equatable {
     // Optional storage keeps projects from before the Classifier tab readable.
     private var classifierSettings: ClassifierSettings?
     public var classifier: ClassifierSettings {
-        get { classifierSettings ?? .init() }
-        set { classifierSettings = newValue }
+        get { classifierSettings?.forTraining ?? .init() }
+        set { classifierSettings = newValue.forTraining }
     }
     public init(modelName: String = "Texture Loom", modelVersion: String = "1.0.0",
                 huggingFaceRepository: String = "", training: TrainingSettings = .init()) {

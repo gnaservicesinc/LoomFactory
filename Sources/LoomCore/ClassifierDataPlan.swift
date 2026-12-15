@@ -2,8 +2,15 @@ import Foundation
 import LoomNative
 
 public struct ClassifierSettings: Codable, Sendable, Equatable {
-    public var network: ClassifierNetwork = .visionMLP
-    public var inputSize: Int { network == .visionMLP ? 360 : imageSize }
+    // Keep the recorded architecture on old reports, but migrate editable
+    // preferences and any copied settings before starting a new run.
+    public private(set) var network: ClassifierNetwork = .textureCNN
+    var forTraining: Self {
+        var copy = self
+        copy.network = .textureCNN
+        return copy
+    }
+
     public var epochs = 50
     public var batchSize = 16
     public var learningRate = 0.002
@@ -46,6 +53,8 @@ struct ClassifierSample: Sendable, Equatable {
     let width: Int
     let height: Int
 }
+
+typealias ClassifierExample = (sample: ClassifierSample, label: Int, view: Int)
 
 struct ClassifierSources {
     var samples = [ClassifierSample]()
@@ -124,8 +133,8 @@ public struct ClassifierDataPlan: Sendable {
         examplesPerEpoch = examplesByCategory.reduce(0, +)
     }
 
-    func epoch(using random: inout FactoryRandom, views: Int) -> [(sample: ClassifierSample, label: Int, view: Int)] {
-        var examples = [(ClassifierSample, Int, Int)]()
+    func epoch(using random: inout FactoryRandom, views: Int) -> [ClassifierExample] {
+        var examples = [ClassifierExample]()
         var start = 0
         for (label, category) in categories.enumerated() {
             let materials = training[start..<(start + category.training)].shuffled(using: &random)

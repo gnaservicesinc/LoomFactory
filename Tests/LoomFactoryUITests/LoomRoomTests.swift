@@ -61,7 +61,7 @@ struct LoomRoomTests {
         model.settings.classifier.views = 2
         #expect(model.classifierPlan.examplesPerEpoch == 4)
         try await render(model: model, size: NSSize(width: 1120, height: 760), name: "classifier-1120.png")
-        model.settings.classifier.network = .textureCNN
+        #expect(model.settings.classifier.network == .textureCNN)
         model.settings.classifier.validationPercent = 0
         #expect(model.classifierPlan.trainingCount == 3)
         #expect(model.classifierPlan.validationCount == 0)

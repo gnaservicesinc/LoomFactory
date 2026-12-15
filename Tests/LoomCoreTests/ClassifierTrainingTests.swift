@@ -46,26 +46,91 @@ final class ClassifierTrainingTests: XCTestCase {
         XCTAssertNotNil(settings.validationIssue)
     }
 
-    func testTrainBothNetworksRestoreChoiceCategorizeAndPackage() async throws {
+    func testRetiredSettingsKeepRunHistoryButNewTrainingAlwaysUsesTextureCNN() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        var preferences = ProjectSettings()
+        preferences.classifier = fixture.settings
+        let json = try JSONEncoder().encode(preferences)
+        let legacyJSON = String(decoding: json, as: UTF8.self)
+            .replacingOccurrences(of: ClassifierNetwork.textureCNN.rawValue, with: "loom-factory-vision-mlp-v1")
+        let restored = try JSONDecoder().decode(ProjectSettings.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(restored.classifier, fixture.settings)
+        let nested = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(legacyJSON.utf8)) as? [String: Any])
+        let settings = try JSONDecoder().decode(ClassifierSettings.self, from:
+            JSONSerialization.data(withJSONObject: try XCTUnwrap(nested["classifierSettings"])))
+        XCTAssertEqual(settings.network, .legacy)
+        let run = try await fixture.project.trainClassifier(settings: settings) { _ in }
+        XCTAssertEqual(run.architecture, ClassifierNetwork.textureCNN.rawValue)
+        XCTAssertEqual(run.classifierReport?.settings, fixture.settings)
+        XCTAssertEqual(settings.network, .legacy)
+    }
+
+    func testPrefetchPreservesSeededCropPixelsOrderAndShortLastBatch() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let file = try fixture.add(folder: "Pattern", category: "Brick", red: true, pattern: true)
+        let sample = ClassifierSample(folder: file.deletingLastPathComponent(), file: file, imageID: "1",
+                                      category: "Brick", categoryID: "brick", width: 64, height: 64)
+        let examples = (0..<65).map { ClassifierExample(sample: sample, label: $0, view: $0 % 4) }
+        let views = ClassifierViews(size: 64)
+        var actual = FactoryRandom(seed: 42), reference = FactoryRandom(seed: 42)
+        let full = try classifierTensor(file, width: 64, height: 64)
+        let large = try classifierTensor(file, width: 128, height: 128)
+        var orientations = Set<Int>(), seen = 0
+        try views.forEachBatch(examples, batchSize: 3, transform: true, random: &actual,
+                               cancellation: NativeCancellation()) { batch, inputs in
+            XCTAssertEqual(batch.startIndex, seen)
+            XCTAssertEqual(inputs.count, batch.count * 3 * 64 * 64)
+            var expected = [Float]()
+            expected.reserveCapacity(inputs.count)
+            for example in batch {
+                let crop = example.view > 0
+                let side = crop ? 128 : 64
+                let x = crop ? Int.random(in: 0...64, using: &reference) : 0
+                let y = crop ? Int.random(in: 0...64, using: &reference) : 0
+                let orientation = Int.random(in: 0..<8, using: &reference)
+                orientations.insert(orientation)
+                (crop ? large : full).withUnsafeBufferPointer(ofType: Float.self) { pixels in
+                    for channel in 0..<3 {
+                        for row in 0..<64 {
+                            for column in 0..<64 {
+                                let u = orientation & 1 == 0 ? column : 63 - column
+                                let v = orientation & 2 == 0 ? row : 63 - row
+                                let sx = x + (orientation & 4 == 0 ? u : v)
+                                let sy = y + (orientation & 4 == 0 ? v : u)
+                                expected.append(pixels[(channel * side + sy) * side + sx])
+                            }
+                        }
+                    }
+                }
+            }
+            XCTAssertTrue(inputs == expected)
+            seen += batch.count
+        }
+        XCTAssertEqual(orientations.count, 8)
+        XCTAssertEqual(seen, examples.count)
+        XCTAssertEqual(actual.state, reference.state)
+    }
+
+    func testTrainTextureCNNRestoreChoiceCategorizeAndPackage() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
         let project = fixture.project
         let data = try Data(contentsOf: fixture.first)
         var settings = fixture.settings
-        settings.network = .visionMLP
         var preferences = ProjectSettings()
         preferences.classifier = settings
         try await project.updateSettings(preferences)
         let trained = try await project.trainClassifier(settings: settings) { _ in }
         let report = try XCTUnwrap(trained.classifierReport)
-        XCTAssertEqual(trained.architecture, ClassifierNetwork.visionMLP.rawValue)
+        XCTAssertEqual(trained.architecture, ClassifierNetwork.textureCNN.rawValue)
         XCTAssertNotNil(report.validationAccuracy)
         XCTAssertEqual(report.categories.map(\.validation), [1, 1])
         XCTAssertTrue((1...settings.epochs).contains(report.savedEpoch))
         let weights = try NativeWeights.read(from: trained.directory.appendingPathComponent("weights.safetensors"))
-        XCTAssertEqual(weights["hidden.weight"]?.shape, [64, 768, 1, 1])
+        XCTAssertEqual(weights["stage0.weight"]?.shape, [8, 3, 3, 3])
         try await project.selectClassifierVersion(runID: trained.id)
-        settings.network = .textureCNN
         settings.validationPercent = 0
         let second = try await project.trainClassifier(settings: settings) { _ in }
         XCTAssertNil(second.classifierReport?.validationAccuracy)
@@ -105,7 +170,7 @@ final class ClassifierTrainingTests: XCTestCase {
         let classifier = try XCTUnwrap(manifest["classifier"] as? [String: Any])
         XCTAssertEqual(classifier["architecture"] as? String, trained.architecture)
         XCTAssertEqual(classifier["inputType"] as? String, "image")
-        XCTAssertEqual(classifier["inputWidth"] as? Int, 360)
+        XCTAssertEqual(classifier["inputWidth"] as? Int, settings.imageSize)
         let packaged = destination.appendingPathComponent(try XCTUnwrap(classifier["weightsPath"] as? String))
         XCTAssertEqual(try NativeWeights.read(from: packaged), weights)
         if let folder = ProcessInfo.processInfo.environment["LOOM_FACTORY_CLASSIFIER_TEST_OUTPUT"] {
@@ -156,7 +221,6 @@ final class ClassifierTrainingTests: XCTestCase {
         var first: URL { root.appendingPathComponent("Brick-0/color_diff.png") }
         var settings: ClassifierSettings {
             var value = ClassifierSettings()
-            value.network = .textureCNN
             value.epochs = 2
             value.batchSize = 4
             value.width = 8
@@ -178,7 +242,7 @@ final class ClassifierTrainingTests: XCTestCase {
             }
         }
 
-        func add(folder: String, category: String?, red: Bool, depth: Bool = false) throws -> URL {
+        func add(folder: String, category: String?, red: Bool, depth: Bool = false, pattern: Bool = false) throws -> URL {
             let file = root.appendingPathComponent(folder + (depth ? "/color_disp.png" : "/color_diff.png"))
             try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
             let context = try XCTUnwrap(CGContext(data: nil, width: 64, height: 64, bitsPerComponent: 8, bytesPerRow: 256,
@@ -186,6 +250,12 @@ final class ClassifierTrainingTests: XCTestCase {
             context.setFillColor(red: red ? 1 : 0, green: 0.1, blue: red ? 0 : 1, alpha: 1)
             if depth { context.setFillColor(red: 0.5, green: 0.5, blue: 0.5, alpha: 1) }
             context.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+            if pattern {
+                for i in 0..<64 {
+                    context.setFillColor(red: CGFloat(i) / 64, green: CGFloat(63 - i) / 64, blue: 0.5, alpha: 1)
+                    context.fill(CGRect(x: i, y: 0, width: 1, height: i + 1))
+                }
+            }
             let output = try XCTUnwrap(CGImageDestinationCreateWithURL(file as CFURL, UTType.png.identifier as CFString, 1, nil))
             CGImageDestinationAddImage(output, try XCTUnwrap(context.makeImage()), nil)
             XCTAssertTrue(CGImageDestinationFinalize(output))

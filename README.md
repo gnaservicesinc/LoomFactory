@@ -19,7 +19,7 @@ Filename recognition comes before the bundled native map-type classifier. Bump a
 1. Categorize each material folder once using one diffuse image. Inspect and correct dataset or map types when needed; manual review is optional. Resuming reuses a folder's consistent existing category for its remaining untagged images. Existing tags and reviewed images are preserved; folders with conflicting categories are listed for correction.
 2. Train the depth, roughness or normal models needed for each dataset. Training preserves native map precision and uses aligned crops. Choose the training dimensions, image order and crop augmentation; **Exaggerate features** adjusts depth targets without editing the originals.
 
-3. Open **Classifier** and choose **Vision + MLP** or **Texture CNN**. Verify the training and validation counts, adjust the run settings and click **Train Classifier**. Compare saved versions by their validation results and choose the active model. [Classifier training](Docs/Classifier.md) explains the controls and optional dataset export.
+3. Open **Classifier** to train **Texture CNN**. Verify the training and validation counts, adjust the run settings and click **Train Classifier**. Compare saved versions by their validation results and choose the active model. [Classifier training](Docs/Classifier.md) explains the controls and optional dataset export.
 4. Export one `.textureloom` package containing the classifier, category models, trainable weights, identities and checksums. The package contains no source images.
 5. Include the package when building Texture Studio. The installed app's base model is fixed by that build. Loom Workshop trains compatible LoRAs for it.
 
