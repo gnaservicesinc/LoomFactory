@@ -200,6 +200,15 @@ struct ModelTestView: View {
                                 .accessibilityIdentifier("modelTest.useCheckpoint")
                         }
                     }
+                    if model.selectedTestVersion?.settings?.modelArchitecture == TrainingNetwork.compactNAFV2.rawValue {
+                        HStack {
+                            Button("Create v2.1 Copy") { model.createCompactV21Copy() }
+                                .disabled(model.busy || model.effectiveTestWeightSource == nil)
+                                .accessibilityIdentifier("modelTest.createCompactV21Copy")
+                            Text("Reduce repeating stripes by sharing the upsampling weights. The original stays unchanged.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
                     Text("Run Model tests the selected weights. Run This Run's Checkpoints shows one training history. Compare Two Runs compares different saved models on the same input crop.")
                         .font(.caption).foregroundStyle(.secondary)
                 }

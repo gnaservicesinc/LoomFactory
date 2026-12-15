@@ -137,14 +137,76 @@ final class NativeCompactV2Tests: XCTestCase {
         }
     }
 
+    func testSharedDecoderMatchesICNRAndMergesAllFourWeightsAndBiases() throws {
+        let legacy = try NativeArchitecture(mapKind: "normal", width: 8, blocks: 1,
+                                            identifier: NativeArchitecture.compactV2Identifier)
+        var weights = NativeCompactNetwork.initialWeights(architecture: legacy, seed: 19)
+        let converted = try legacy.sharingCompactUpsampling(weights)
+        let shared = converted.architecture
+        XCTAssertEqual(shared.identifier, NativeArchitecture.compactV2SharedIdentifier)
+        XCTAssertEqual(shared.descriptor["upsampling"] as? String, "nearest-2x-exact-repeat")
+        XCTAssertEqual(converted.weights, NativeCompactNetwork.initialWeights(architecture: shared, seed: 19))
+        XCTAssertThrowsError(try shared.sharingCompactUpsampling(converted.weights))
+        for level in 0..<3 {
+            let channels = 8 << level
+            XCTAssertEqual(shared.parameterShapes["up.\(level).weight"], [channels, channels * 2, 1, 1])
+            for slot in 0..<4 {
+                weights["up.\(level).weight"]!.values[(4 + slot) * channels * 2 + 3] = Float(slot)
+                weights["up.\(level).bias"]!.values[4 + slot] = Float(slot + 1)
+            }
+        }
+        let merged = try legacy.sharingCompactUpsampling(weights).weights
+        for level in 0..<3 {
+            XCTAssertEqual(merged["up.\(level).weight"]?.values[(16 << level) + 3], 1.5)
+            XCTAssertEqual(merged["up.\(level).bias"]?.values[1], 2.5)
+        }
+        XCTAssertEqual(merged["output.weight"], weights["output.weight"])
+    }
+
+    func testFlatInputsStayFlatAfterUpdatesOnDirectionalTargets() throws {
+        try available()
+        let width = 48, height = 40, plane = width * height
+        let flat = [Float](repeating: 0.4, count: 3 * plane)
+        let striped = (0..<(3 * plane)).map { Float($0 % 8) / 7 }
+        for identifier in [NativeArchitecture.compactV2Identifier, NativeArchitecture.compactV2SharedIdentifier] {
+            let architecture = try NativeArchitecture(mapKind: "normal", width: 8, blocks: 1, identifier: identifier)
+            let session = try NativeTrainingSession(architecture: architecture,
+                options: NativeTrainingOptions(scalarLoss: .linearDetailV1), seed: 7)
+            for _ in 0..<3 {
+                _ = try session.trainStep(input: flat, target: striped, batchSize: 1, height: height, width: width, learningRate: 0.0005)
+            }
+            let saved = try session.weights()
+            let reopened = try NativeTrainingSession(architecture: architecture,
+                options: NativeTrainingOptions(scalarLoss: .linearDetailV1), seed: 7, weights: saved)
+            let output = try reopened.predict(input: flat, batchSize: 1, height: height, width: width)
+            let spread = (0..<3).map { channel -> Float in
+                let values = output[channel * plane..<(channel + 1) * plane]
+                return values.max()! - values.min()!
+            }.max()!
+            if identifier == NativeArchitecture.compactV2Identifier {
+                XCTAssertGreaterThan(spread, 1e-4, "The control must reproduce phase drift")
+            } else {
+                XCTAssertLessThan(spread, 1e-5, "Training must not produce position-dependent values on a constant field")
+            }
+        }
+    }
+
     func testV2LoRAFusionAndCoreMLCPUParityForAllMapKinds() throws {
+        try checkExportAndFusion(identifier: NativeArchitecture.compactV2Identifier)
+    }
+
+    func testSharedDecoderLoRAFusionAndCoreMLCPUParityForAllMapKinds() throws {
+        try checkExportAndFusion(identifier: NativeArchitecture.compactV2SharedIdentifier)
+    }
+
+    private func checkExportAndFusion(identifier: String) throws {
         try available()
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("compact-v2-coreml-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
         for kind in ["depth", "roughness", "normal"] {
             let architecture = try NativeArchitecture(mapKind: kind, width: 16, blocks: 1,
-                                                      identifier: NativeArchitecture.compactV2Identifier)
+                                                      identifier: identifier)
             let options = try NativeTrainingOptions(weightDecay: 0, gradientClipNorm: 0, gradientClipPolicy: "off", scalarLoss: .sharpDetailV2)
             let session = try NativeTrainingSession(architecture: architecture, options: options, seed: 11)
             let w = 64, h = 64

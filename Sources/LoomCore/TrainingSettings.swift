@@ -7,9 +7,11 @@ public enum TrainingNetwork: String, Codable, CaseIterable, Sendable, Identifiab
     case residual = "loom-factory-material-residual-v1"
     case residualV2 = "loom-factory-material-residual-v2"
     case compactNAF = "loom-factory-material-compact-naf-v1"
+    case compactNAFV2Shared = "loom-factory-material-compact-naf-v2.1"
     case compactNAFV2 = "loom-factory-material-compact-naf-v2"
     public var id: String { rawValue }
-    public var isCompact: Bool { self == .compactNAF || self == .compactNAFV2 }
+    public var isCompactV2: Bool { self == .compactNAFV2 || self == .compactNAFV2Shared }
+    public var isCompact: Bool { self == .compactNAF || isCompactV2 }
     public func defaultObjective(for map: MapRole) -> NativeScalarLoss {
         if isCompact { return .linearDetailV1 }
         return map == .roughness ? .logitCrossEntropyV2 : .absoluteV1
@@ -21,7 +23,8 @@ public enum TrainingNetwork: String, Codable, CaseIterable, Sendable, Identifiab
         case .residual: "Original residual"
         case .residualV2: "Residual v2"
         case .compactNAF: "Compact NAF (comparison)"
-        case .compactNAFV2: "Compact NAF v2 (sharp detail)"
+        case .compactNAFV2Shared: "Compact NAF v2.1 (shared upsampling)"
+        case .compactNAFV2: "Compact NAF v2 (legacy)"
         }
     }
     public var blocks: Int { isCompact ? 1 : 4 }
@@ -32,7 +35,8 @@ public enum TrainingNetwork: String, Codable, CaseIterable, Sendable, Identifiab
         case .residual: "Runs every layer at native resolution. Its ReLU branches can become inactive in long training runs."
         case .residualV2: "Native-resolution residual layers with a nonzero negative activation gradient. Starts new weights; saved original models retain their original behavior."
         case .compactNAF: "Earlier fast design with reflection padding, full-resolution skips and a linear output. Compare whole-material detail before choosing it."
-        case .compactNAFV2: "Sharp-detail multi-scale design with dilated context, local spatial attention, PixelShuffle upsampling and exact context-tiled inference. Keeps linear Float32 output."
+        case .compactNAFV2Shared: "Keeps v2’s local attention and detail skips. Shared upsampling prevents repeating stripes on flat surfaces."
+        case .compactNAFV2: "Original PixelShuffle decoder. It can produce repeating stripes. Choose v2.1 for new runs."
         }
     }
 }
@@ -144,7 +148,7 @@ public struct TrainingSettings: Codable, Sendable, Equatable {
     public var validationCropsPerImage: Int
 
     public var isCompactArchitecture: Bool {
-        modelArchitecture == NativeArchitecture.compactIdentifier || modelArchitecture == NativeArchitecture.compactV2Identifier
+        TrainingNetwork(rawValue: modelArchitecture)?.isCompact == true
     }
 
     public init(imageSize: Int = 1024, sourceResolutionLevels: Int = 1, epochs: Int = 10, batchSize: Int = 1,
@@ -176,7 +180,7 @@ public struct TrainingSettings: Codable, Sendable, Equatable {
         self.requestedSeed = nil
         self.cacheImagesInMemory = cacheImagesInMemory; self.imageCacheLimitMB = imageCacheLimitMB
         self.modelArchitecture = modelArchitecture
-        if (modelArchitecture == NativeArchitecture.compactIdentifier || modelArchitecture == NativeArchitecture.compactV2Identifier)
+        if TrainingNetwork(rawValue: modelArchitecture)?.isCompact == true
             && scalarLoss == .logitCrossEntropyV2 {
             self.scalarLoss = .linearDetailV1
         } else {

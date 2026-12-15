@@ -37,7 +37,7 @@ final class TrainingAuditAndFeaturesTests: XCTestCase {
         let aSettings = TrainingSettings(imageSize: 64, epochs: 1, shuffleEachEpoch: false, seed: 11,
             modelWidth: 8, modelBlocks: 1, validationFraction: 0, modelArchitecture: NativeArchitecture.compactV2Identifier)
         let bSettings = TrainingSettings(imageSize: 64, epochs: 1, shuffleEachEpoch: false, seed: 29,
-            modelWidth: 8, modelBlocks: 1, validationFraction: 0, modelArchitecture: NativeArchitecture.compactV2Identifier)
+            modelWidth: 8, modelBlocks: 1, validationFraction: 0, modelArchitecture: NativeArchitecture.compactV2SharedIdentifier)
         let a = try await project.trainMap(datasetID: datasetID, map: .depth, settings: aSettings, progress: { _ in })
         let b = try await project.trainMap(datasetID: datasetID, map: .depth, settings: bSettings, progress: { _ in })
         let pairs = try await project.comparePairOptions(datasetID: datasetID, map: .depth, artifactIDs: [a.id, b.id])
@@ -46,6 +46,49 @@ final class TrainingAuditAndFeaturesTests: XCTestCase {
         XCTAssertTrue(comparison.firstMAE.isFinite)
         XCTAssertTrue(comparison.secondMAE.isFinite)
         XCTAssertTrue(FileManager.default.fileExists(atPath: comparison.firstOutputURL.path))
+    }
+
+    func testCompactV21CheckpointCopyUsesSelectedRevisionAndCanContinueTraining() async throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("No Metal GPU") }
+        let root = try makeMaterialDataset(resolutions: [64], includeValidation: false)
+        defer { try? FileManager.default.removeItem(at: root); NativeImages.clearDecodedPixelCache() }
+        let project = try LoomProject(sourceFolder: root)
+        let datasetID = ImageMetadataStore.categoryID("Bricks")
+        var settings = TrainingSettings(imageSize: 64, epochs: 2, seed: 11, modelWidth: 8, modelBlocks: 1,
+            validationFraction: 0, checkpointEveryEpochs: 1, modelArchitecture: NativeArchitecture.compactV2Identifier)
+        let parent = try await project.trainMap(datasetID: datasetID, map: .depth, settings: settings, progress: { _ in })
+        try await project.selectModelVersion(runID: parent.id, datasetID: datasetID, map: .depth)
+        let versions = try await project.modelVersions()
+        let checkpoint = try XCTUnwrap(versions.first?.checkpointVersions.first { $0.epochsCompleted == 1 })
+        let revision = try XCTUnwrap(checkpoint.revisionID)
+        let original = try TrainingRunFiles.descriptor(at: parent.directory, source: .checkpoint, checkpointID: revision)
+        let path = parent.directory.appendingPathComponent(try XCTUnwrap(original["weights_path"] as? String))
+        let before = try Data(contentsOf: path)
+        let copy = try await project.createCompactV21Copy(runID: parent.id, datasetID: datasetID, map: .depth,
+                                                         source: .checkpoint, checkpointID: revision)
+        XCTAssertEqual(try Data(contentsOf: path), before)
+        let active = try await project.selectedModelArtifact(datasetID: datasetID, map: .depth)
+        XCTAssertEqual(active?.id, parent.id)
+        XCTAssertEqual(copy.architecture, NativeArchitecture.compactV2SharedIdentifier)
+        XCTAssertNil(copy.loss)
+        let saved = try TrainingRunFiles.descriptor(at: copy.directory, source: .model)
+        XCTAssertEqual(saved["parent_checkpoint_id"] as? String, revision)
+        XCTAssertNil(saved["checkpoint_id"])
+        let updated = try await project.modelVersions()
+        let version = try XCTUnwrap(updated.first { $0.id == copy.id })
+        XCTAssertEqual(version.lineage?.weightsSHA256, original["weights_sha256"] as? String)
+        XCTAssertEqual(version.exportedEpochsCompleted, 1)
+        XCTAssertFalse(version.isApproved)
+        XCTAssertNil(version.checkpoint)
+        settings = try XCTUnwrap(version.settings)
+        settings.epochs = 1
+        let continued = try await project.trainMap(datasetID: datasetID, map: .depth, settings: settings,
+            start: .model(runID: copy.id), progress: { _ in })
+        XCTAssertEqual(continued.architecture, copy.architecture)
+        do {
+            _ = try await project.createCompactV21Copy(runID: copy.id, datasetID: datasetID, map: .depth, source: .model)
+            XCTFail("A shared decoder cannot be converted twice")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("Compact NAF v2")) }
     }
 
     func testFixedSeedContinuationAdvancesCropEpochOffset() async throws {
@@ -153,9 +196,17 @@ final class TrainingAuditAndFeaturesTests: XCTestCase {
     }
 
     func testContextTiledCompactV2MatchesWholeFieldExactlyInInterior() throws {
+        try checkContextTiles(identifier: NativeArchitecture.compactV2Identifier)
+    }
+
+    func testContextTiledSharedDecoderMatchesWholeFieldInInterior() throws {
+        try checkContextTiles(identifier: NativeArchitecture.compactV2SharedIdentifier)
+    }
+
+    private func checkContextTiles(identifier: String) throws {
         guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("No Metal GPU") }
         let architecture = try NativeArchitecture(mapKind: "depth", width: 8, blocks: 1,
-                                                  identifier: NativeArchitecture.compactV2Identifier)
+                                                  identifier: identifier)
         let session = try NativeTrainingSession(architecture: architecture,
             options: NativeTrainingOptions(scalarLoss: .sharpDetailV2), seed: 13)
         let w = 384, h = 384, plane = w * h

@@ -273,17 +273,19 @@ final class CompactModelContractTests: XCTestCase {
         let input = folder.appendingPathComponent("input.png")
         try ModelTestImage.writePNG([Float](repeating: 0.3, count: 47 * 2100 * 3), channels: 3, width: 47, height: 2100, to: input)
         let weights = folder.appendingPathComponent("weights.safetensors"); try Data([1]).write(to: weights)
-        let model = try ModelTestSelection(runID: "compact-v2", source: .model, datasetID: "bricks", map: .depth,
-            architecture: NativeArchitecture(mapKind: "depth", width: 8, blocks: 1, identifier: NativeArchitecture.compactV2Identifier),
-            imageSize: 512, weightsURL: weights, weightsSHA256: TrainingRunFiles.sha256(weights))
-        for mode in ModelTestBoundaryHandling.allCases {
-            let result = try ModelTestWorker.run(model: model, inputURL: input, output: folder.appendingPathComponent(mode.rawValue),
-                cancellation: NativeCancellation(), progress: { _ in }, boundaryHandling: mode) { pixels, h, w in
-                    XCTAssertTrue(model.architecture.supportsGrid(height: h, width: w))
-                    return Array(pixels.prefix(h * w))
-                }
-            XCTAssertEqual(result.width, mode == .context ? 47 : 40)
-            XCTAssertEqual(result.height, 2048)
+        for identifier in [NativeArchitecture.compactV2Identifier, NativeArchitecture.compactV2SharedIdentifier] {
+            let model = try ModelTestSelection(runID: identifier, source: .model, datasetID: "bricks", map: .depth,
+                architecture: NativeArchitecture(mapKind: "depth", width: 8, blocks: 1, identifier: identifier),
+                imageSize: 512, weightsURL: weights, weightsSHA256: TrainingRunFiles.sha256(weights))
+            for mode in ModelTestBoundaryHandling.allCases {
+                let result = try ModelTestWorker.run(model: model, inputURL: input, output: folder.appendingPathComponent(identifier + mode.rawValue),
+                    cancellation: NativeCancellation(), progress: { _ in }, boundaryHandling: mode) { pixels, h, w in
+                        XCTAssertTrue(model.architecture.supportsGrid(height: h, width: w))
+                        return Array(pixels.prefix(h * w))
+                    }
+                XCTAssertEqual(result.width, mode == .context ? 47 : 40)
+                XCTAssertEqual(result.height, 2048)
+            }
         }
     }
 

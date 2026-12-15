@@ -730,6 +730,20 @@ final class FactoryModel {
         }
     }
 
+    func createCompactV21Copy() {
+        guard let version = selectedTestVersion,
+              version.settings?.modelArchitecture == TrainingNetwork.compactNAFV2.rawValue,
+              let source = effectiveTestWeightSource else { return }
+        let checkpoint = source == .checkpoint ? testCheckpointID : nil
+        let current = generation
+        perform("Creating Compact NAF v2.1 copy") { [weak self] project in
+            let artifact = try await project.createCompactV21Copy(runID: version.id, datasetID: version.datasetID,
+                map: version.map, source: source, checkpointID: checkpoint)
+            guard let self, self.generation == current else { return }
+            self.completedMapRunID = artifact.id
+        }
+    }
+
     func useCheckpointAsModel(_ version: ModelVersion, checkpointID: String? = nil) {
         guard !version.checkpointVersions.isEmpty else { return }
         let current = generation

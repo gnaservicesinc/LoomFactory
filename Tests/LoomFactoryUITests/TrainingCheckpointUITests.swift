@@ -196,6 +196,41 @@ struct TrainingCheckpointUITests {
         #expect(try Data(contentsOf: source.url) == original)
     }
 
+    @Test @MainActor
+    func compactV21CopySelectsAndTestsNewModelWithoutChangingOriginal() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("compact-copy-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try createPair(root)
+        let model = FactoryModel(rememberSourceFolder: false)
+        model.openFolder(root)
+        try await waitUntil { !model.busy }
+        model.selectedDatasetID = try #require(model.snapshot?.datasets.first?.id)
+        model.selectedMap = .depth
+        model.setTrainingStartMode(.fresh)
+        model.settings.training = .init(imageSize: 64, epochs: 1, modelWidth: 8, modelBlocks: 1, validationFraction: 0,
+                                        modelArchitecture: NativeArchitecture.compactV2Identifier)
+        model.trainMap()
+        await model.waitForTrainingToFinish()
+        let parent = try #require(model.selectedTestVersion)
+        model.showModelTesting(parent)
+        model.testWeightSource = .model
+        let input = try #require(model.testDiffuseImages.first?.url)
+        model.setModelTestInput(input)
+        let original = parent.directory.appendingPathComponent("model.safetensors")
+        let before = try Data(contentsOf: original)
+        model.createCompactV21Copy()
+        try await waitUntil { !model.busy }
+        #expect(model.errorMessage == nil)
+        #expect(try Data(contentsOf: original) == before)
+        let copy = try #require(model.selectedTestVersion)
+        #expect(copy.id != parent.id && copy.settings?.modelArchitecture == NativeArchitecture.compactV2SharedIdentifier)
+        #expect(copy.lineage?.parentRunID == parent.id && copy.lineage?.source == .model)
+        #expect(model.effectiveTestWeightSource == .model && model.testInputURL == input)
+        model.testModel()
+        try await waitUntil { !model.isTesting }
+        #expect(model.errorMessage == nil && model.modelTestResult?.runID == copy.id)
+    }
+
     @MainActor private func waitUntil(_ ready: () -> Bool) async throws {
         for _ in 0..<6000 {
             if ready() { return }

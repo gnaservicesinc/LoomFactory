@@ -128,21 +128,29 @@ from whole-material learned quality. Core ML export and Workshop validate the
 same versioned graph. New source projects retain existing defaults; an explicit
 saved architecture/objective is never silently migrated when starting fresh.
 
-`loom-factory-material-compact-naf-v2` is an independent sharp-detail U-Net
-constructor retaining raw Float32 NCHW input `[0,1]` and raw linear Float32
-output (no sigmoid clamping or normal renormalization). It uses 10 NAF blocks
-across 7 stages (`[1, 1, 1, 4, 1, 1, 1]` with middle dilations `[1, 2, 2, 1]`),
-5×5 reflect-padded local spatial context attention (`LSCA`) at scales 2 and 3
-only (removing global spatial mean coupling), 2× `PixelShuffle` sub-pixel
-upsampling with ICNR convolution initialization on `up.{0,1,2}.weight`, and a
-scaled full-resolution input stem residual skip (`stem_scale = 0.1`). Mandatory
-descriptor keys include `stage_blocks`, `middle_blocks`, `middle_dilations`,
-`local_attention_kernels`, `stem_skip`, `context_halo` (`144`), and
-`upsampling: pixel-shuffle-2x-v1`. Because receptive field support is strictly
-local (`radius = 144` px, downsample phase `8` px), large (2K–16K) and
-non-multiple-of-8 test images use exact reflect-padded context tiling
-(`halo: 144, phase: 8`) in `ModelTestWorker`, while <= 1024 multiples of 8 can
-execute whole-field. Its default objective `sharp-detail-v2` combines raw L1,
-normalized weighted multi-scale axis L1 (`[1, 2, 4, 8, 16, 32]`, weight `3.0`),
-diagonal L1 (`[1, 2, 4]`, weight `1.5`), and OpenGL normal angular alignment
-(`0.5`) without L2 blurring.
+Compact NAF v2 and v2.1 accept raw Float32 NCHW input in [0,1] and return
+linear Float32 predictions without clamping or normal renormalization. Both use
+ten NAF blocks across seven stages (`[1, 1, 1, 4, 1, 1, 1]`), middle dilations
+`[1, 2, 2, 1]`, local 5×5 reflect-padded attention at scales 2 and 3, and a
+full-resolution stem skip initialized with `stem_scale = 0`. Both support
+`linear-detail-v1` (default) and `sharp-detail-v2`. The context halo is 144
+pixels with an eight-pixel grid.
+
+- `loom-factory-material-compact-naf-v2` records `pixel-shuffle-2x-v1`. ICNR
+  initialization repeats each projection four times. During training the four
+  filters and biases can diverge, producing a fixed pattern every two, four
+  or eight pixels even on a constant input.
+- `loom-factory-material-compact-naf-v2.1` records `nearest-2x-exact-repeat`.
+  At all three stages the projection has C output channels for 2C input
+  channels. Each result is repeated over a 2×2 block before adding the matching
+  encoder skip. This makes a constant input stay spatially constant throughout
+  the decoder for any trained weights. The full-resolution skips still carry
+  image detail.
+
+Factory can create a separate v2.1 candidate by taking the arithmetic mean of
+each group of four consecutive v2 projection rows and biases in PixelShuffle
+order. All other parameters are copied exactly. This preserves each projected
+block's mean for a given input feature vector. Later nonlinear layers can change
+the final predictions. The conversion records the source hash and run, carries
+no optimizer state, and requires its own quality review. Use the original
+constructor for exact checkpoint replay and keep adapters tied to their base.

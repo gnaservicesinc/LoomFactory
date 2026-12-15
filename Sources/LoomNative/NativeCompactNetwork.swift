@@ -91,9 +91,9 @@ enum NativeCompactNetwork {
     }
 
     /// Compact NAF v2: 10 NAF blocks (4 dilated middle blocks), local 5x5
-    /// spatial context attention at scales 2-3, 2x PixelShuffle upsampling,
-    /// and a scaled full-resolution high-frequency stem skip.
-    static func v2ParameterShapes(width: Int, outputChannels: Int) -> [String: [Int]] {
+    /// spatial context attention at scales 2-3 and a scaled stem skip.
+    /// v2.1 shares a single projection across each 2x2 output neighborhood.
+    static func v2ParameterShapes(width: Int, outputChannels: Int, sharedUpsampling: Bool) -> [String: [Int]] {
         var shapes: [String: [Int]] = [:]
         func convolution(_ name: String, _ incoming: Int, _ outgoing: Int, kernel: Int = 1, groups: Int = 1) {
             shapes[name + ".weight"] = [outgoing, incoming / groups, kernel, kernel]
@@ -121,7 +121,7 @@ enum NativeCompactNetwork {
             let channels = width << level
             block("encoder.\(level)", channels)
             convolution("down.\(level)", channels, channels * 2, kernel: 2)
-            convolution("up.\(level)", channels * 2, channels * 4)
+            convolution("up.\(level)", channels * 2, sharedUpsampling ? channels : channels * 4)
             block("decoder.\(level)", channels)
         }
         for index in 0..<4 {
@@ -145,7 +145,7 @@ enum NativeCompactNetwork {
 
     static func initialValues(name: String, shape: [Int], random: inout NativeRandom, architecture: NativeArchitecture) -> [Float] {
         if architecture.isCompactV2 {
-            return initialValuesV2(name: name, shape: shape, random: &random)
+            return initialValuesV2(name: name, shape: shape, random: &random, sharedUpsampling: architecture.usesSharedUpsampling)
         }
         return initialValues(name: name, shape: shape, random: &random, photo: architecture.isPhoto)
     }
@@ -169,7 +169,7 @@ enum NativeCompactNetwork {
     /// Compact v2 initialization: ICNR repeats base Xavier kernels across the
     /// 4 contiguous sub-pixel slots of `up.{0,1,2}.weight` (preventing step-0
     /// checkerboard), and LSCA `attention.bias = 1` keeps identity gating at step 0.
-    static func initialValuesV2(name: String, shape: [Int], random: inout NativeRandom) -> [Float] {
+    static func initialValuesV2(name: String, shape: [Int], random: inout NativeRandom, sharedUpsampling: Bool) -> [Float] {
         let count = shape.reduce(1, *)
         if name.contains(".norm"), name.hasSuffix(".weight") { return Array(repeating: 1, count: count) }
         if name == "stem_scale" { return Array(repeating: 0, count: count) }
@@ -177,7 +177,7 @@ enum NativeCompactNetwork {
         if name.hasSuffix(".attention.bias") { return Array(repeating: 1, count: count) }
         if name == "output.bias" { return count == 3 ? [0.5, 0.5, 1] : [0.5] }
         if name.hasSuffix(".bias") { return Array(repeating: 0, count: count) }
-        if name.hasPrefix("up."), name.hasSuffix(".weight") {
+        if !sharedUpsampling, name.hasPrefix("up."), name.hasSuffix(".weight") {
             let subpixelFactor = 4
             let baseOut = shape[0] / subpixelFactor
             let rowCount = shape[1] * shape[2] * shape[3]
@@ -203,6 +203,41 @@ enum NativeCompactNetwork {
             let unit = Float(random.next() >> 40) / Float(1 << 24)
             return (unit * 2 - 1) * limit
         }
+    }
+}
+
+extension NativeArchitecture {
+    /// Convert an existing v2 model without changing the source weights. PixelShuffle
+    /// uses four consecutive rows per output channel. Their mean is the least-squares
+    /// shared projection, including the bias, for each coarse feature vector.
+    package func sharingCompactUpsampling(_ weights: [String: NativeTensor]) throws
+        -> (architecture: NativeArchitecture, weights: [String: NativeTensor]) {
+        guard identifier == Self.compactV2Identifier, weights.mapValues(\.shape) == parameterShapes else {
+            throw NativeIOError.invalid("Choose original Compact NAF v2 weights for conversion.")
+        }
+        let shared = try NativeArchitecture(mapKind: mapKind, width: width, blocks: blocks,
+                                            identifier: Self.compactV2SharedIdentifier)
+        let shapes = shared.parameterShapes
+        var result = weights
+        for level in 0..<3 {
+            for field in ["weight", "bias"] {
+                let name = "up.\(level).\(field)"
+                let shape = shapes[name]!
+                let stride = field == "bias" ? 1 : shape[1]
+                let old = weights[name]!.values
+                let count = shape.reduce(1, *)
+                guard old.count == 4 * count else { throw NativeIOError.invalid("Invalid weight count for \(name).") }
+                var values = [Float](repeating: 0, count: count)
+                for index in values.indices {
+                    let base = (index / stride) * 4 * stride + (index % stride)
+                    let sum = Double(old[base]) + Double(old[base + stride])
+                            + Double(old[base + 2 * stride]) + Double(old[base + 3 * stride])
+                    values[index] = Float(sum / 4)
+                }
+                result[name] = NativeTensor(shape: shape, values: values)
+            }
+        }
+        return (shared, result)
     }
 }
 
@@ -349,8 +384,12 @@ extension MPSGraph {
                 value = block(value, "middle.\(index)", attentionMode: 2)
             }
             for level in (0..<3).reversed() {
-                let outChannels = architecture.width << level
-                let upsampled = pixelShuffle2x(conv(value, "up.\(level)"), outChannels: outChannels)
+                // ICNR ties the four shuffle slots only at initialization. In
+                // v2.1 no slot can learn a separate gain or offset after training.
+                let projected = conv(value, "up.\(level)")
+                let upsampled = architecture.usesSharedUpsampling
+                    ? nearestRepeat(projected)
+                    : pixelShuffle2x(projected, outChannels: architecture.width << level)
                 value = addition(upsampled, skips[level], name: nil)
                 let name = "decoder.\(level)"
                 value = block(value, name, attentionMode: NativeCompactNetwork.v2UsesLSCA(name) ? 2 : 0)

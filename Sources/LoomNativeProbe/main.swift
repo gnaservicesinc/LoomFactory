@@ -189,7 +189,7 @@ private func run() throws {
     let seed = try args.integer("seed", 42, range: 0...Int(Int32.max))
     let map = args.values["map"] ?? "depth"
     let defaultLoss: String = switch args.values["architecture"] {
-    case NativeArchitecture.compactIdentifier, NativeArchitecture.compactV2Identifier: NativeScalarLoss.linearDetailV1.rawValue
+    case NativeArchitecture.compactIdentifier, NativeArchitecture.compactV2Identifier, NativeArchitecture.compactV2SharedIdentifier: NativeScalarLoss.linearDetailV1.rawValue
     default: NativeScalarLoss.absoluteV1.rawValue
     }
     guard let scalarLoss = NativeScalarLoss(rawValue: args.values["scalar-loss"] ?? defaultLoss) else {

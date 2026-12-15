@@ -27,7 +27,9 @@ Open **Training** inside Loom Room to configure and monitor a run. The network a
 
 For the earlier fast design, start fresh and choose **Network → Compact NAF (comparison)**, then the approximately **1M parameters** model size: 32 channels, seven stages, 999,937 scalar parameters. Choosing this network sets learning rate **0.0001**, weight decay **0** and **Fixed global norm** clipping. Use AdamW and a maximum norm of 1 for the recorded comparison recipe. Its pixel/detail objective is selected automatically; there is no additional objective choice to configure. Original residual and Pyramid checkpoints remain available for A/B comparisons. The first warmed 1K benchmark measured approximately **0.47 s/update**; startup and image loading take additional time. See the [compact comparison evidence](Docs/Validation/compact-naf-2026-10-14.md).
 
-Compact NAF uses native grids that are multiples of eight, with a minimum of 32 pixels. Its model test uses the largest aligned center crop within 2,048 × 2,048 pixels and processes it in one pass. The canonical Float32 EXR preserves raw predictions, including values outside [0,1]; the PNG preview uses a fixed clamped range. Compare full-material detail against the target before approving the model.
+For new Compact NAF v2 runs, choose **Compact NAF v2.1 (shared upsampling)**. It prevents the original decoder from learning different offsets for neighboring pixels on flat surfaces. To try existing weights, select a legacy v2 model or checkpoint in **Test Model**, click **Create v2.1 Copy**, then **Run Model**. The copy averages the four upsampling filters at each stage. It keeps the original run intact and can be used for further training. Review its detail before approval.
+
+Compact NAF uses native grids that are multiples of eight, with a minimum of 32 pixels. Test Model center-crops both imported and project images to at most 2,048 × 2,048 pixels. V1 uses the largest aligned crop in one pass. V2 and v2.1 can use context tiles to preserve unaligned edges. The canonical Float32 EXR preserves raw predictions, including values outside [0,1]; the PNG preview uses a fixed clamped range. Compare full-material detail against the target before approving the model.
 
 The builder shows source material folders and image files for the selected dataset, followed by the pairs that will train or validate at each original resolution. **Run → Source resolution levels** selects one, two, three or all available levels. Each material starts with its smallest paired original large enough for the training crop; two levels include sources up to twice that resolution, and three include up to four times. Only originals already in the source folder are selected. New projects start with one level; older saved projects retain all available resolutions until changed. The run summary counts training and validation pair uses, batches and optimizer updates across the requested epochs. Browser search and file filters do not change these dataset counts.
 
@@ -57,7 +59,7 @@ removes tile-border contamination without retraining or changing saved weights.
 Beyond the actual image boundary, only the temporary model input uses reflected
 context. Output dimensions match the test crop at native pixel scale.
 **Edge handling → Legacy overlap blend (comparison)** retains the earlier result
-for A/B review. Compact NAF continues to use one complete field. See the
+for A/B review. Compact NAF v1 uses one complete field. See the
 [Paper border diagnosis](Docs/Validation/paper-context-inference-2026-10-16.md)
 for saved-weight evidence, cost and quality limits.
 

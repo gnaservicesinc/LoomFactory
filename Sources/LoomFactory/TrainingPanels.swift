@@ -234,7 +234,7 @@ struct TrainingPanel: View {
                 Text("\(model.effectiveTrainingSettings.parameterCount(map: model.selectedMap).formatted()) trainable parameters")
                     .font(.callout.weight(.semibold)).monospacedDigit()
                 Spacer()
-                Text(selectedNetwork == .compactNAFV2
+                Text(selectedNetwork.isCompactV2
                      ? "\(model.effectiveTrainingSettings.modelWidth) channels · 10 blocks · 7 stages"
                      : selectedNetwork == .compactNAF
                         ? "\(model.effectiveTrainingSettings.modelWidth) channels · 7 stages"
@@ -534,7 +534,7 @@ struct TrainingPanel: View {
             } else {
                 // Custom widths remain directly editable; changing networks
                 // selects a practical size before the user adjusts them.
-                let preferred: TrainingModelPreset = network == .compactNAFV2 ? .extraLarge : .large
+                let preferred: TrainingModelPreset = network.isCompactV2 ? .extraLarge : .large
                 model.settings.training.modelWidth = preferred.width(network: network)!
             }
         })
@@ -722,15 +722,15 @@ enum TrainingModelPreset: String, CaseIterable, Identifiable {
         case (.residual, .large), (.residualV2, .large): 164
         case (.residual, .extraLarge), (.residualV2, .extraLarge): 204
         case (.residual, .huge), (.residualV2, .huge): 236
-        case (.compactNAF, .compact), (.compactNAFV2, .compact): 8
-        case (.compactNAF, .small), (.compactNAFV2, .small): 16
+        case (.compactNAF, .compact), (.compactNAFV2, .compact), (.compactNAFV2Shared, .compact): 8
+        case (.compactNAF, .small), (.compactNAFV2, .small), (.compactNAFV2Shared, .small): 16
         case (.compactNAF, .medium): 22
-        case (.compactNAFV2, .medium): 24
-        case (.compactNAF, .large), (.compactNAFV2, .large): 32
+        case (.compactNAFV2, .medium), (.compactNAFV2Shared, .medium): 24
+        case (.compactNAF, .large), (.compactNAFV2, .large), (.compactNAFV2Shared, .large): 32
         case (.compactNAF, .extraLarge): 46
-        case (.compactNAFV2, .extraLarge): 40
+        case (.compactNAFV2, .extraLarge), (.compactNAFV2Shared, .extraLarge): 40
         case (.compactNAF, .huge): 64
-        case (.compactNAFV2, .huge): 48
+        case (.compactNAFV2, .huge), (.compactNAFV2Shared, .huge): 48
         }
     }
     func label(map: MapRole, network: TrainingNetwork) -> String {

@@ -330,7 +330,7 @@ public enum NativeCoreML {
     }
 
     /// Compact NAF v2 Core ML export: 4 dilated middle blocks, local 5x5
-    /// spatial context attention at scales 2-3, PixelShuffle 2x sub-pixel
+    /// spatial context attention at scales 2-3, versioned 2x
     /// upsampling, and scaled full-resolution stem skip.
     private static func compactV2ModelData(weights: [String: NativeTensor], architecture: NativeArchitecture,
                                            imageSize: Int) -> Data {
@@ -451,10 +451,15 @@ public enum NativeCoreML {
         }
         for level in (0..<3).reversed() {
             value = convolution("up.\(level)", value)
-            var shuffle = CoreMLWire()
-            shuffle.integer(1, 2) // blockSize = 2
-            shuffle.integer(2, 2) // mode = PIXEL_SHUFFLE
-            value = operation("up.\(level).pixel_shuffle", [value], 345, shuffle)
+            if architecture.usesSharedUpsampling {
+                var upsample = CoreMLWire(); upsample.integers(1, [2, 2]); upsample.integer(5, 0)
+                value = operation("up.\(level).nearest", [value], 210, upsample)
+            } else {
+                var shuffle = CoreMLWire()
+                shuffle.integer(1, 2) // blockSize = 2
+                shuffle.integer(2, 2) // mode = PIXEL_SHUFFLE
+                value = operation("up.\(level).pixel_shuffle", [value], 345, shuffle)
+            }
             value = operation("up.\(level).skip", [value, skips[level]], 880)
             value = block("decoder.\(level)", value, channels: architecture.width << level)
         }

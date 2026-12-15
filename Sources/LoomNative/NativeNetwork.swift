@@ -22,6 +22,7 @@ public struct NativeArchitecture: Sendable, Equatable {
     public static let pyramidV2Identifier = "loom-factory-material-pyramid-v2"
     public static let compactIdentifier = "loom-factory-material-compact-naf-v1"
     public static let compactV2Identifier = "loom-factory-material-compact-naf-v2"
+    public static let compactV2SharedIdentifier = "loom-factory-material-compact-naf-v2.1"
     public static let photoCompactIdentifier = "loom-factory-photo-compact-naf-v1"
     public static var supportedIdentifiers: [String] { NativeArchitectureConstructor.all.map(\.id) }
     public let identifier: String
@@ -34,14 +35,15 @@ public struct NativeArchitecture: Sendable, Equatable {
     public var outputName: String { product.outputName }
     public init(mapKind: String, width: Int, blocks: Int, identifier: String = Self.identifier) throws {
         guard let product = NativeModelProduct(rawValue: mapKind), product.constructors.contains(identifier), (1...512).contains(width), (1...64).contains(blocks),
-              ![Self.compactIdentifier, Self.compactV2Identifier, Self.photoCompactIdentifier].contains(identifier) || blocks == 1 else {
+              ![Self.compactIdentifier, Self.compactV2Identifier, Self.compactV2SharedIdentifier, Self.photoCompactIdentifier].contains(identifier) || blocks == 1 else {
             throw NativeTrainingError.invalid("Unsupported native architecture identity, map kind, or dimensions.")
         }
         self.identifier = identifier; self.mapKind = mapKind; self.width = width; self.blocks = blocks
     }
     public var isPyramid: Bool { identifier == Self.pyramidIdentifier || isPyramidV2 }
     public var isPyramidV2: Bool { identifier == Self.pyramidV2Identifier }
-    public var isCompactV2: Bool { identifier == Self.compactV2Identifier }
+    public var isCompactV2: Bool { identifier == Self.compactV2Identifier || usesSharedUpsampling }
+    var usesSharedUpsampling: Bool { identifier == Self.compactV2SharedIdentifier }
     public var isCompact: Bool { identifier == Self.compactIdentifier || isCompactV2 || identifier == Self.photoCompactIdentifier }
     public var isResidualV2: Bool { identifier == Self.residualV2Identifier }
     public var usesLeakyActivation: Bool { isResidualV2 || isPyramidV2 }
@@ -49,7 +51,7 @@ public struct NativeArchitecture: Sendable, Equatable {
     public var isFullResolutionResidual: Bool { identifier == Self.identifier || isResidualV2 }
     public var residualNegativeSlope: Double { isResidualV2 ? 0.1 : 0 }
     public var parameterShapes: [String: [Int]] {
-        if isCompactV2 { return NativeCompactNetwork.v2ParameterShapes(width: width, outputChannels: outputChannels) }
+        if isCompactV2 { return NativeCompactNetwork.v2ParameterShapes(width: width, outputChannels: outputChannels, sharedUpsampling: usesSharedUpsampling) }
         if isCompact { return NativeCompactNetwork.parameterShapes(width: width, outputChannels: outputChannels) }
         var shapes: [String: [Int]] = ["input.weight": [width, 3, 3, 3], "input.bias": [width],
                                       "output.weight": [outputChannels, width, 3, 3], "output.bias": [outputChannels]]
@@ -135,7 +137,7 @@ public struct NativeArchitecture: Sendable, Equatable {
             result["middle_blocks"] = 4
             result["middle_dilations"] = [1, 2, 2, 1]
             result["stage_count"] = 7
-            result["upsampling"] = "pixel-shuffle-2x-v1"
+            result["upsampling"] = usesSharedUpsampling ? "nearest-2x-exact-repeat" : "pixel-shuffle-2x-v1"
             result["local_attention_kernels"] = [0, 0, 5, 5, 5, 0, 0]
             result["stem_skip"] = "scaled-input-conv-v1"
             result["context_halo"] = 144

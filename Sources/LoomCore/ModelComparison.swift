@@ -94,10 +94,7 @@ private enum ComparisonWorker {
         let size = min(ModelTestWorker.maximumSide, models.map(\.imageSize).min()!)
         // Compare the same original pixels at a grid both constructors accept.
         // Reducing the crop extent never resamples or pads a source image.
-        return models.contains {
-            $0.artifact.architecture == NativeArchitecture.compactIdentifier ||
-            $0.artifact.architecture == NativeArchitecture.compactV2Identifier
-        } ? size - size % 8 : size
+        return models.contains { TrainingRunFiles.isCompactIdentifier($0.artifact.architecture) } ? size - size % 8 : size
     }
 
     static func models(_ ids: [String], artifacts: [ModelArtifact], projectFolder: URL, projectID: String,
@@ -119,7 +116,7 @@ private enum ComparisonWorker {
                   let size = descriptor["image_size"] as? Int, (32...8192).contains(size) else {
                 throw LoomError("The saved model descriptor does not match this source project.")
             }
-            if artifact.architecture == NativeArchitecture.compactIdentifier || artifact.architecture == NativeArchitecture.compactV2Identifier {
+            if TrainingRunFiles.isCompactIdentifier(artifact.architecture) {
                 _ = try TrainingRunFiles.nativeArchitecture(from: descriptor, map: map)
                 guard size % 8 == 0 else {
                     throw LoomError("Compact native models require image dimensions that are multiples of eight.")

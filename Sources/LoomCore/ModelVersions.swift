@@ -370,7 +370,7 @@ extension LoomProject {
 
 enum TrainingRunFiles {
     static func isCompactIdentifier(_ identifier: String?) -> Bool {
-        identifier == NativeArchitecture.compactIdentifier || identifier == NativeArchitecture.compactV2Identifier
+        identifier.flatMap(TrainingNetwork.init(rawValue:))?.isCompact == true
     }
 
     private final class Cache: @unchecked Sendable {

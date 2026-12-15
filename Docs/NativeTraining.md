@@ -205,15 +205,41 @@ calculation, step-based `warmupUpdates`, `wsd` (Warmup-Stable-Decay) and
 random crops per epoch for 2K–16K sources while keeping 1K sources once per
 epoch), and deterministic prefetched `validationCropsPerImage`.
 
-`loom-factory-material-compact-naf-v2` pairs these optimizations with local
-5×5 reflect-padded `LSCA`, 4 dilated middle blocks `[1, 2, 2, 1]`,
-`PixelShuffle(2x)` + ICNR initialization, a zero-initialized scaled stem skip
-(`stem_scale = 0.0`), and exact context-tiled 2K–16K test inference
-(`halo=144, phase=8`). It defaults to `linear-detail-v1` (with `sharp-detail-v2`
-available opt-in). To prevent 8K/16K cache thrashing and re-decode delays across
+Compact NAF v2.1 uses local 5×5 attention, four dilated middle blocks
+`[1, 2, 2, 1]` and a zero-initialized scaled stem skip. A single projection
+shared by all four positions in each 2×2 block replaces v2's independently
+trainable PixelShuffle filters. Both versions default to `linear-detail-v1`
+and support `sharp-detail-v2`. Test Model center-crops to at most 2,048 pixels
+per axis before prediction. Context tiles use a 144-pixel halo and an
+eight-pixel grid. See [model identities and conversion](ModelProductExtensions.md).
+
+To prevent 8K/16K cache thrashing and re-decode delays across
 epochs, `NativeImages` strips unused padding/alpha channels from unpremultiplied
 4-component RGB and 2-component Gray decodes at exact native bit depth (~25–50%
 RAM reduction), protects expensive 8K/16K entries via decode-cost-aware cache
 eviction, bounds concurrent heavy (`>= 32 MiB`) decodes through
 `NativeHeavyDecodeGate`, and prefetches up to 12 lightweight 1K crops ahead
 (capped at 256 MiB).
+
+## Compact NAF v2.1 stripe check
+
+A flat 64×64 RGB input of 0.4 exposed a repeating eight-pixel pattern in two
+trained v2 normal models. After conversion the pattern measured below 1e-7
+in both. To measure it, average each output channel by position within an
+8×8 grid, subtract that channel's overall mean, then take the root mean square
+of the 192 differences. The regression in `NativeCompactV2Tests` also checks
+that the output stays flat after training on directional targets.
+
+For each example below, native inference used a 544×544 center crop with
+144 pixels of context on every side. The middle 256×256 pixels matched the
+original v2 EXR with mean absolute error below 3e-7. No contrast adjustment
+or output filtering was applied.
+
+| Normal map example | v2 pattern | v2.1 pattern | v2 error vs target | v2.1 error vs target |
+| --- | ---: | ---: | ---: | ---: |
+| Baseball playground, 2K, 35,229 updates | 0.002820 | 0.000544 | 0.043710 | 0.043728 |
+| Dirt, 8K, 385 updates | 0.006483 | 0.000262 | 0.090238 | 0.090133 |
+
+Error is the mean absolute difference from the matching OpenGL normal map in
+linear output values. Real texture can also contribute to the grid measurement.
+Check detail on held-out images before approving a converted model.
