@@ -21,6 +21,12 @@ public struct ProjectSettings: Codable, Sendable, Equatable {
     public var modelVersion: String
     public var huggingFaceRepository: String
     public var training: TrainingSettings
+    // Optional storage keeps projects from before the Classifier tab readable.
+    private var classifierSettings: ClassifierSettings?
+    public var classifier: ClassifierSettings {
+        get { classifierSettings ?? .init() }
+        set { classifierSettings = newValue }
+    }
     public init(modelName: String = "Texture Loom", modelVersion: String = "1.0.0",
                 huggingFaceRepository: String = "", training: TrainingSettings = .init()) {
         self.modelName = modelName; self.modelVersion = modelVersion
@@ -80,13 +86,15 @@ public struct ModelArtifact: Codable, Identifiable, Sendable, Equatable {
     public let coreMLPath: String?
     public let weightsPath: String?
     public let architecture: String
+    public let classifierReport: ClassifierReport?
     public init(id: String, kind: String, datasetID: String?, datasetName: String?, map: MapRole?,
                 directory: URL, createdAt: Date = .now, epochs: Int, loss: Double?,
-                coreMLPath: String?, weightsPath: String?, architecture: String) {
+                coreMLPath: String?, weightsPath: String?, architecture: String, classifierReport: ClassifierReport? = nil) {
         self.id = id; self.kind = kind; self.datasetID = datasetID; self.datasetName = datasetName
         self.map = map; self.directory = directory; self.createdAt = createdAt
         self.epochs = epochs; self.loss = loss; self.coreMLPath = coreMLPath
         self.weightsPath = weightsPath; self.architecture = architecture
+        self.classifierReport = classifierReport
     }
 }
 

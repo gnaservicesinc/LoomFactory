@@ -800,32 +800,6 @@ struct TrainingOverviewPanel: View {
     }
 }
 
-struct CreateMLPanel: View {
-    @Bindable var model: FactoryModel
-
-    var body: some View {
-        FactoryPanel("Create ML", subtitle: "Prepare the images for your dataset classifier.") {
-            Text("Export category folders with one native 1K diffuse image per material. Train the image classifier in Create ML, then import its Core ML model.")
-                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            FactoryActionButton(title: "Export Create ML Data…", symbol: "square.and.arrow.up") {
-                model.exportClassifierData()
-            }.disabled(model.busy || model.snapshot?.images.isEmpty != false)
-            FactoryActionButton(title: "Import Classifier…", symbol: "square.and.arrow.down") {
-                model.importClassifier()
-            }.disabled(model.busy || model.snapshot == nil)
-            if let classifier = model.classifier {
-                HStack {
-                    FactoryStatus(text: "Classifier ready", symbol: "checkmark.circle.fill", color: .green)
-                    Spacer()
-                    Button("Show Model") { model.reveal(classifier.directory) }
-                }
-                Text("Updated \(classifier.createdAt.formatted(date: .abbreviated, time: .shortened))")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-        }
-    }
-}
-
 struct PackagePanel: View {
     @Bindable var model: FactoryModel
 
@@ -881,6 +855,7 @@ struct PackagePanel: View {
 
 struct RunPanel: View {
     @Bindable var model: FactoryModel
+    var classifier = false
     @State private var showLog = false
     @State private var showMeasurements = true
 
@@ -921,12 +896,15 @@ struct RunPanel: View {
             if let progress = model.trainingProgress {
                 TrainingProgressView(progress: progress, isRunning: model.primaryBusy)
             }
+            if classifier, let epoch = model.events.last(where: { $0.type == "classifier_epoch" }) {
+                Text(epoch.message).font(.callout.weight(.medium)).monospacedDigit()
+            }
             DisclosureGroup("Training measurements", isExpanded: $showMeasurements) {
               VStack(alignment: .leading, spacing: 7) {
                 if let epoch = metrics.epoch { metric("Epoch", epoch.formatted()) }
                 if let loss = metrics.trainingLoss { metric("Training loss", loss.formatted(.number.precision(.significantDigits(5)))) }
                 if let rolling = metrics.rollingLoss { metric("Rolling loss", rolling.formatted(.number.precision(.significantDigits(5)))) }
-                if model.effectiveTrainingSettings.scalarLoss == .logitCrossEntropyV2 && model.selectedMap != .normal {
+                if !classifier, model.effectiveTrainingSettings.scalarLoss == .logitCrossEntropyV2 && model.selectedMap != .normal {
                     Text("This cross-entropy objective includes target entropy: its minimum is usually above zero for grayscale maps. Compare checkpoints on the same image to judge detail.")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }

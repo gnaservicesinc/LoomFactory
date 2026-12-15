@@ -1,5 +1,4 @@
 import CoreML
-import CreateML
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -26,7 +25,7 @@ final class ClassifierDataExportTests: XCTestCase {
         XCTAssertEqual(links.map { $0.resolvingSymlinksInPath() }, [input])
     }
 
-    func testCreateMLExportLinksOneNative1KDiffusePerMaterialUnderItsCategory() async throws {
+    func testDatasetExportLinksOneNative1KDiffusePerMaterialUnderItsCategory() async throws {
         let root = try fixture(), destination = try fixture()
         defer { try? FileManager.default.removeItem(at: root); try? FileManager.default.removeItem(at: destination) }
         let first = try image(root, "Oak/oak_diff_1k.png", size: 1024)
@@ -52,9 +51,10 @@ final class ClassifierDataExportTests: XCTestCase {
         XCTAssertEqual(Set(links.map { $0.resolvingSymlinksInPath() }), Set([first, second, cloth].map { $0.resolvingSymlinksInPath() }))
         XCTAssertEqual(try [first, second, cloth].map { try Data(contentsOf: $0) }, sourceBytes)
         XCTAssertTrue(try [first, second, cloth].allSatisfy { try ImageMetadataStore.read($0)?.verified == false })
-        let accepted = try MLImageClassifier.DataSource.labeledDirectories(at: result.directory).labeledImages()
-        XCTAssertEqual(Set(accepted.keys), ["Wood", "Fabric"])
-        XCTAssertEqual(accepted.values.reduce(0) { $0 + $1.count }, 3)
+        for category in categories {
+            let expected = category.lastPathComponent == "Wood" ? 2 : 1
+            XCTAssertEqual(try contents(category).count, expected)
+        }
     }
 
     func testExportReportsMissing1KTagsAndConflictsAndNeverTouchesExistingDestinationFiles() async throws {
@@ -79,7 +79,7 @@ final class ClassifierDataExportTests: XCTestCase {
         XCTAssertNotEqual(first.directory, second.directory)
         XCTAssertTrue(FileManager.default.fileExists(atPath: first.directory.path))
         XCTAssertEqual(try String(contentsOf: existing, encoding: .utf8), "User's existing file")
-        XCTAssertFalse(try contents(destination).contains { $0.lastPathComponent.hasPrefix(".create-ml-") })
+        XCTAssertFalse(try contents(destination).contains { $0.lastPathComponent.hasPrefix(".classifier-data-") })
     }
 
     func testUnsafeAndCollidingCategoryNamesProduceSafeDistinctFoldersWithSourceLabelMapping() async throws {

@@ -34,7 +34,7 @@ private struct NativeBatchShape: Hashable { let batch: Int; let height: Int; let
 
 /// Every feed and persistent result owns contiguous Metal storage through the
 /// complete graph call. No checkpoint tensor depends on graph scratch storage.
-private struct NativeTensorStorage {
+struct NativeTensorStorage {
     let data: MPSGraphTensorData
     let backingBuffer: MTLBuffer
     init(data: MPSGraphTensorData, backingBuffer: MTLBuffer) {
@@ -46,7 +46,7 @@ private struct NativeTensorStorage {
 /// storage and at most two result buffers per target, alternating when the last
 /// result is an input to this call. Never clear or write a currently fed buffer.
 /// This keeps autorelease drains without allocating every tensor on every step.
-private final class NativeGraphStorage {
+final class NativeGraphStorage {
     // Create a fresh TensorData wrapper when reusing a buffer. Reusing the
     // wrapper itself failed the full-resolution gradient regression, even with
     // disjoint feed and result buffers. Preserve the uncached binding lifetime.
@@ -613,6 +613,17 @@ public final class NativeTrainingSession {
     private func runGraph(_ graph: MPSGraph, storage: NativeGraphStorage,
                           feeds: [MPSGraphTensor: NativeTensorStorage],
                           targets: [MPSGraphTensor], feedSeconds: Double) throws -> [MPSGraphTensor: NativeTensorStorage] {
+        let (results, measurements) = try Self.executeGraph(graph, storage: storage, feeds: feeds,
+            targets: targets, queue: queue, feedSeconds: feedSeconds)
+        lastExecutionMeasurements = measurements
+        return results
+    }
+
+    static func executeGraph(_ graph: MPSGraph, storage: NativeGraphStorage,
+                             feeds: [MPSGraphTensor: NativeTensorStorage], targets: [MPSGraphTensor],
+                             queue: MTLCommandQueue, feedSeconds: Double = 0) throws
+        -> ([MPSGraphTensor: NativeTensorStorage], NativeGraphExecutionMeasurements) {
+        let device = queue.device
         // Automatically allocated target data, fed into another graph without
         // CPU materialization, produced allocation-dependent gradients at full
         // resolution despite an identical loss. Preserve explicit, zeroed output
@@ -674,8 +685,7 @@ public final class NativeTrainingSession {
         // does not expose the graph's underlying GPU command buffers.
         measurements.encodingSeconds = ProcessInfo.processInfo.systemUptime - runStart
         measurements.totalSeconds = feedSeconds + ProcessInfo.processInfo.systemUptime - setupStart
-        lastExecutionMeasurements = measurements
-        return results
+        return (results, measurements)
     }
     private func readScalar(_ tensor: NativeTensorStorage) -> Float {
         let start = ProcessInfo.processInfo.systemUptime

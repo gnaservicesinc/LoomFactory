@@ -9,6 +9,68 @@ import UniformTypeIdentifiers
 @Suite(.serialized)
 struct LoomRoomTests {
     @Test @MainActor
+    func classifierTabTrainsAndPinsVersionWithoutReplacingMapTrainingSettings() async throws {
+        let fixture = try Fixture(grouped: true)
+        defer { fixture.remove() }
+        let project = try LoomProject(sourceFolder: fixture.source)
+        let current = try await project.snapshot()
+        let image = try #require(current.images.first)
+        try await project.updateImage(id: image.id, category: "Wood", verified: false, note: "")
+        let model = FactoryModel(rememberSourceFolder: false)
+        try await load(model, fixture.source)
+        model.workspaceSection = .classifier
+        let mapSettings = model.settings.training
+        model.settings.classifier.epochs = 1
+        model.settings.classifier.views = 1
+        model.settings.classifier.batchSize = 2
+        model.trainClassifier()
+        for _ in 0..<1500 {
+            if !model.busy { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(!model.busy)
+        #expect(model.errorMessage == nil)
+        let saved = try #require(model.classifier)
+        #expect(saved.classifierReport?.settings == model.settings.classifier)
+        #expect(saved.classifierReport?.validationAccuracy != nil)
+        model.chooseClassifier(saved.id)
+        try await finishLoading(model)
+        #expect(model.modelCoverage.first { $0.slot.product == .classifier }?.selectedRunID == saved.id)
+        #expect(model.settings.training == mapSettings)
+        #expect(model.workspaceSection == .classifier)
+        try await render(model: model, size: NSSize(width: 1120, height: 760), name: "classifier-trained.png")
+    }
+
+    @Test @MainActor
+    func classifierWorkspaceKeepsMaterialTrainingIndependent() async throws {
+        let fixture = try Fixture(grouped: true)
+        defer { fixture.remove() }
+        let project = try LoomProject(sourceFolder: fixture.source)
+        let current = try await project.snapshot()
+        let image = try #require(current.images.first)
+        try await project.updateImage(id: image.id, category: "Wood", verified: false, note: "")
+        let model = FactoryModel(rememberSourceFolder: false)
+        try await load(model, fixture.source)
+        model.selectedDatasetID = try #require(model.snapshot?.datasets.first?.id)
+        let dataset = model.selectedDatasetID
+        let training = model.settings.training
+        model.trainCoverageSlot(slot: ModelSlot(group: .project, product: .classifier))
+        #expect(model.workspaceSection == .classifier)
+        #expect(model.classifierPlan.validationCount == 1)
+        #expect(model.classifierPlan.trainingCount == 2)
+        model.settings.classifier.views = 2
+        #expect(model.classifierPlan.examplesPerEpoch == 4)
+        try await render(model: model, size: NSSize(width: 1120, height: 760), name: "classifier-1120.png")
+        model.settings.classifier.network = .textureCNN
+        model.settings.classifier.validationPercent = 0
+        #expect(model.classifierPlan.trainingCount == 3)
+        #expect(model.classifierPlan.validationCount == 0)
+        #expect(model.selectedDatasetID == dataset)
+        #expect(model.settings.training == training)
+        try await render(model: model, size: NSSize(width: 1380, height: 980), name: "classifier-1380.png")
+    }
+
+    @Test @MainActor
     func photoTrainingWorkspaceRendersAtSupportedSizesWithoutChangingMaterialTraining() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }

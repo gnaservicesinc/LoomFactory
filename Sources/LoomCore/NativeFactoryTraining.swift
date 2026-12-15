@@ -826,7 +826,7 @@ private func factoryValidationCrops(width: Int, height: Int, size: Int, count: I
     return coords.map { NativeCropTransform(x: $0.0, y: $0.1, size: size) }
 }
 
-private struct FactoryRandom: RandomNumberGenerator {
+struct FactoryRandom: RandomNumberGenerator {
     var state: UInt64
     init(seed: UInt64) { state = seed }
     mutating func next() -> UInt64 {

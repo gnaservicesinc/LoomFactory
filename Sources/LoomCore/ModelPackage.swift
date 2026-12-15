@@ -12,7 +12,7 @@ extension LoomProject {
             throw LoomError("Give Texture Loom a model name and version before exporting.")
         }
         guard let classifier = try selectedClassifierArtifact(artifacts: current.artifacts) else {
-            throw LoomError("Import a classifier from Create ML before exporting Texture Loom.")
+            throw LoomError("Train or choose a model in Classifier before exporting Texture Loom.")
         }
         let descriptor = try readDescriptor(classifier, projectID: document.id)
         guard let labels = descriptor["labels"] as? [[String: String]], !labels.isEmpty else {
@@ -25,10 +25,14 @@ extension LoomProject {
               labels.allSatisfy({ label in
                   guard let id = label["id"], let name = label["name"], let sourceLabel = label["sourceLabel"] ?? label["id"] else { return false }
                   return ImageMetadataStore.categoryID(name) == id && !sourceLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-              }) else { throw LoomError("The classifier has an inconsistent or duplicate dataset label catalog. Import it again from Create ML.") }
+              }) else { throw LoomError("The classifier has an inconsistent or duplicate dataset label catalog. Train or choose another classifier.") }
         let currentDatasetIDs = Set(current.datasets.map(\.id))
         guard Set(labelIDs) == currentDatasetIDs else {
-            throw LoomError("The classifier does not match every dataset currently tagged in this source folder. Import a classifier for the current datasets.")
+            throw LoomError("The classifier does not match every dataset currently tagged in this source folder. Train or choose a classifier for the current datasets.")
+        }
+        if ClassifierNetwork(rawValue: classifier.architecture) != nil {
+            _ = try ManagedArtifactFiles.fingerprint(classifier, projectFolder: projectFolder,
+                                                      projectID: document.id, datasets: current.datasets)
         }
         let exports = projectFolder.appendingPathComponent("exports", isDirectory: true)
         let exportID = UUID().uuidString.lowercased()
@@ -44,7 +48,7 @@ extension LoomProject {
             guard Set(native.labels) == Set(sourceLabels),
                   native.inputName == (descriptor["input_name"] as? String),
                   native.outputName == (descriptor["output_name"] as? String) else {
-                throw LoomError("The classifier's native labels or interface changed after import. Import it again before exporting Texture Loom.")
+                throw LoomError("The classifier's native labels or interface changed. Choose another version before exporting Texture Loom.")
             }
             classifierRecord["labels"] = labels
             classifierRecord["inputWidth"] = native.width

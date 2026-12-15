@@ -138,6 +138,7 @@ final class FactoryModel {
     private(set) var previewRevisions: [String: String] = [:]
     @ObservationIgnored private var browserIndex: FactoryBrowserIndex?
     @ObservationIgnored private var browserProjection: FactoryBrowserProjection?
+    @ObservationIgnored private var cachedClassifierPlan: (revision: Int, settings: ClassifierSettings, plan: ClassifierDataPlan)?
     @ObservationIgnored private var cachedTrainingPlan: FactoryTrainingPlanCache?
     @ObservationIgnored private var presentationRevision = 0
     @ObservationIgnored private var progressDeliverySerial: UInt64 = 0
@@ -454,7 +455,7 @@ final class FactoryModel {
         snapshot = nil
         selectedImageID = nil
         selectedMaterialBrowserRowID = nil
-        browserIndex = nil; browserProjection = nil; cachedTrainingPlan = nil
+        browserIndex = nil; browserProjection = nil; cachedTrainingPlan = nil; cachedClassifierPlan = nil
         previewRevisions = [:]
         materialDatasetID = ""
         coverageEntryID = nil
@@ -851,7 +852,7 @@ final class FactoryModel {
             selectedDatasetID = datasetID; selectedMap = map
             if !selectedModelVersions.contains(where: { $0.checkpoint != nil }) { setTrainingStartMode(.fresh) }
             workspaceSection = .training
-        } else { workspaceSection = .package }
+        } else { workspaceSection = .classifier }
     }
 
     func testCoverageModel(artifact: ModelArtifact) {
@@ -1250,11 +1251,37 @@ final class FactoryModel {
         packageNeedsExport = true
     }
 
+    var classifierPlan: ClassifierDataPlan {
+        let images = snapshot?.images ?? []
+        let configured = settings.classifier
+        if let cachedClassifierPlan, cachedClassifierPlan.revision == presentationRevision,
+           cachedClassifierPlan.settings == configured { return cachedClassifierPlan.plan }
+        let plan = ClassifierDataPlan(images: images, settings: configured)
+        cachedClassifierPlan = (presentationRevision, configured, plan)
+        return plan
+    }
+
+    func trainClassifier() {
+        guard !busy, settings.classifier.validationIssue == nil, classifierPlan.categories.count >= 2 else { return }
+        let value = settings
+        let handler = progressHandler()
+        perform("Training classifier", clearEvents: true) { project in
+            try await project.updateSettings(value)
+            _ = try await project.trainClassifier(settings: value.classifier, progress: handler)
+        }
+    }
+
+    func chooseClassifier(_ runID: String?) {
+        perform("Choosing classifier") { project in
+            try await project.selectClassifierVersion(runID: runID)
+        }
+    }
+
     func exportClassifierData() {
         guard snapshot != nil, !busy else { return }
         let panel = NSOpenPanel()
-        panel.title = "Export Create ML Data"
-        panel.message = "Choose where to create the category folders for Create ML."
+        panel.title = "Export Classifier Dataset"
+        panel.message = "Choose a destination for the category folders and links to the original 1K diffuse images."
         panel.prompt = "Export Data"
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
@@ -1263,15 +1290,15 @@ final class FactoryModel {
         panel.directoryURL = sourceFolder?.appendingPathComponent(".loom-factory/exports", isDirectory: true)
         guard panel.runModal() == .OK, let destination = panel.url else { return }
         let current = generation
-        perform("Exporting Create ML data", clearEvents: true) { [weak self] project in
+        perform("Exporting classifier dataset", clearEvents: true) { [weak self] project in
             let summary = try await project.exportClassifierData(to: destination)
             guard let self, self.generation == current else { return }
             self.events.append(TrainingEvent(type: "summary", message:
-                "Exported \(summary.imageCount.formatted()) materials in \(summary.folderCount.formatted()) category folders for Create ML."))
+                "Exported \(summary.imageCount.formatted()) materials in \(summary.folderCount.formatted()) category folders."))
             if !summary.skippedFolders.isEmpty {
                 let names = summary.skippedFolders.map { ImageMetadataStore.friendlyName($0.lastPathComponent) }.joined(separator: ", ")
                 self.events.append(TrainingEvent(type: "review", message:
-                    "Folders needing review for Create ML: \(names). Check their category and native 1,024 × 1,024 diffuse image."))
+                    "Skipped folders: \(names). Check their category and native 1,024 × 1,024 diffuse image."))
             }
             NSWorkspace.shared.activateFileViewerSelecting([summary.directory])
         }
@@ -1372,8 +1399,8 @@ final class FactoryModel {
     func importClassifier() {
         guard snapshot != nil, !busy else { return }
         let panel = NSOpenPanel()
-        panel.title = "Import Create ML Classifier"
-        panel.message = "Choose the Core ML classifier exported by Create ML."
+        panel.title = "Import Classifier"
+        panel.message = "Choose an existing Core ML classifier that covers this project’s categories."
         panel.prompt = "Import Classifier"
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
@@ -1382,10 +1409,10 @@ final class FactoryModel {
         panel.allowedContentTypes = ["mlmodel", "mlpackage", "mlmodelc"].compactMap { UTType(filenameExtension: $0) } + [.folder]
         guard panel.runModal() == .OK, let modelURL = panel.url else { return }
         let current = generation
-        perform("Importing Create ML classifier", clearEvents: true) { [weak self] project in
+        perform("Importing Core ML classifier", clearEvents: true) { [weak self] project in
             _ = try await project.importClassifier(from: modelURL)
             guard let self, self.generation == current else { return }
-            self.events.append(TrainingEvent(type: "summary", message: "Imported the Create ML classifier into this source project."))
+            self.events.append(TrainingEvent(type: "summary", message: "Imported the Core ML classifier into this source project."))
         }
     }
 
@@ -1410,7 +1437,7 @@ final class FactoryModel {
                 modelURL = Bundle.main.url(forResource: "DTTC3", withExtension: "mlmodelc") ??
                     Bundle.main.url(forResource: "DTTC3", withExtension: "mlmodel")
             }
-            guard let modelURL else { throw LoomError("The dataset classifier is unavailable. Import a Create ML classifier first.") }
+            guard let modelURL else { throw LoomError("The dataset classifier is unavailable. Train or import one in Classifier.") }
             let summary = try await project.categorize(using: modelURL, progress: onProgress)
             guard let self, self.generation == current else { return }
             self.events.append(TrainingEvent(type: "summary", message:
@@ -1695,7 +1722,7 @@ final class FactoryModel {
         snapshot = nil
         selectedImageID = nil
         selectedMaterialBrowserRowID = nil
-        browserIndex = nil; browserProjection = nil; cachedTrainingPlan = nil
+        browserIndex = nil; browserProjection = nil; cachedTrainingPlan = nil; cachedClassifierPlan = nil
         sourceIssue = error.localizedDescription
     }
 

@@ -19,6 +19,12 @@ struct LoomRoomView: View {
                 modelsWorkspace(snapshot)
             } else if model.workspaceSection == .training, let snapshot = model.snapshot {
                 trainingWorkspace(snapshot)
+            } else if model.workspaceSection == .classifier, let snapshot = model.snapshot {
+                VStack(spacing: 0) {
+                    compactSourceBar(snapshot)
+                    sourceIssuePanel
+                    ClassifierWorkspace(model: model)
+                }
             } else if model.workspaceSection == .photoTraining, let snapshot = model.snapshot {
                 VStack(spacing: 0) {
                     compactSourceBar(snapshot)
@@ -45,13 +51,13 @@ struct LoomRoomView: View {
                                 ModelCoverageView(model: model)
                             case .training:
                                 EmptyView()
-                            case .photoTraining:
+                            case .classifier, .photoTraining:
                                 EmptyView()
                             case .testing:
                                 ModelTestView(model: model)
                             case .package:
                                 HStack(alignment: .top, spacing: FactoryStyle.spacing) {
-                                    CreateMLPanel(model: model).frame(maxWidth: .infinity)
+                                    ClassifierModelPanel(model: model, inPackage: true).frame(maxWidth: .infinity)
                                     PackagePanel(model: model).frame(maxWidth: .infinity)
                                 }
                                 RunPanel(model: model)
@@ -362,7 +368,7 @@ private struct ImageReviewPanel: View {
                     }
                 }
                 Toggle("Ignore this file", isOn: $ignored).toggleStyle(.checkbox)
-                    .help("Keep this image available for inspection and leave it out of categorization, Create ML export and model training.")
+                    .help("Keep this image available for inspection and leave it out of categorization, classifier export and model training.")
             }.disabled(model.busy)
             Toggle("Reviewed", isOn: $verified).toggleStyle(.checkbox).disabled(model.reviewLocked)
                 .help("Optional record that you checked this material. Training uses its dataset tag and matching maps.")
@@ -501,12 +507,13 @@ struct PairImagesSheet: View {
 }
 
 enum LoomWorkspaceSection: String, CaseIterable, Identifiable {
-    case materials, models, training, photoTraining, testing, package
+    case materials, models, classifier, training, photoTraining, testing, package
     var id: String { rawValue }
     var displayName: String {
         switch self {
         case .materials: "Materials"
         case .models: "Models"
+        case .classifier: "Classifier"
         case .training: "Training"
         case .photoTraining: "Photo Training"
         case .testing: "Test Model"

@@ -201,7 +201,7 @@ private func representative(_ images: [SourceImage], width: Int, height: Int) ->
     return diffuse.first { $0.width >= width && $0.height >= height } ?? diffuse.last
 }
 
-private func classifierTensor(_ file: URL, width: Int, height: Int) throws -> MLMultiArray {
+func classifierTensor(_ file: URL, width: Int, height: Int) throws -> MLMultiArray {
     let buffer = try classifierPixelBuffer(file, width: width, height: height, format: kCVPixelFormatType_32BGRA)
     let array = try MLMultiArray(shape: [1, 3, NSNumber(value: height), NSNumber(value: width)], dataType: .float32)
     CVPixelBufferLockBaseAddress(buffer, .readOnly)
@@ -219,12 +219,13 @@ private func classifierTensor(_ file: URL, width: Int, height: Int) throws -> ML
     return array
 }
 
-private func classifierPixelBuffer(_ file: URL, width: Int, height: Int, format: OSType) throws -> CVPixelBuffer {
+func classifierPixelBuffer(_ file: URL, width: Int, height: Int, format: OSType,
+                           view: ClassifierTransform? = nil) throws -> CVPixelBuffer {
     guard width > 0, height > 0,
           let source = CGImageSourceCreateWithURL(file as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
           let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceThumbnailMaxPixelSize: max(width, height),
+            kCGImageSourceThumbnailMaxPixelSize: view?.side ?? max(width, height),
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true
           ] as CFDictionary) else {
@@ -247,6 +248,14 @@ private func classifierPixelBuffer(_ file: URL, width: Int, height: Int, format:
         throw LoomError("Could not render the categorizer preview.")
     }
     context.interpolationQuality = .high
-    context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+    if let view {
+        context.translateBy(x: CGFloat(width) / 2, y: CGFloat(height) / 2)
+        context.rotate(by: CGFloat(view.turns) * .pi / 2)
+        context.scaleBy(x: view.mirror ? -1 : 1, y: 1)
+        context.draw(image, in: CGRect(x: -view.x - width / 2, y: -view.y - height / 2,
+                                       width: view.side, height: view.side))
+    } else {
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+    }
     return buffer
 }

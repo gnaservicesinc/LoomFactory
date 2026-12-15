@@ -42,13 +42,15 @@ matching saved weights with a fresh optimizer.
 Missing weights are shown before training. Manual normal-map review includes
 an explicit OpenGL or DirectX format selection.
 
-The **Create ML** section exports category folders with one native
-1,024 × 1,024 diffuse image per material. The exported images are symbolic links
-to the originals. Train the image classifier in Create ML, then use
-**Import Classifier** to add its Core ML model to this source project. Folders
-that need a clear category or a native 1K diffuse image are listed in Run details.
-Loom Factory focuses on training the texture models. Its bundled categorizer
-assigns initial categories before a custom classifier is imported.
+The **Classifier** workspace trains the shared category model directly from
+tagged diffuse images. Choose a network, inspect the material counts, set the
+training controls and click **Train Classifier**. The **Active classifier**
+picker controls both categorization and package export. A pinned model stays
+active when another run finishes. **Use latest saved model** restores automatic
+selection. **Export Dataset** creates category folders of native 1K links.
+**Import Core ML Model** keeps previous models usable. The bundled starter
+categorizes new projects until a saved classifier is available.
+See [Classifier training](Classifier.md) for sampling and validation details.
 
 **Categorize** predicts once per material folder using one diffuse image and
 applies that category to its untagged images. Resuming reuses a consistent

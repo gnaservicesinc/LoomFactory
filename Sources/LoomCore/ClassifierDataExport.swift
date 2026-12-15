@@ -10,38 +10,25 @@ public struct ClassifierDataExportSummary: Sendable {
 }
 
 extension LoomProject {
-    /// A disposable Create ML view over the current files. No source pixels are
+    /// A disposable category view over the current files. No source pixels are
     /// copied, resized or rewritten, and no membership inventory is saved.
     public func exportClassifierData(to destination: URL) throws -> ClassifierDataExportSummary {
         guard !operationActive else { throw LoomError("Finish or stop the current project operation before exporting classifier data.") }
         operationActive = true
         defer { operationActive = false }
-        let images = try scanImages().filter { !$0.ignored }
-        let folders = Dictionary(grouping: images) { $0.url.deletingLastPathComponent().standardizedFileURL }
-            .sorted { $0.key.path.localizedStandardCompare($1.key.path) == .orderedAscending }
-        var samples: [(folder: URL, image: SourceImage, category: String, categoryID: String)] = []
-        var skipped: [URL] = []
-        for folder in folders {
-            let categories = Dictionary(grouping: folder.value.compactMap(\.category), by: ImageMetadataStore.categoryID)
-            guard categories.count == 1, let category = categories.values.first?.sorted().first,
-                  let image = folder.value.filter({ $0.role == .diffuse && $0.width == 1024 && $0.height == 1024 &&
-                      $0.category.map(ImageMetadataStore.categoryID) == ImageMetadataStore.categoryID(category) })
-                    .sorted(by: { $0.url.path.localizedStandardCompare($1.url.path) == .orderedAscending }).first else {
-                skipped.append(folder.key)
-                continue
-            }
-            samples.append((folder.key, image, category, ImageMetadataStore.categoryID(category)))
-        }
+        let source = ClassifierSources(images: try scanImages(), require1K: true)
+        let samples = source.samples
+        var skipped = source.skipped
         guard !samples.isEmpty else {
             throw LoomError("No material folders have a consistent dataset tag and a native 1,024 × 1,024 diffuse image. Tag the materials and add their 1K diffuse images before exporting.")
         }
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: destination.path, isDirectory: &isDirectory), isDirectory.boolValue else {
-            throw LoomError("Choose an existing destination folder for the Create ML data export.")
+            throw LoomError("Choose an existing destination folder for the classifier dataset export.")
         }
         let id = UUID().uuidString.lowercased()
-        let stage = destination.appendingPathComponent(".create-ml-" + id, isDirectory: true)
-        let output = destination.appendingPathComponent("Create ML Classifier Data-" + id.prefix(8), isDirectory: true)
+        let stage = destination.appendingPathComponent(".classifier-data-" + id, isDirectory: true)
+        let output = destination.appendingPathComponent("Classifier Data-" + id.prefix(8), isDirectory: true)
         let categoryNames = samples.reduce(into: [String: String]()) { result, sample in
             if result[sample.categoryID] == nil { result[sample.categoryID] = sample.category }
         }
@@ -69,8 +56,8 @@ extension LoomProject {
                 try Task.checkCancellation()
                 // Metadata and the actual file remain authoritative until the
                 // export link is written; a concurrent edit is never ignored.
-                guard FileManager.default.fileExists(atPath: sample.image.url.path),
-                      let metadata = try ImageMetadataStore.read(sample.image.url), metadata.id == sample.image.id,
+                guard FileManager.default.fileExists(atPath: sample.file.path),
+                      let metadata = try ImageMetadataStore.read(sample.file), metadata.id == sample.imageID,
                       metadata.role == .diffuse, metadata.ignored != true,
                       metadata.category.map(ImageMetadataStore.categoryID) == sample.categoryID else {
                     skipped.append(sample.folder)
@@ -78,9 +65,9 @@ extension LoomProject {
                 }
                 let categoryFolder = stage.appendingPathComponent(categoryLabels[sample.categoryID]!, isDirectory: true)
                 try FileManager.default.createDirectory(at: categoryFolder, withIntermediateDirectories: true)
-                let filename = classifierSafeComponent(sample.folder.lastPathComponent) + "-" + classifierSafeComponent(sample.image.id) + "." + sample.image.url.pathExtension
+                let filename = classifierSafeComponent(sample.folder.lastPathComponent) + "-" + classifierSafeComponent(sample.imageID) + "." + sample.file.pathExtension
                 try FileManager.default.createSymbolicLink(at: categoryFolder.appendingPathComponent(filename),
-                                                          withDestinationURL: sample.image.url.resolvingSymlinksInPath())
+                                                          withDestinationURL: sample.file.resolvingSymlinksInPath())
                 exported += 1
                 exportedCategoryIDs.insert(sample.categoryID)
             }
@@ -106,15 +93,14 @@ extension LoomProject {
         }
     }
 
-    /// Create ML owns classifier training. Factory validates the resulting
-    /// native model and keeps it with this source folder's deployment models.
+    /// Optional import for existing Core ML classifiers.
     public func importClassifier(from modelURL: URL) async throws -> ModelArtifact {
         guard !operationActive else { throw LoomError("Finish or stop the current project operation before importing a classifier.") }
         operationActive = true
         defer { operationActive = false }
         guard ["mlmodel", "mlpackage", "mlmodelc"].contains(modelURL.pathExtension.lowercased()),
               FileManager.default.fileExists(atPath: modelURL.path) else {
-            throw LoomError("Choose a CoreML classifier exported by Create ML (.mlmodel, .mlpackage or .mlmodelc).")
+            throw LoomError("Choose a Core ML classifier (.mlmodel, .mlpackage or .mlmodelc).")
         }
         let interface = try await nativeClassifierInterface(at: modelURL)
         let current = try snapshot()
@@ -128,11 +114,13 @@ extension LoomProject {
         try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false)
         do {
             let nativePath = "model." + modelURL.pathExtension.lowercased()
+            // Retain the v1 import contract, including tensor scaling, for existing consumers.
+            let importContract = "create-ml-image-classifier-v1"
             try FileManager.default.copyItem(at: modelURL, to: stage.appendingPathComponent(nativePath))
             var descriptor: [String: Any] = ["schema": "loom-factory-model-v1", "status": "completed",
-                "kind": "classifier", "project_id": document.id, "architecture": "create-ml-image-classifier-v1",
+                "kind": "classifier", "project_id": document.id, "architecture": importContract,
                 "coreml_path": nativePath, "input_name": interface.inputName, "output_name": interface.outputName,
-                "labels": labels, "origin": "create-ml", "created_at": ISO8601DateFormatter().string(from: .now)]
+                "labels": labels, "origin": "coreml-import", "created_at": ISO8601DateFormatter().string(from: .now)]
             descriptor["input_width"] = interface.width
             descriptor["input_height"] = interface.height
             descriptor["input_color_space"] = "RGB"
@@ -143,7 +131,7 @@ extension LoomProject {
                 .write(to: stage.appendingPathComponent("model.json"), options: .atomic)
             let artifact = ModelArtifact(id: id, kind: "classifier", datasetID: nil, datasetName: nil,
                                          map: nil, directory: output, epochs: 0, loss: nil,
-                                         coreMLPath: nativePath, weightsPath: nil, architecture: "create-ml-image-classifier-v1")
+                                         coreMLPath: nativePath, weightsPath: nil, architecture: importContract)
             try JSONEncoder().encode(artifact).write(to: stage.appendingPathComponent("artifact.json"), options: .atomic)
             try Task.checkCancellation()
             try FileManager.default.moveItem(at: stage, to: output)
@@ -184,7 +172,7 @@ func classifierLabelCatalog(classes: [String], datasets: [DatasetCategory],
         })
         let possibleIDs = directIDs.union(exportedIDs)
         guard possibleIDs.count == 1, let id = possibleIDs.first, let category = categories[id]?.first else {
-            throw LoomError("The classifier's label ‘\(label)’ does not match one current source dataset. Export the current category folders and train the classifier in Create ML.")
+            throw LoomError("The classifier's label ‘\(label)’ does not match one current source dataset. Train a classifier for the current categories.")
         }
         guard usedIDs.insert(id).inserted else {
             throw LoomError("The classifier has multiple labels for the same dataset: \(category.name). Train it with one folder per dataset.")
@@ -192,7 +180,7 @@ func classifierLabelCatalog(classes: [String], datasets: [DatasetCategory],
         return ["id": id, "name": category.name, "sourceLabel": label]
     }
     guard usedIDs == Set(categories.keys) else {
-        throw LoomError("The classifier does not cover every current source dataset. Export all current category folders and train the classifier in Create ML.")
+        throw LoomError("The classifier does not cover every current source dataset. Train a classifier for the current categories.")
     }
     return result
 }
@@ -217,13 +205,16 @@ func nativeClassifierInterface(at modelURL: URL) async throws -> NativeClassifie
     try Task.checkCancellation()
     let configuration = MLModelConfiguration()
     configuration.computeUnits = .cpuOnly
-    let description = try MLModel(contentsOf: compiled, configuration: configuration).modelDescription
+    return try nativeClassifierInterface(try MLModel(contentsOf: compiled, configuration: configuration).modelDescription)
+}
+
+func nativeClassifierInterface(_ description: MLModelDescription) throws -> NativeClassifierInterface {
     guard let classes = description.classLabels as? [String], !classes.isEmpty,
           Set(classes).count == classes.count,
           classes.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
           let outputName = description.predictedFeatureName,
           description.outputDescriptionsByName[outputName]?.type == .string else {
-        throw LoomError("This model is not a string-label image classifier. Export an Image Classification model from Create ML.")
+        throw LoomError("This model is not a string-label image classifier. Choose an image classifier with category labels.")
     }
     guard description.inputDescriptionsByName.count == 1,
           let input = description.inputDescriptionsByName.first else {

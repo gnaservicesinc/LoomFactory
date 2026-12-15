@@ -238,7 +238,7 @@ public actor LoomProject {
                         map: cached.artifact.map, directory: folder, createdAt: cached.artifact.createdAt,
                         epochs: cached.artifact.epochs, loss: cached.artifact.loss,
                         coreMLPath: cached.artifact.coreMLPath, weightsPath: cached.artifact.weightsPath,
-                        architecture: cached.artifact.architecture)
+                        architecture: cached.artifact.architecture, classifierReport: cached.artifact.classifierReport)
                     nextCache[path.path] = (stamp, updated)
                     return updated
                 }
@@ -248,7 +248,7 @@ public actor LoomProject {
                 let artifact = ModelArtifact(id: saved.id, kind: saved.kind, datasetID: saved.datasetID,
                     datasetName: saved.datasetName, map: saved.map, directory: folder,
                     createdAt: saved.createdAt, epochs: saved.epochs, loss: saved.loss,
-                    coreMLPath: saved.coreMLPath, weightsPath: saved.weightsPath, architecture: saved.architecture)
+                    coreMLPath: saved.coreMLPath, weightsPath: saved.weightsPath, architecture: saved.architecture, classifierReport: saved.classifierReport)
                 if let after = FileStamp.lstat(path.path), after == stamp {
                     nextCache[path.path] = (stamp, artifact)
                 }

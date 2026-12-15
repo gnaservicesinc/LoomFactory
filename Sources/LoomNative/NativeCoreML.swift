@@ -503,7 +503,7 @@ public enum NativeCoreML {
 
 /// Minimal protobuf writer for the exported public messages. Numeric arrays
 /// use packed encoding and learned float bit patterns are preserved exactly.
-private struct CoreMLWire {
+struct CoreMLWire {
     var data = Data()
     mutating func varint(_ value: UInt64) {
         var remainder = value

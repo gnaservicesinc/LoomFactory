@@ -150,13 +150,14 @@ extension LoomProject {
         try saveModelManagement(management)
     }
 
-    public func selectClassifierVersion(runID: String) throws {
+    public func selectClassifierVersion(runID: String?) throws {
         guard !operationActive else { throw LoomError("Finish or stop the current project operation before choosing a classifier.") }
-        guard let artifact = try loadArtifacts().first(where: { $0.kind == "classifier" && $0.directory.lastPathComponent == runID }) else {
-            throw LoomError("Choose an imported classifier from this source project.")
+        if let runID {
+            guard let artifact = try loadArtifacts().first(where: { $0.kind == "classifier" && $0.directory.lastPathComponent == runID }) else {
+                throw LoomError("Choose a saved classifier from this source project.")
+            }
+            _ = try ManagedArtifactFiles.fingerprint(artifact, projectFolder: projectFolder, projectID: document.id)
         }
-        _ = try ManagedArtifactFiles.fingerprint(artifact, projectFolder: projectFolder, projectID: document.id,
-            datasets: nil)
         var management = try loadModelManagement()
         management.classifierRunID = runID
         try saveModelManagement(management)
@@ -343,6 +344,15 @@ enum ManagedArtifactFiles {
             }
             hashes.append(weightsHash)
         } else if artifact.kind == "classifier" {
+            if ClassifierNetwork(rawValue: artifact.architecture) != nil {
+                guard let weights = artifact.weightsPath, descriptor["weights_path"] as? String == weights,
+                      let declared = descriptor["weights_sha256"] as? String,
+                      descriptor["coreml_sha256"] as? String == nativeHash,
+                      try fileHash(TrainingRunFiles.containedFile(weights, directory: directory)) == declared else {
+                    throw LoomError("The classifier weights or native model changed after training.")
+                }
+                hashes.append(declared)
+            }
             guard let labels = descriptor["labels"] as? [[String: String]], !labels.isEmpty,
                   labels.allSatisfy({ label in
                       guard let id = label["id"], let name = label["name"],
