@@ -23,10 +23,7 @@ struct MissingMapsWorkspace: View {
     }
 
     var body: some View {
-        let counts = model.missingMapsCounts
-        let activeCount = model.missingMapsCategory.isEmpty
-            ? counts.total
-            : counts.byCategory[model.missingMapsCategory, default: 0]
+        let plan = model.missingMapsPlan(for: model.missingMapsCategory)
         ScrollView {
             HStack(alignment: .top, spacing: FactoryStyle.spacing) {
                 VStack(spacing: FactoryStyle.spacing) {
@@ -35,8 +32,14 @@ struct MissingMapsWorkspace: View {
                             Text("All categories").tag("")
                             ForEach(snapshot.datasets) { Text($0.name).tag($0.id) }
                         }
-                        Text("\(activeCount) aligned 4-map materials · \(activeCount * model.missingMapsSettings.samplesPerMaterial) updates per epoch")
-                            .font(.callout).foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("\(plan.materialCount) materials · \(plan.sourceSetCount) aligned 4-map sets · \(plan.visitsPerEpoch) crops per epoch")
+                                .font(.callout).foregroundStyle(.secondary)
+                            if !plan.resolutions.isEmpty {
+                                Text(plan.resolutions.map { "\($0.displayName): \($0.count)" }.joined(separator: " · "))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
                         Picker("Training pattern", selection: $model.missingMapsSettings.mode) {
                             ForEach(MissingMapsTrainingMode.allCases) { mode in
                                 Text(mode.displayName).tag(mode)
@@ -44,27 +47,46 @@ struct MissingMapsWorkspace: View {
                         }
                         Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 12) {
                             GridRow {
+                                Text("Training dimensions")
+                                Picker("Training dimensions", selection: $model.missingMapsSettings.imageSize) {
+                                    ForEach([1024, 2048, 4096], id: \.self) { value in
+                                        Text("\(value.formatted()) × \(value.formatted())").tag(value)
+                                    }
+                                }.labelsHidden()
+                                Text("Source resolutions")
+                                resolutionPicker($model.missingMapsSettings.sourceResolutionLevels)
+                            }
+                            GridRow {
+                                Text("Crops per larger image")
+                                number("Crops per larger image", $model.missingMapsSettings.cropsPerHighResImage)
+                                Text("Channels")
+                                choices("Channels", [16, 24, 32, 48, 64], $model.missingMapsSettings.width)
+                            }
+                            GridRow {
                                 Text("Epochs")
                                 number("Epochs", $model.missingMapsSettings.epochs)
-                                Text("Samples / material")
-                                number("Samples", $model.missingMapsSettings.samplesPerMaterial)
-                            }
-                            GridRow {
-                                Text("Patch")
-                                choices("Native patch size", [128, 256, 512], $model.missingMapsSettings.cropSize)
-                                Text("Channels")
-                                choices("Channels", [16, 24, 32, 48], $model.missingMapsSettings.width)
-                            }
-                            GridRow {
                                 Text("Learning rate")
                                 TextField("Learning rate", value: $model.missingMapsSettings.learningRate,
                                           format: .number.precision(.fractionLength(0...8))).textFieldStyle(.roundedBorder)
+                            }
+                            GridRow {
                                 Text("Training seed")
                                 number("Training seed", $model.missingMapsSettings.seed)
+                                Spacer()
+                                Spacer()
                             }
                         }
+                        Text("Base-size sets run once per epoch; larger 2K–16K sets draw this many distinct random crops per epoch without scaling or rotation.")
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         Toggle("Random horizontal and vertical flips", isOn: $model.missingMapsSettings.flipCrops)
-                        Text("Trains a 12-to-8 channel Compact NAF v2.1 model on aligned 4-map native patches with randomly masked input maps and physical OpenGL normal flip consistency. Use −1 for a fresh seed.")
+                        Toggle("Keep decoded images in RAM", isOn: $model.missingMapsSettings.cacheImagesInMemory)
+                        if model.missingMapsSettings.cacheImagesInMemory {
+                            HStack {
+                                Text("Image cache limit (MiB)")
+                                number("Image cache limit (MiB)", $model.missingMapsSettings.imageCacheLimitMB)
+                            }
+                        }
+                        Text("Trains a 12-to-8 channel Compact NAF v2.1 model on aligned 4-map native images and distinct random crops across selected 1K–16K sources, with OpenGL normal flip consistency. Use −1 for a fresh seed.")
                             .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         if let issue = model.missingMapsSettings.validationIssue {
                             Text(issue).foregroundStyle(.orange)
@@ -72,7 +94,7 @@ struct MissingMapsWorkspace: View {
                         FactoryActionButton(title: "Train Replacer", symbol: "play.fill", prominent: true) {
                             model.trainMissingMaps()
                         }
-                        .disabled(activeCount == 0 || model.missingMapsSettings.validationIssue != nil)
+                        .disabled(plan.sourceSetCount == 0 || model.missingMapsSettings.validationIssue != nil)
                         .accessibilityIdentifier("missingMaps.train")
                     }.disabled(model.busy)
                     if model.primaryBusy || !model.events.isEmpty { RunPanel(model: model) }
@@ -86,14 +108,14 @@ struct MissingMapsWorkspace: View {
                             }
                         }
                         let seedText = run.requestedSeed == -1 ? "\(run.settings.seed) (from −1)" : String(run.settings.seed)
-                        Text("\(run.materialCount) materials · width \(run.settings.width) · seed \(seedText)")
+                        Text("\(run.materialCount) materials · \(run.settings.imageSize.formatted()) px · width \(run.settings.width) · seed \(seedText)")
                             .font(.caption).textSelection(.enabled)
                         Divider()
                         slotRow(title: "Diffuse", url: $diffuseURL)
                         slotRow(title: "Normal (OpenGL)", url: $normalURL)
                         slotRow(title: "Roughness", url: $roughnessURL)
                         slotRow(title: "Height / Depth", url: $depthURL)
-                        Text("All supplied maps must have identical dimensions (at least 32 px and multiples of 8). Leave at least one slot empty.")
+                        Text("All supplied maps must have identical dimensions (at least 32 px, up to 16K, and multiples of 8). Leave at least one slot empty.")
                             .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         FactoryActionButton(title: "Generate Missing Maps", symbol: "wand.and.stars", prominent: true) {
                             model.replaceMissingMaps(run: run, diffuse: diffuseURL, normal: normalURL,
@@ -167,5 +189,16 @@ struct MissingMapsWorkspace: View {
 
     private func choices(_ label: String, _ values: [Int], _ binding: Binding<Int>) -> some View {
         Picker(label, selection: binding) { ForEach(values, id: \.self) { Text(String($0)).tag($0) } }.labelsHidden()
+    }
+
+    private func resolutionPicker(_ binding: Binding<Int>) -> some View {
+        Picker("Source resolution levels", selection: binding) {
+            Text("1 (base)").tag(1)
+            Text("2 (up to 2×)").tag(2)
+            Text("3 (up to 4×)").tag(3)
+            Text("4 (up to 8×)").tag(4)
+            Text("5 (up to 16×, includes 16K)").tag(5)
+            Text("Match category (all local)").tag(0)
+        }.labelsHidden()
     }
 }

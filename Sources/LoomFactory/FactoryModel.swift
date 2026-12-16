@@ -25,14 +25,14 @@ final class FactoryModel {
     var generatorCategory = ""
     var generatorRunID = ""
     private(set) var generatorRuns = [DiffuseGeneratorRun]()
-    private(set) var generatorMaterialCounts = [String: Int]()
     private(set) var generatedDiffuse: URL?
+    @ObservationIgnored private var cachedGeneratorPlan: (revision: Int, datasetID: String, imageSize: Int, levels: Int, crops: Int, plan: DiffuseGeneratorPlan)?
     var missingMapsSettings = MissingMapsSettings()
     var missingMapsCategory = ""
     var missingMapsRunID = ""
     private(set) var missingMapsRuns = [MissingMapsRun]()
     private(set) var missingMapsResult: MissingMapsResult?
-    @ObservationIgnored private var cachedMissingMapsCounts: (revision: Int, cropSize: Int, total: Int, byCategory: [String: Int])?
+    @ObservationIgnored private var cachedMissingMapsPlan: (revision: Int, datasetID: String, imageSize: Int, levels: Int, crops: Int, plan: MissingMapsPlan)?
     var materialDatasetID = ""
     var coverageEntryID: String?
     var coverageCandidateRunID: String?
@@ -476,15 +476,15 @@ final class FactoryModel {
         generatorCategory = ""
         generatorRunID = ""
         generatorRuns = []
-        generatorMaterialCounts = [:]
         generatorSettings = DiffuseGeneratorSettings()
         generatedDiffuse = nil
+        cachedGeneratorPlan = nil
         missingMapsCategory = ""
         missingMapsRunID = ""
         missingMapsRuns = []
         missingMapsSettings = MissingMapsSettings()
         missingMapsResult = nil
-        cachedMissingMapsCounts = nil
+        cachedMissingMapsPlan = nil
         selectedDatasetID = ""
         selectedMap = .depth
         trainingStartMode = .checkpoint
@@ -1285,17 +1285,36 @@ final class FactoryModel {
         return plan
     }
 
-    var missingMapsCounts: (total: Int, byCategory: [String: Int]) {
+    func generatorPlan(for datasetID: String) -> DiffuseGeneratorPlan {
         let images = snapshot?.images ?? []
-        let size = missingMapsSettings.cropSize
-        if let cachedMissingMapsCounts,
-           cachedMissingMapsCounts.revision == presentationRevision,
-           cachedMissingMapsCounts.cropSize == size {
-            return (cachedMissingMapsCounts.total, cachedMissingMapsCounts.byCategory)
+        let config = generatorSettings
+        if let cached = cachedGeneratorPlan,
+           cached.revision == presentationRevision,
+           cached.datasetID == datasetID,
+           cached.imageSize == config.imageSize,
+           cached.levels == config.sourceResolutionLevels,
+           cached.crops == config.cropsPerHighResImage {
+            return cached.plan
         }
-        let counts = MissingMapsQuadruple.counts(images: images, minimumSize: size)
-        cachedMissingMapsCounts = (presentationRevision, size, counts.total, counts.byCategory)
-        return counts
+        let plan = DiffuseGeneratorPlan.plan(images: images, datasetID: datasetID, settings: config)
+        cachedGeneratorPlan = (presentationRevision, datasetID, config.imageSize, config.sourceResolutionLevels, config.cropsPerHighResImage, plan)
+        return plan
+    }
+
+    func missingMapsPlan(for datasetID: String) -> MissingMapsPlan {
+        let images = snapshot?.images ?? []
+        let config = missingMapsSettings
+        if let cached = cachedMissingMapsPlan,
+           cached.revision == presentationRevision,
+           cached.datasetID == datasetID,
+           cached.imageSize == config.imageSize,
+           cached.levels == config.sourceResolutionLevels,
+           cached.crops == config.cropsPerHighResImage {
+            return cached.plan
+        }
+        let plan = MissingMapsPlan.plan(images: images, datasetID: datasetID, settings: config)
+        cachedMissingMapsPlan = (presentationRevision, datasetID, config.imageSize, config.sourceResolutionLevels, config.cropsPerHighResImage, plan)
+        return plan
     }
 
     func trainMissingMaps() {
@@ -1748,7 +1767,6 @@ final class FactoryModel {
             (imagesChanged ? FactoryBrowserIndex(snapshot: value) : oldIndex,
              FactorySnapshotFiles(snapshot: value, existingExport: existingExport),
              DiffuseGeneratorRun.saved(in: value),
-             imagesChanged ? ClassifierDataPlan(images: value.images, settings: ClassifierSettings()).categories : nil,
              MissingMapsRun.saved(in: value))
         }.value
         guard generation == current, adoptionSerial == expectedAdoption else { return }
@@ -1756,15 +1774,16 @@ final class FactoryModel {
         let currentModels = Set(value.modelVersions.filter { $0.isActive }.map(\.id))
         if snapshot != nil, previousModels != currentModels || snapshot?.modelCoverage != value.modelCoverage { invalidateExportedPackage() }
         if generatorRuns != prepared.2 { generatorRuns = prepared.2 }
-        if missingMapsRuns != prepared.4 { missingMapsRuns = prepared.4 }
+        if missingMapsRuns != prepared.3 { missingMapsRuns = prepared.3 }
         comparisonImageRevisions = prepared.1.imageRevisions
         if previewRevisions != prepared.1.imageRevisions { previewRevisions = prepared.1.imageRevisions }
         if imagesChanged {
-            generatorMaterialCounts = Dictionary(uniqueKeysWithValues: (prepared.3 ?? []).map { ($0.id, $0.training + $0.validation) })
             browserIndex = prepared.0
             presentationRevision += 1
             browserProjection = nil
             cachedTrainingPlan = nil
+            cachedGeneratorPlan = nil
+            cachedMissingMapsPlan = nil
         }
         // An unchanged poll must not rebuild the mounted browser and previews.
         if snapshot?.sourceURL != value.sourceURL || snapshot?.settings != value.settings ||

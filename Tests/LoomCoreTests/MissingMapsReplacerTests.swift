@@ -48,13 +48,15 @@ final class MissingMapsReplacerTests: XCTestCase {
         let project = try LoomProject(sourceFolder: root)
         var settings = MissingMapsSettings()
         settings.width = 16
-        settings.cropSize = 128
+        settings.imageSize = 64
+        settings.sourceResolutionLevels = 1
+        settings.cropsPerHighResImage = 2
         settings.epochs = 1
-        settings.samplesPerMaterial = 2
         settings.mode = .anyMissing
 
         let run = try await project.trainMissingMapsReplacer(datasetID: "", settings: settings) { _ in }
         XCTAssertEqual(run.materialCount, 1)
+        XCTAssertEqual(run.sourceImageCount, 1)
         XCTAssertEqual(run.updates, 2)
         XCTAssertTrue(run.loss.isFinite)
         XCTAssertGreaterThanOrEqual(run.settings.seed, 0)
@@ -137,5 +139,75 @@ final class MissingMapsReplacerTests: XCTestCase {
         XCTAssertEqual(output.count, expected.count)
         let maxError = expected.indices.map { abs(expected[$0] - output[$0].floatValue) }.max()!
         XCTAssertLessThan(maxError, 0.0005)
+    }
+
+    func testMultiResolutionDiscoveryDistinctCropsAndLegacyDecoding() async throws {
+        let defaults = MissingMapsSettings()
+        XCTAssertEqual(defaults.imageSize, 1024)
+        XCTAssertEqual(defaults.sourceResolutionLevels, 1)
+        XCTAssertEqual(defaults.cropsPerHighResImage, 1)
+        XCTAssertFalse(defaults.flipCrops)
+        XCTAssertTrue(defaults.cacheImagesInMemory)
+
+        let legacyJSON = """
+        {"cropSize": 256, "samplesPerMaterial": 4, "epochs": 10, "width": 32, "learningRate": 0.0002, "mode": "any-missing", "flipCrops": true, "seed": 42}
+        """
+        let decoded = try JSONDecoder().decode(MissingMapsSettings.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.imageSize, 256)
+        XCTAssertEqual(decoded.cropsPerHighResImage, 4)
+        XCTAssertTrue(decoded.flipCrops)
+        XCTAssertNil(decoded.validationIssue)
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("missing-multires-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent("Bricks02")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for side in [128, 256] {
+            let area = side * side
+            let diff = [Float](repeating: 0.4, count: 3 * area)
+            var norm = [Float](repeating: 0.5, count: 3 * area)
+            for p in 0..<area { norm[2 * area + p] = 1.0 }
+            let scalar = [Float](repeating: 0.6, count: area)
+            let d = folder.appendingPathComponent("b_\(side)_diff.png")
+            let n = folder.appendingPathComponent("b_\(side)_nor_gl.png")
+            let r = folder.appendingPathComponent("b_\(side)_rough.png")
+            let h = folder.appendingPathComponent("b_\(side)_disp.png")
+            try ModelTestImage.writePNG(diff, channels: 3, width: side, height: side, to: d)
+            try ModelTestImage.writePNG(norm, channels: 3, width: side, height: side, to: n)
+            try ModelTestImage.writePNG(scalar, channels: 1, width: side, height: side, to: r)
+            try ModelTestImage.writePNG(scalar, channels: 1, width: side, height: side, to: h)
+            for (url, role) in [(d, MapRole.diffuse), (n, .normal), (r, .roughness), (h, .depth)] {
+                try ImageMetadataStore.write(.init(pairingKey: "b_\(side)", role: role, category: "Bricks"), to: url)
+            }
+        }
+
+        let project = try LoomProject(sourceFolder: root)
+        let snap = try await project.snapshot()
+
+        var baseSettings = MissingMapsSettings()
+        baseSettings.imageSize = 128
+        baseSettings.sourceResolutionLevels = 1
+        baseSettings.cropsPerHighResImage = 3
+        let basePlan = MissingMapsPlan.plan(images: snap.images, datasetID: "", settings: baseSettings)
+        XCTAssertEqual(basePlan.materialCount, 1)
+        XCTAssertEqual(basePlan.sourceSetCount, 1)
+        XCTAssertEqual(basePlan.visitsPerEpoch, 1)
+
+        var multiSettings = baseSettings
+        multiSettings.width = 16
+        multiSettings.epochs = 1
+        multiSettings.sourceResolutionLevels = 2
+        multiSettings.flipCrops = true
+        multiSettings.seed = 42
+        let multiPlan = MissingMapsPlan.plan(images: snap.images, datasetID: "", settings: multiSettings)
+        XCTAssertEqual(multiPlan.materialCount, 1)
+        XCTAssertEqual(multiPlan.sourceSetCount, 2)
+        XCTAssertEqual(multiPlan.visitsPerEpoch, 4)
+        XCTAssertEqual(multiPlan.resolutions.map(\.width), [128, 256])
+
+        let run = try await project.trainMissingMapsReplacer(datasetID: "", settings: multiSettings) { _ in }
+        XCTAssertEqual(run.materialCount, 1)
+        XCTAssertEqual(run.sourceImageCount, 2)
+        XCTAssertEqual(run.updates, 4)
     }
 }

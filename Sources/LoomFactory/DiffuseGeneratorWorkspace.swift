@@ -13,6 +13,7 @@ struct DiffuseGeneratorWorkspace: View {
     private var current: DiffuseGeneratorRun? { runs.first { $0.id == model.generatorRunID } ?? runs.first }
 
     var body: some View {
+        let plan = model.generatorCategory.isEmpty ? nil : model.generatorPlan(for: model.generatorCategory)
         ScrollView {
             HStack(alignment: .top, spacing: FactoryStyle.spacing) {
                 VStack(spacing: FactoryStyle.spacing) {
@@ -21,36 +22,65 @@ struct DiffuseGeneratorWorkspace: View {
                             Text("Choose a category").tag("")
                             ForEach(snapshot.datasets) { Text($0.name).tag($0.id) }
                         }
-                        let count = model.generatorMaterialCounts[model.generatorCategory, default: 0]
-                        Text("\(count) native materials · \(count * model.generatorSettings.samplesPerMaterial) updates per epoch")
-                            .font(.callout).foregroundStyle(.secondary)
+                        if let plan {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("\(plan.materialCount) materials · \(plan.sourceImageCount) diffuse maps · \(plan.visitsPerEpoch) crops per epoch")
+                                    .font(.callout).foregroundStyle(.secondary)
+                                if !plan.resolutions.isEmpty {
+                                    Text(plan.resolutions.map { "\($0.displayName): \($0.count)" }.joined(separator: " · "))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                        } else {
+                            Text("Choose a category to inspect available native resolutions.")
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
                         Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 12) {
+                            GridRow {
+                                Text("Training dimensions")
+                                Picker("Training dimensions", selection: $model.generatorSettings.imageSize) {
+                                    ForEach([1024, 2048, 4096], id: \.self) { value in
+                                        Text("\(value.formatted()) × \(value.formatted())").tag(value)
+                                    }
+                                }.labelsHidden()
+                                Text("Source resolutions")
+                                resolutionPicker($model.generatorSettings.sourceResolutionLevels)
+                            }
+                            GridRow {
+                                Text("Crops per larger image")
+                                number("Crops per larger image", $model.generatorSettings.cropsPerHighResImage)
+                                Text("Channels")
+                                choices("Channels", [16, 24, 32, 48, 64], $model.generatorSettings.width)
+                            }
                             GridRow {
                                 Text("Epochs")
                                 number("Epochs", $model.generatorSettings.epochs)
-                                Text("Samples / material")
-                                number("Samples", $model.generatorSettings.samplesPerMaterial)
-                            }
-                            GridRow {
-                                Text("Patch")
-                                choices("Native patch size", [128, 256, 512], $model.generatorSettings.cropSize)
-                                Text("Channels")
-                                choices("Channels", [16, 24, 32, 48], $model.generatorSettings.width)
-                            }
-                            GridRow {
                                 Text("Learning rate")
                                 TextField("Learning rate", value: $model.generatorSettings.learningRate,
                                           format: .number.precision(.fractionLength(0...8))).textFieldStyle(.roundedBorder)
+                            }
+                            GridRow {
                                 Text("Training seed")
                                 number("Training seed", $model.generatorSettings.seed)
+                                Spacer()
+                                Spacer()
                             }
                         }
-                        Toggle("Random horizontal flips", isOn: $model.generatorSettings.flipHorizontal)
-                        Text("Trains a 7-stage Compact NAF v2.1 U-Net from isotropic noise to clean RGB velocity on native patches from tagged 1K+ diffuse maps. Use −1 for a new seed.")
+                        Text("Base-size sources run once per epoch; larger 2K–16K sources draw this many distinct random crops per epoch without scaling or rotation.")
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        Toggle("Randomly flip crops (horizontal and vertical)", isOn: $model.generatorSettings.flipCrops)
+                        Toggle("Keep decoded images in RAM", isOn: $model.generatorSettings.cacheImagesInMemory)
+                        if model.generatorSettings.cacheImagesInMemory {
+                            HStack {
+                                Text("Image cache limit (MiB)")
+                                number("Image cache limit (MiB)", $model.generatorSettings.imageCacheLimitMB)
+                            }
+                        }
+                        Text("Trains a 7-stage Compact NAF v2.1 U-Net from isotropic noise to clean RGB velocity using native images and distinct random crops across selected 1K–16K sources. Use −1 for a new seed.")
                             .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         if let issue = model.generatorSettings.validationIssue { Text(issue).foregroundStyle(.orange) }
                         FactoryActionButton(title: "Train Generator", symbol: "play.fill", prominent: true) { model.trainGenerator() }
-                            .disabled(count == 0 || model.generatorSettings.validationIssue != nil)
+                            .disabled((plan?.sourceImageCount ?? 0) == 0 || model.generatorSettings.validationIssue != nil)
                             .accessibilityIdentifier("diffuse.train")
                     }.disabled(model.busy)
                     if model.primaryBusy || !model.events.isEmpty { RunPanel(model: model) }
@@ -63,7 +93,8 @@ struct DiffuseGeneratorWorkspace: View {
                             }
                         }
                         let seedText = run.requestedSeed == -1 ? "\(run.settings.seed) (from −1)" : String(run.settings.seed)
-                        Text("\(run.materialCount) materials · width \(run.settings.width) · seed \(seedText)").font(.caption).textSelection(.enabled)
+                        Text("\(run.materialCount) materials · \(run.settings.imageSize.formatted()) px · width \(run.settings.width) · seed \(seedText)")
+                            .font(.caption).textSelection(.enabled)
                         Grid(alignment: .leading) {
                             GridRow { Text("Size"); choices("Map size", [1024, 2048], $size) }
                             GridRow { Text("Steps"); number("Steps", $steps) }
@@ -100,5 +131,16 @@ struct DiffuseGeneratorWorkspace: View {
 
     private func choices(_ label: String, _ values: [Int], _ binding: Binding<Int>) -> some View {
         Picker(label, selection: binding) { ForEach(values, id: \.self) { Text(String($0)).tag($0) } }.labelsHidden()
+    }
+
+    private func resolutionPicker(_ binding: Binding<Int>) -> some View {
+        Picker("Source resolution levels", selection: binding) {
+            Text("1 (base)").tag(1)
+            Text("2 (up to 2×)").tag(2)
+            Text("3 (up to 4×)").tag(3)
+            Text("4 (up to 8×)").tag(4)
+            Text("5 (up to 16×, includes 16K)").tag(5)
+            Text("Match category (all local)").tag(0)
+        }.labelsHidden()
     }
 }

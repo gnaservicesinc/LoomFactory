@@ -4,7 +4,7 @@
 
 ## Training data and patterns
 
-Training discovers aligned four-map material sets (`diffuse`, OpenGL `normal`, `roughness` and `depth` at matching native dimensions) in the current source folder. Each folder contributes one set (its smallest qualifying native grid of at least the training patch size). Review flags and notes do not affect training membership; DirectX normals and ignored files are excluded.
+Training discovers aligned four-map material sets (`diffuse`, OpenGL `normal`, `roughness` and `depth` at matching native dimensions of at least **Training dimensions**, default 1,024 × 1,024) across selected **Source resolution levels** (1× base through 16× / 16K or all aligned local resolutions). Base-size sets run once per epoch, while larger 2K–16K sets draw **Crops per larger image** (1–16) distinct non-repeating random native crops per epoch using the same deterministic permutation and bounded RAM image cache as the **Training** tab. Review flags and notes do not affect training membership; DirectX normals and ignored files are excluded.
 
 Choose **All categories** or one specific category, then choose a training pattern:
 - **Any 1, 2, or 3 missing maps** (default): samples any subset of 1–3 missing maps each step so one model handles single missing maps, pairs of missing maps (such as normal + roughness), or geometry-only inputs.

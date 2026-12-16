@@ -2,21 +2,99 @@ import Foundation
 import LoomNative
 
 public struct DiffuseGeneratorSettings: Codable, Equatable, Sendable {
-    public var epochs = 200
+    public var imageSize = 1024
+    /// One selects each material's smallest usable diffuse grid; two through
+    /// five also allow grids up to 2x, 4x, 8x and 16x that size. Zero keeps
+    /// all local source grids.
+    public var sourceResolutionLevels = 1
+    public var cropsPerHighResImage = 1
+    public var epochs = 50
     public var width = 32
     public var blocks = 1
-    public var cropSize = 256
-    public var samplesPerMaterial = 4
     public var learningRate = 0.0002
-    public var flipHorizontal = true
+    public var flipCrops = false
+    public var cacheImagesInMemory = true
+    public var imageCacheLimitMB = TrainingSettings.recommendedImageCacheLimitMB
     public var seed = -1
+
     public init() {}
 
+    enum CodingKeys: String, CodingKey {
+        case imageSize, sourceResolutionLevels, cropsPerHighResImage, epochs, width, blocks, learningRate
+        case flipCrops, cacheImagesInMemory, imageCacheLimitMB, seed
+    }
+
+    private enum LegacyCodingKeys: String, CodingKey {
+        case cropSize, samplesPerMaterial, flipHorizontal
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let legacy = try decoder.container(keyedBy: LegacyCodingKeys.self)
+        let d = DiffuseGeneratorSettings()
+        imageSize = try c.decodeIfPresent(Int.self, forKey: .imageSize)
+            ?? legacy.decodeIfPresent(Int.self, forKey: .cropSize)
+            ?? d.imageSize
+        sourceResolutionLevels = try c.decodeIfPresent(Int.self, forKey: .sourceResolutionLevels)
+            ?? d.sourceResolutionLevels
+        if let crops = try c.decodeIfPresent(Int.self, forKey: .cropsPerHighResImage) {
+            cropsPerHighResImage = crops
+        } else if let samples = try legacy.decodeIfPresent(Int.self, forKey: .samplesPerMaterial) {
+            cropsPerHighResImage = min(16, max(1, samples))
+        } else {
+            cropsPerHighResImage = d.cropsPerHighResImage
+        }
+        epochs = try c.decodeIfPresent(Int.self, forKey: .epochs) ?? d.epochs
+        width = try c.decodeIfPresent(Int.self, forKey: .width) ?? d.width
+        blocks = try c.decodeIfPresent(Int.self, forKey: .blocks) ?? d.blocks
+        learningRate = try c.decodeIfPresent(Double.self, forKey: .learningRate) ?? d.learningRate
+        flipCrops = try c.decodeIfPresent(Bool.self, forKey: .flipCrops)
+            ?? legacy.decodeIfPresent(Bool.self, forKey: .flipHorizontal)
+            ?? d.flipCrops
+        cacheImagesInMemory = try c.decodeIfPresent(Bool.self, forKey: .cacheImagesInMemory) ?? d.cacheImagesInMemory
+        imageCacheLimitMB = try c.decodeIfPresent(Int.self, forKey: .imageCacheLimitMB) ?? d.imageCacheLimitMB
+        seed = try c.decodeIfPresent(Int.self, forKey: .seed) ?? d.seed
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(imageSize, forKey: .imageSize)
+        try c.encode(sourceResolutionLevels, forKey: .sourceResolutionLevels)
+        try c.encode(cropsPerHighResImage, forKey: .cropsPerHighResImage)
+        try c.encode(epochs, forKey: .epochs)
+        try c.encode(width, forKey: .width)
+        try c.encode(blocks, forKey: .blocks)
+        try c.encode(learningRate, forKey: .learningRate)
+        try c.encode(flipCrops, forKey: .flipCrops)
+        try c.encode(cacheImagesInMemory, forKey: .cacheImagesInMemory)
+        try c.encode(imageCacheLimitMB, forKey: .imageCacheLimitMB)
+        try c.encode(seed, forKey: .seed)
+    }
+
     public var validationIssue: String? {
-        guard (1...10000).contains(epochs), [16, 24, 32, 48].contains(width), blocks == 1,
-              [128, 256, 512].contains(cropSize), (1...100).contains(samplesPerMaterial),
-              (0.000001...0.01).contains(learningRate), seed >= -1 else {
-            return "Use 1–10,000 epochs, 1–100 samples per material, a learning rate of 0.000001–0.01 and a seed of −1 or greater."
+        if !(32...8192).contains(imageSize) || imageSize % 8 != 0 {
+            return "Training dimensions must be between 32 and 8,192 pixels and multiples of 8."
+        }
+        if !(0...5).contains(sourceResolutionLevels) {
+            return "Source resolution levels must be one to five, or all available."
+        }
+        if !(1...16).contains(cropsPerHighResImage) {
+            return "Crops per larger image must be between 1 and 16."
+        }
+        if !(1...100_000).contains(epochs) {
+            return "Epochs must be between 1 and 100,000."
+        }
+        if !(8...256).contains(width) || blocks != 1 {
+            return "Channels must be 8–256 for Compact NAF v2.1."
+        }
+        if !learningRate.isFinite || !(0 < learningRate && learningRate <= 0.01) {
+            return "Learning rate must be greater than zero and at most 0.01."
+        }
+        if cacheImagesInMemory && (imageCacheLimitMB < 1 || imageCacheLimitMB > Int.max / (1024 * 1024)) {
+            return "Image cache limit must be a positive number of MiB."
+        }
+        if !(-1...Int(Int32.max)).contains(seed) {
+            return "Random seed must be -1 for a new system seed, or zero to 2,147,483,647."
         }
         return nil
     }
@@ -30,6 +108,88 @@ public struct DiffuseGeneratorSettings: Codable, Equatable, Sendable {
     }
 }
 
+public struct DiffuseGeneratorSample: Sendable, Equatable {
+    public let folder: URL
+    public let file: URL
+    public let imageID: String
+    public let category: String
+    public let categoryID: String
+    public let width: Int
+    public let height: Int
+}
+
+public struct DiffuseGeneratorResolutionCount: Identifiable, Sendable, Equatable {
+    public let width: Int
+    public let height: Int
+    public let count: Int
+    public var id: String { "\(width)x\(height)" }
+    public var displayName: String { "\(width.formatted()) × \(height.formatted())" }
+}
+
+public struct DiffuseGeneratorPlan: Sendable, Equatable {
+    public let materialCount: Int
+    public let sourceImageCount: Int
+    public let visitsPerEpoch: Int
+    public let resolutions: [DiffuseGeneratorResolutionCount]
+    public let samples: [DiffuseGeneratorSample]
+
+    static func visitsPerEpoch(for sample: DiffuseGeneratorSample, imageSize: Int, highResMultiplier: Int) -> Int {
+        guard highResMultiplier > 1,
+              sample.width > imageSize || sample.height > imageSize else { return 1 }
+        return highResMultiplier
+    }
+
+    public static func plan(images: [SourceImage], datasetID: String, settings: DiffuseGeneratorSettings) -> Self {
+        let active = images.filter { !$0.ignored }
+        let byFolder = Dictionary(grouping: active) { $0.url.deletingLastPathComponent().standardizedFileURL }
+        var selected: [DiffuseGeneratorSample] = []
+        for folder in byFolder.keys.sorted(by: { $0.path < $1.path }) {
+            let members = byFolder[folder]!
+            let tags = Dictionary(grouping: members.compactMap(\.category), by: ImageMetadataStore.categoryID)
+            guard tags.count == 1, let id = tags.keys.first,
+                  let category = tags[id]?.sorted().first,
+                  !category.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                continue
+            }
+            if !datasetID.isEmpty && id != datasetID { continue }
+            let candidates = members.filter {
+                $0.role == .diffuse && $0.category.map(ImageMetadataStore.categoryID) == id
+                    && $0.width >= settings.imageSize && $0.height >= settings.imageSize
+            }.sorted { $0.url.path < $1.url.path }
+            guard !candidates.isEmpty else { continue }
+            let filtered: [SourceImage]
+            if settings.sourceResolutionLevels > 0 {
+                let factor = 1 << (min(settings.sourceResolutionLevels, 5) - 1)
+                let base = candidates.map { min($0.width, $0.height) }.min() ?? 0
+                let (maximum, overflow) = base.multipliedReportingOverflow(by: factor)
+                let limit = overflow ? Int.max : maximum
+                filtered = candidates.filter { min($0.width, $0.height) <= limit }
+            } else {
+                filtered = candidates
+            }
+            for image in filtered {
+                selected.append(DiffuseGeneratorSample(folder: folder, file: image.url, imageID: image.id,
+                    category: category, categoryID: id, width: image.width, height: image.height))
+            }
+        }
+        let materials = Set(selected.map(\.folder)).count
+        let visits = selected.reduce(0) {
+            $0 + visitsPerEpoch(for: $1, imageSize: settings.imageSize, highResMultiplier: settings.cropsPerHighResImage)
+        }
+        let grouped = Dictionary(grouping: selected) { "\($0.width)x\($0.height)" }
+        let counts = grouped.values.compactMap { list -> DiffuseGeneratorResolutionCount? in
+            guard let first = list.first else { return nil }
+            return DiffuseGeneratorResolutionCount(width: first.width, height: first.height, count: list.count)
+        }.sorted {
+            let left = min($0.width, $0.height), right = min($1.width, $1.height)
+            if left != right { return left < right }
+            return $0.width == $1.width ? $0.height < $1.height : $0.width < $1.width
+        }
+        return DiffuseGeneratorPlan(materialCount: materials, sourceImageCount: selected.count,
+                                    visitsPerEpoch: visits, resolutions: counts, samples: selected)
+    }
+}
+
 public struct DiffuseGeneratorRun: Codable, Identifiable, Sendable, Equatable {
     public let id: String
     public let projectID: String
@@ -38,6 +198,7 @@ public struct DiffuseGeneratorRun: Codable, Identifiable, Sendable, Equatable {
     public let settings: DiffuseGeneratorSettings
     public let createdAt: Date
     public let materialCount: Int
+    public var sourceImageCount: Int? = nil
     public let updates: Int
     public let loss: Double
     public let weightsSHA256: String
@@ -100,21 +261,21 @@ enum DiffuseFlow {
         return max(0.001, min(0.999, 1 / (1 + exp(-z))))
     }
 
-    static func trainingPair(_ sample: ClassifierSample, side: Int, flipHorizontal: Bool, cache: NativeImageCache,
+    static func trainingPair(_ sample: DiffuseGeneratorSample, crop: NativeCropTransform, cache: NativeImageCache,
                              random: inout FactoryRandom, cancellation: NativeCancellation) throws -> ([Float], [Float]) {
-        let crop = NativeCropTransform(x: Int.random(in: 0...(sample.width - side), using: &random),
-                                       y: Int.random(in: 0...(sample.height - side), using: &random), size: side)
-        let image = try NativeImages.readRGBCrop(from: sample.file, crop: crop, imageCache: cache, cancellation: cancellation)
+        let pureCrop = NativeCropTransform(x: crop.x, y: crop.y, size: crop.size)
+        let image = try NativeImages.readRGBCrop(from: sample.file, crop: pureCrop, imageCache: cache, cancellation: cancellation)
+        let side = crop.size
         let area = side * side
-        let flip = flipHorizontal && (random.next() & 1 == 1)
         let time = logitNormalTime(random: &random)
         let noise = gaussianNoise(count: 3 * area, random: &random)
         var input = [Float](repeating: time, count: 4 * area)
         var target = [Float](repeating: 0, count: 3 * area)
         for y in 0..<side {
+            let srcY = crop.verticalFlip ? (side - 1 - y) : y
             for x in 0..<side {
-                let srcX = flip ? (side - 1 - x) : x
-                let srcPixel = y * side + srcX
+                let srcX = crop.horizontalFlip ? (side - 1 - x) : x
+                let srcPixel = srcY * side + srcX
                 let dstPixel = y * side + x
                 for channel in 0..<3 {
                     let offset = channel * area + dstPixel
@@ -161,6 +322,12 @@ enum DiffuseFlow {
     }
 }
 
+private struct DiffuseVisit: Sendable {
+    let sampleIndex: Int
+    let repeatIndex: Int
+    let repeatsPerEpoch: Int
+}
+
 extension LoomProject {
     public func trainDiffuseGenerator(datasetID: String, settings requested: DiffuseGeneratorSettings,
                                       progress: @escaping @Sendable (TrainingEvent) -> Void) async throws -> DiffuseGeneratorRun {
@@ -175,14 +342,22 @@ extension LoomProject {
         if resolved.seed == -1 { resolved.seed = Int.random(in: 0...Int(Int32.max)) }
         let settings = resolved
         let architecture = try settings.architecture
-        func samples() throws -> [ClassifierSample] {
-            ClassifierSources(images: try scanImages(), minimumSize: 1024).samples.filter { $0.categoryID == datasetID }
+        func discoverPlan() throws -> DiffuseGeneratorPlan {
+            DiffuseGeneratorPlan.plan(images: try scanImages(), datasetID: datasetID, settings: settings)
         }
-        let source = try samples()
-        guard let category = source.first?.category else { throw LoomError("Choose a category with tagged native diffuse maps of at least 1K.") }
+        let plan = try discoverPlan()
+        let source = plan.samples
+        guard let category = source.first?.category else {
+            throw LoomError("Choose a category with tagged diffuse maps at least \(settings.imageSize) × \(settings.imageSize).")
+        }
         let stamps = try source.map { sample in
             guard let stamp = FileStamp.stat(sample.file.path) else { throw LoomError("A diffuse training source disappeared.") }
             return stamp
+        }
+        let epochTemplate: [DiffuseVisit] = source.indices.flatMap { sampleIndex in
+            let repeats = DiffuseGeneratorPlan.visitsPerEpoch(for: source[sampleIndex], imageSize: settings.imageSize,
+                                                              highResMultiplier: settings.cropsPerHighResImage)
+            return (0..<repeats).map { DiffuseVisit(sampleIndex: sampleIndex, repeatIndex: $0, repeatsPerEpoch: repeats) }
         }
         let runID = UUID().uuidString.lowercased()
         let folder = projectFolder.appendingPathComponent("diffuse-generators/" + runID, isDirectory: true)
@@ -200,12 +375,17 @@ extension LoomProject {
                     scalarLoss: .linearDetailV1, emaDecay: 0.995)
                 let session = try NativeTrainingSession(architecture: architecture, options: options,
                     seed: UInt64(settings.seed), cancellation: token)
-                let cache = NativeImageCache(policy: .bounded(byteLimit: 512 * 1024 * 1024))
+                let cache = NativeImageCache(policy: settings.cacheImagesInMemory
+                    ? .bounded(byteLimit: settings.imageCacheLimitMB * 1024 * 1024) : .stream)
+                defer { cache.clear(); NativeImages.clearDecodedPixelCache() }
                 var random = FactoryRandom(seed: UInt64(settings.seed))
-                let stepsPerEpoch = settings.samplesPerMaterial * source.count
+                var augmentation = NativeAugmentationPlan(seed: settings.seed, cropRefresh: "per_epoch",
+                                                          augmentationRefresh: "per_epoch")
+                let stepsPerEpoch = epochTemplate.count
                 let total = settings.epochs * stepsPerEpoch
                 var lastLoss = 0.0
-                progress(.init(type: "start", message: "\(category) · \(source.count) diffuse maps · seed \(settings.seed)",
+                progress(.init(type: "start",
+                               message: "\(category) · \(plan.materialCount) materials · \(plan.sourceImageCount) diffuse maps · \(stepsPerEpoch) crops/epoch · seed \(settings.seed)",
                                progress: 0, totalUpdates: total))
                 func selectedWeights() throws -> [String: NativeTensor] {
                     if session.updateCount >= 10, let ema = try session.emaWeights() { return ema }
@@ -217,35 +397,38 @@ extension LoomProject {
                         "updates": String(session.updateCount), "seed": String(settings.seed)])
                 }
                 do {
-                    for epoch in 1...settings.epochs {
+                    for epoch in 0..<settings.epochs {
                         var loss = 0.0
-                        for _ in 0..<settings.samplesPerMaterial {
-                            for index in source.indices.shuffled(using: &random) {
-                                try token.check()
-                                let sample = source[index]
-                                guard let current = FileStamp.stat(sample.file.path), current.sameContent(as: stamps[index]),
-                                      let tag = try ImageMetadataStore.read(sample.file), tag.id == sample.imageID,
-                                      tag.category.map(ImageMetadataStore.categoryID) == datasetID,
-                                      tag.ignored != true, tag.role == .diffuse else {
-                                    throw LoomError("A diffuse source or tag changed. Refresh and train again.")
-                                }
-                                let rate = NativeTrainingOptions.learningRate(base: settings.learningRate,
-                                    step: session.updateCount, totalSteps: total, stepsPerEpoch: stepsPerEpoch,
-                                    warmupEpochs: 0, schedule: "cosine", minimumRatio: 0.05)
-                                let pair = try DiffuseFlow.trainingPair(sample, side: settings.cropSize,
-                                    flipHorizontal: settings.flipHorizontal, cache: cache,
-                                    random: &random, cancellation: token)
-                                let step = try session.trainStep(input: pair.0, target: pair.1, batchSize: 1, height: settings.cropSize,
-                                                                 width: settings.cropSize, learningRate: rate)
-                                loss += step.loss
-                                progress(.init(type: "step", message: "Epoch \(epoch) of \(settings.epochs) · \(sample.folder.lastPathComponent)",
-                                    progress: 0.98 * Double(session.updateCount) / Double(total), epoch: epoch,
-                                    learningRate: rate, stepLoss: step.loss, update: session.updateCount, totalUpdates: total))
+                        for visit in epochTemplate.shuffled(using: &random) {
+                            try token.check()
+                            let sample = source[visit.sampleIndex]
+                            guard let current = FileStamp.stat(sample.file.path), current.sameContent(as: stamps[visit.sampleIndex]),
+                                  let tag = try ImageMetadataStore.read(sample.file), tag.id == sample.imageID,
+                                  tag.category.map(ImageMetadataStore.categoryID) == datasetID,
+                                  tag.ignored != true, tag.role == .diffuse else {
+                                throw LoomError("A diffuse source or tag changed. Refresh and train again.")
                             }
+                            let rate = NativeTrainingOptions.learningRate(base: settings.learningRate,
+                                step: session.updateCount, totalSteps: total, stepsPerEpoch: stepsPerEpoch,
+                                warmupEpochs: 0, schedule: "cosine", minimumRatio: 0.05)
+                            let crop = try augmentation.transform(sampleID: sample.imageID, epoch: epoch,
+                                width: sample.width, height: sample.height, size: settings.imageSize,
+                                flip: settings.flipCrops, rotate: false,
+                                repeatIndex: visit.repeatIndex, repeatsPerEpoch: visit.repeatsPerEpoch)
+                            let stepResult = try autoreleasepool {
+                                let pair = try DiffuseFlow.trainingPair(sample, crop: crop, cache: cache,
+                                    random: &random, cancellation: token)
+                                return try session.trainStep(input: pair.0, target: pair.1, batchSize: 1,
+                                    height: settings.imageSize, width: settings.imageSize, learningRate: rate)
+                            }
+                            loss += stepResult.loss
+                            progress(.init(type: "step", message: "Epoch \(epoch + 1) of \(settings.epochs) · \(sample.folder.lastPathComponent)",
+                                progress: 0.98 * Double(session.updateCount) / Double(total), epoch: epoch + 1,
+                                learningRate: rate, stepLoss: stepResult.loss, update: session.updateCount, totalUpdates: total))
                         }
                         try checkpoint()
                         lastLoss = loss / Double(stepsPerEpoch)
-                        progress(.init(type: "epoch", message: "Epoch \(epoch) · velocity structure error \(lastLoss)", epoch: epoch, loss: lastLoss))
+                        progress(.init(type: "epoch", message: "Epoch \(epoch + 1) · velocity structure error \(lastLoss)", epoch: epoch + 1, loss: lastLoss))
                     }
                 } catch is CancellationError {
                     if session.updateCount > 0 { try? checkpoint() }
@@ -256,17 +439,20 @@ extension LoomProject {
                 try NativeWeights.write(finalWeights, to: weights, metadata: [
                     "architecture": architecture.identifier, "dataset": datasetID,
                     "updates": String(session.updateCount), "seed": String(settings.seed)])
-                let compiled = try NativeCoreML.export(weights: finalWeights, architecture: architecture, imageSize: 1024, to: coreML)
+                let compiled = try NativeCoreML.export(weights: finalWeights, architecture: architecture,
+                    imageSize: max(1024, settings.imageSize), to: coreML)
                 try? FileManager.default.removeItem(at: compiled)
                 return (session.updateCount, lastLoss)
             }.value
         } onCancel: { token.cancel() }
         try token.check()
-        guard try samples() == source, zip(source, stamps).allSatisfy({ FileStamp.stat($0.file.path)?.sameContent(as: $1) == true }) else {
+        let currentPlan = try discoverPlan()
+        guard currentPlan.samples == source, zip(source, stamps).allSatisfy({ FileStamp.stat($0.file.path)?.sameContent(as: $1) == true }) else {
             throw LoomError("Diffuse generator membership changed during training. Refresh and train again.")
         }
         let run = DiffuseGeneratorRun(id: runID, projectID: document.id, datasetID: datasetID, category: category,
-            settings: settings, createdAt: .now, materialCount: source.count, updates: result.0, loss: result.1,
+            settings: settings, createdAt: .now, materialCount: plan.materialCount, sourceImageCount: plan.sourceImageCount,
+            updates: result.0, loss: result.1,
             weightsSHA256: try NativeFileHash.sha256(weights), coreMLSHA256: try NativeFileHash.sha256(coreML),
             architecture: architecture.identifier, product: architecture.mapKind, sampler: DiffuseFlow.identifier,
             requestedSeed: requested.seed)

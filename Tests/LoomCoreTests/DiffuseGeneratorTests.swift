@@ -20,12 +20,14 @@ final class DiffuseGeneratorTests: XCTestCase {
         let project = try LoomProject(sourceFolder: root)
         var settings = DiffuseGeneratorSettings()
         settings.width = 16
-        settings.cropSize = 128
+        settings.imageSize = 128
+        settings.sourceResolutionLevels = 1
+        settings.cropsPerHighResImage = 2
         settings.epochs = 1
-        settings.samplesPerMaterial = 2
         let id = ImageMetadataStore.categoryID("Brick")
         let run = try await project.trainDiffuseGenerator(datasetID: id, settings: settings) { _ in }
         XCTAssertEqual(run.materialCount, 1)
+        XCTAssertEqual(run.sourceImageCount, 1)
         XCTAssertEqual(run.updates, 2)
         XCTAssertTrue(run.loss.isFinite)
         XCTAssertGreaterThanOrEqual(run.settings.seed, 0)
@@ -79,5 +81,71 @@ final class DiffuseGeneratorTests: XCTestCase {
         XCTAssertEqual(velocity.count, expected.count)
         let error = expected.indices.map { abs(expected[$0] - velocity[$0].floatValue) }.max()!
         XCTAssertLessThan(error, 0.0005)
+    }
+
+    func testDefaultsMultiResolutionLevelsDistinctCropsAndLegacyDecoding() async throws {
+        let defaults = DiffuseGeneratorSettings()
+        XCTAssertEqual(defaults.imageSize, 1024)
+        XCTAssertEqual(defaults.sourceResolutionLevels, 1)
+        XCTAssertEqual(defaults.cropsPerHighResImage, 1)
+        XCTAssertFalse(defaults.flipCrops)
+        XCTAssertTrue(defaults.cacheImagesInMemory)
+
+        let legacyJSON = """
+        {"cropSize": 256, "samplesPerMaterial": 4, "flipHorizontal": true, "epochs": 10, "width": 32, "learningRate": 0.0002, "seed": 42}
+        """
+        let decoded = try JSONDecoder().decode(DiffuseGeneratorSettings.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.imageSize, 256)
+        XCTAssertEqual(decoded.cropsPerHighResImage, 4)
+        XCTAssertTrue(decoded.flipCrops)
+        XCTAssertNil(decoded.validationIssue)
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("diffgen-multires-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent("Brick01")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for side in [128, 256] {
+            let file = folder.appendingPathComponent("brick_\(side)_diff.png")
+            let rgb = (0..<(3 * side * side)).map { Float($0 % 29) / 30 }
+            try ModelTestImage.writePNG(rgb, channels: 3, width: side, height: side, to: file)
+            try ImageMetadataStore.write(.init(pairingKey: "brick_\(side)", role: .diffuse, category: "Bricks"), to: file)
+        }
+        let project = try LoomProject(sourceFolder: root)
+        let snap = try await project.snapshot()
+        let datasetID = ImageMetadataStore.categoryID("Bricks")
+
+        var baseSettings = DiffuseGeneratorSettings()
+        baseSettings.imageSize = 128
+        baseSettings.sourceResolutionLevels = 1
+        baseSettings.cropsPerHighResImage = 4
+        let basePlan = DiffuseGeneratorPlan.plan(images: snap.images, datasetID: datasetID, settings: baseSettings)
+        XCTAssertEqual(basePlan.materialCount, 1)
+        XCTAssertEqual(basePlan.sourceImageCount, 1)
+        XCTAssertEqual(basePlan.visitsPerEpoch, 1)
+
+        var multiSettings = baseSettings
+        multiSettings.width = 16
+        multiSettings.epochs = 1
+        multiSettings.sourceResolutionLevels = 2
+        multiSettings.flipCrops = true
+        multiSettings.seed = 42
+        let multiPlan = DiffuseGeneratorPlan.plan(images: snap.images, datasetID: datasetID, settings: multiSettings)
+        XCTAssertEqual(multiPlan.materialCount, 1)
+        XCTAssertEqual(multiPlan.sourceImageCount, 2)
+        XCTAssertEqual(multiPlan.visitsPerEpoch, 5)
+        XCTAssertEqual(multiPlan.resolutions.map(\.width), [128, 256])
+
+        var aug = NativeAugmentationPlan(seed: 42, cropRefresh: "per_epoch", augmentationRefresh: "per_epoch")
+        let origins = try (0..<4).map { slot -> String in
+            let c = try aug.transform(sampleID: "hi", epoch: 0, width: 256, height: 256, size: 128,
+                                      flip: false, rotate: false, repeatIndex: slot, repeatsPerEpoch: 4)
+            return "\(c.x),\(c.y)"
+        }
+        XCTAssertEqual(Set(origins).count, 4)
+
+        let run = try await project.trainDiffuseGenerator(datasetID: datasetID, settings: multiSettings) { _ in }
+        XCTAssertEqual(run.materialCount, 1)
+        XCTAssertEqual(run.sourceImageCount, 2)
+        XCTAssertEqual(run.updates, 5)
     }
 }

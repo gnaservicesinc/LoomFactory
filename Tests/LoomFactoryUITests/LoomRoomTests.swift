@@ -50,11 +50,12 @@ struct LoomRoomTests {
         let selected = model.selectedDatasetID
         let settings = model.settings
         model.workspaceSection = .diffuseGenerator
-        model.generatorCategory = try #require(model.generatorMaterialCounts.keys.sorted().first)
+        model.generatorCategory = try #require(model.snapshot?.datasets.map(\.id).sorted().first)
         model.generatorSettings.epochs = 1
-        model.generatorSettings.samplesPerMaterial = 1
+        model.generatorSettings.sourceResolutionLevels = 1
+        model.generatorSettings.cropsPerHighResImage = 1
         model.generatorSettings.width = 16
-        model.generatorSettings.cropSize = 128
+        model.generatorSettings.imageSize = 128
         model.trainGenerator()
         for _ in 0..<1500 {
             if !model.busy { break }
@@ -63,7 +64,7 @@ struct LoomRoomTests {
         #expect(model.errorMessage == nil)
         let run = try #require(model.generatorRuns.first)
         #expect(run.id == model.generatorRunID)
-        #expect(run.materialCount == model.generatorMaterialCounts[model.generatorCategory])
+        #expect(run.materialCount == model.generatorPlan(for: model.generatorCategory).materialCount)
         model.generateDiffuse(run: run, seed: 42, size: 1024, steps: 3)
         for _ in 0..<1500 {
             if !model.busy { break }
@@ -88,10 +89,12 @@ struct LoomRoomTests {
         let settings = model.settings
         model.workspaceSection = .missingMaps
         model.missingMapsSettings.epochs = 1
-        model.missingMapsSettings.samplesPerMaterial = 1
+        model.missingMapsSettings.sourceResolutionLevels = 1
+        model.missingMapsSettings.cropsPerHighResImage = 1
         model.missingMapsSettings.width = 16
-        model.missingMapsSettings.cropSize = 128
-        #expect(model.missingMapsCounts.total == 3)
+        model.missingMapsSettings.imageSize = 128
+        #expect(model.missingMapsPlan(for: "").materialCount == 3)
+        #expect(model.missingMapsPlan(for: "").sourceSetCount == 3)
         model.trainMissingMaps()
         for _ in 0..<1500 {
             if !model.busy { break }
