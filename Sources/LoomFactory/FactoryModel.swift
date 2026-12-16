@@ -21,18 +21,24 @@ enum FactoryTrainingStartMode: String, CaseIterable, Identifiable {
 final class FactoryModel {
     private(set) var snapshot: ProjectSnapshot?
     var settings = ProjectSettings()
-    var generatorSettings = DiffuseGeneratorSettings()
+    var generatorSettings: DiffuseGeneratorSettings {
+        get { settings.diffuseGenerator }
+        set { settings.diffuseGenerator = newValue }
+    }
     var generatorCategory = ""
     var generatorRunID = ""
     private(set) var generatorRuns = [DiffuseGeneratorRun]()
     private(set) var generatedDiffuse: URL?
-    @ObservationIgnored private var cachedGeneratorPlan: (revision: Int, datasetID: String, imageSize: Int, levels: Int, crops: Int, plan: DiffuseGeneratorPlan)?
-    var missingMapsSettings = MissingMapsSettings()
+    @ObservationIgnored private var cachedGeneratorPlan: (revision: Int, datasetID: String, settings: DiffuseGeneratorSettings, plan: DiffuseGeneratorPlan)?
+    var missingMapsSettings: MissingMapsSettings {
+        get { settings.missingMaps }
+        set { settings.missingMaps = newValue }
+    }
     var missingMapsCategory = ""
     var missingMapsRunID = ""
     private(set) var missingMapsRuns = [MissingMapsRun]()
     private(set) var missingMapsResult: MissingMapsResult?
-    @ObservationIgnored private var cachedMissingMapsPlan: (revision: Int, datasetID: String, imageSize: Int, levels: Int, crops: Int, plan: MissingMapsPlan)?
+    @ObservationIgnored private var cachedMissingMapsPlan: (revision: Int, datasetID: String, settings: MissingMapsSettings, plan: MissingMapsPlan)?
     var materialDatasetID = ""
     var coverageEntryID: String?
     var coverageCandidateRunID: String?
@@ -476,13 +482,11 @@ final class FactoryModel {
         generatorCategory = ""
         generatorRunID = ""
         generatorRuns = []
-        generatorSettings = DiffuseGeneratorSettings()
         generatedDiffuse = nil
         cachedGeneratorPlan = nil
         missingMapsCategory = ""
         missingMapsRunID = ""
         missingMapsRuns = []
-        missingMapsSettings = MissingMapsSettings()
         missingMapsResult = nil
         cachedMissingMapsPlan = nil
         selectedDatasetID = ""
@@ -1285,19 +1289,26 @@ final class FactoryModel {
         return plan
     }
 
+    var generatorCategoryIsClosed: Bool {
+        !generatorCategory.isEmpty && snapshot?.closedCategories.contains { $0.id == generatorCategory } == true
+    }
+
+    var missingMapsCategoryIsClosed: Bool {
+        !missingMapsCategory.isEmpty && snapshot?.closedCategories.contains { $0.id == missingMapsCategory } == true
+    }
+
     func generatorPlan(for datasetID: String) -> DiffuseGeneratorPlan {
         let images = snapshot?.images ?? []
         let config = generatorSettings
         if let cached = cachedGeneratorPlan,
            cached.revision == presentationRevision,
            cached.datasetID == datasetID,
-           cached.imageSize == config.imageSize,
-           cached.levels == config.sourceResolutionLevels,
-           cached.crops == config.cropsPerHighResImage {
+           cached.settings == config {
             return cached.plan
         }
-        let plan = DiffuseGeneratorPlan.plan(images: images, datasetID: datasetID, settings: config)
-        cachedGeneratorPlan = (presentationRevision, datasetID, config.imageSize, config.sourceResolutionLevels, config.cropsPerHighResImage, plan)
+        let plan = DiffuseGeneratorPlan.plan(images: images, datasetID: datasetID,
+                                             settings: config, sourceFolder: snapshot?.sourceURL)
+        cachedGeneratorPlan = (presentationRevision, datasetID, config, plan)
         return plan
     }
 
@@ -1307,20 +1318,20 @@ final class FactoryModel {
         if let cached = cachedMissingMapsPlan,
            cached.revision == presentationRevision,
            cached.datasetID == datasetID,
-           cached.imageSize == config.imageSize,
-           cached.levels == config.sourceResolutionLevels,
-           cached.crops == config.cropsPerHighResImage {
+           cached.settings == config {
             return cached.plan
         }
-        let plan = MissingMapsPlan.plan(images: images, datasetID: datasetID, settings: config)
-        cachedMissingMapsPlan = (presentationRevision, datasetID, config.imageSize, config.sourceResolutionLevels, config.cropsPerHighResImage, plan)
+        let plan = MissingMapsPlan.plan(images: images, datasetID: datasetID,
+                                        settings: config, sourceFolder: snapshot?.sourceURL)
+        cachedMissingMapsPlan = (presentationRevision, datasetID, config, plan)
         return plan
     }
 
     func trainMissingMaps() {
-        let dataset = missingMapsCategory, options = missingMapsSettings, handler = progressHandler()
+        let dataset = missingMapsCategory, options = missingMapsSettings, value = settings, handler = progressHandler()
         let current = generation
         perform("Training missing-maps model", clearEvents: true) { [weak self] project in
+            try await project.updateSettings(value)
             let run = try await project.trainMissingMapsReplacer(datasetID: dataset, settings: options, progress: handler)
             guard let self, current == self.generation else { return }
             self.missingMapsRunID = run.id
@@ -1338,9 +1349,10 @@ final class FactoryModel {
     }
 
     func trainGenerator() {
-        let dataset = generatorCategory, options = generatorSettings, handler = progressHandler()
+        let dataset = generatorCategory, options = generatorSettings, value = settings, handler = progressHandler()
         let current = generation
         perform("Training diffuse generator", clearEvents: true) { [weak self] project in
+            try await project.updateSettings(value)
             let run = try await project.trainDiffuseGenerator(datasetID: dataset, settings: options, progress: handler)
             guard let self, current == self.generation else { return }
             self.generatorRunID = run.id

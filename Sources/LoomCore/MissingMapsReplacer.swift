@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import LoomNative
 
@@ -23,22 +24,122 @@ public struct MissingMapsSettings: Codable, Equatable, Sendable {
     /// One selects each material's smallest aligned 4-map grid; two through
     /// five also allow grids up to 2x, 4x, 8x and 16x that size. Zero keeps
     /// all aligned local grids.
-    public var sourceResolutionLevels = 1
+    public var sourceResolutionLevels = 0
     public var cropsPerHighResImage = 1
-    public var epochs = 50
+    public var epochs = 10
+    public var batchSize = 1
+    public var gradientAccumulationSteps = 1
     public var width = 32
-    public var learningRate = 0.0002
     public var mode: MissingMapsTrainingMode = .anyMissing
-    public var flipCrops = false
+    public var optimizer: TrainingOptimizer = .adamW
+    public var learningRate = 0.0001
+    public var weightDecay = 0.0
+    public var excludeNormAndBiasFromWeightDecay = false
+    public var beta1 = 0.9
+    public var beta2 = 0.999
+    public var momentum = 0.9
+    public var gradientClipPolicy: TrainingGradientClipping = .fixed
+    public var gradientClipNorm = 1.0
+    public var gradientClipWarmupStartNorm = 0.25
+    public var gradientClipWarmupUpdates = 100
+    public var learningRateSchedule: TrainingLearningRateSchedule = .cosine
+    public var warmupEpochs = 0
+    public var warmupUpdates = 0
+    public var minimumLearningRateRatio = 0.05
+    public var shuffleEachEpoch = true
+    public var flipCrops = true
+    public var augmentationRefresh: TrainingRefresh = .perEpoch
+    public var device: TrainingDevice = .automatic
+    public var validationFraction = 0.0
+    public var validationSeed = 42
+    public var validationCropsPerImage = 1
+    public var earlyStoppingPatience = 0
+    public var exportBestWeights = false
+    public var checkpointEveryEpochs = 1
+    public var useEMA = true
+    public var emaDecay = 0.995
+    public var exportEMAWeights = true
     public var cacheImagesInMemory = true
     public var imageCacheLimitMB = TrainingSettings.recommendedImageCacheLimitMB
     public var seed = -1
 
     public init() {}
 
+    /// Seeds Missing Maps defaults from the project's Training tab settings,
+    /// preserving all local resolution levels (unless 16K/level 5 is explicitly selected)
+    /// and disabling validation holdout so all category sets train out of the box.
+    public static func seeded(from training: TrainingSettings) -> MissingMapsSettings {
+        var result = MissingMapsSettings()
+        result.imageSize = [1024, 2048, 4096].contains(training.imageSize) ? training.imageSize : 1024
+        result.sourceResolutionLevels = training.sourceResolutionLevels == 5 ? 5 : 0
+        result.cropsPerHighResImage = training.cropsPerHighResImage
+        result.epochs = training.epochs
+        result.batchSize = training.batchSize
+        result.gradientAccumulationSteps = training.gradientAccumulationSteps
+        result.shuffleEachEpoch = training.shuffleEachEpoch
+        result.flipCrops = training.flipCrops
+        result.augmentationRefresh = training.augmentationRefresh
+        result.device = training.device
+        result.cacheImagesInMemory = training.cacheImagesInMemory
+        result.imageCacheLimitMB = training.imageCacheLimitMB
+        result.checkpointEveryEpochs = training.checkpointEveryEpochs
+        result.seed = training.seed
+        if training.isCompactArchitecture {
+            result.width = training.modelWidth
+            result.optimizer = training.optimizer
+            result.learningRate = training.learningRate
+            result.learningRateSchedule = training.learningRateSchedule
+            result.warmupEpochs = training.warmupEpochs
+            result.warmupUpdates = training.warmupUpdates
+            result.minimumLearningRateRatio = training.minimumLearningRateRatio
+            result.weightDecay = training.weightDecay
+            result.excludeNormAndBiasFromWeightDecay = training.excludeNormAndBiasFromWeightDecay
+            result.beta1 = training.beta1
+            result.beta2 = training.beta2
+            result.momentum = training.momentum
+            result.gradientClipPolicy = training.gradientClipPolicy
+            result.gradientClipNorm = training.gradientClipNorm
+            result.gradientClipWarmupStartNorm = training.gradientClipWarmupStartNorm
+            result.gradientClipWarmupUpdates = training.gradientClipWarmupUpdates
+            result.useEMA = training.useEMA
+            result.emaDecay = training.emaDecay
+            result.exportEMAWeights = training.exportEMAWeights
+        }
+        result.validationFraction = 0
+        result.earlyStoppingPatience = 0
+        result.exportBestWeights = false
+        return result
+    }
+
+    public var effectiveBatchSize: Int {
+        guard (1...64).contains(batchSize), (1...1024).contains(gradientAccumulationSteps) else { return 0 }
+        return batchSize * gradientAccumulationSteps
+    }
+
+    public func batchesPerEpoch(pairCount: Int) -> Int {
+        guard pairCount > 0, (1...64).contains(batchSize) else { return 0 }
+        return (pairCount - 1) / batchSize + 1
+    }
+
+    public func optimizerStepsPerEpoch(pairCount: Int) -> Int {
+        guard pairCount > 0, effectiveBatchSize > 0 else { return 0 }
+        return (pairCount - 1) / effectiveBatchSize + 1
+    }
+
+    public func parameterCount() -> Int {
+        guard (8...256).contains(width) else { return 0 }
+        return (try? NativeArchitecture(mapKind: NativeModelProduct.missingMapsReplacer.rawValue,
+            width: width, blocks: 1, identifier: NativeArchitecture.missingMapsCompactIdentifier).parameterCount) ?? 0
+    }
+
     enum CodingKeys: String, CodingKey {
-        case imageSize, sourceResolutionLevels, cropsPerHighResImage, epochs, width, learningRate
-        case mode, flipCrops, cacheImagesInMemory, imageCacheLimitMB, seed
+        case imageSize, sourceResolutionLevels, cropsPerHighResImage, epochs, batchSize, gradientAccumulationSteps
+        case width, mode, optimizer, learningRate, weightDecay, excludeNormAndBiasFromWeightDecay
+        case beta1, beta2, momentum, gradientClipPolicy, gradientClipNorm, gradientClipWarmupStartNorm, gradientClipWarmupUpdates
+        case learningRateSchedule, warmupEpochs, warmupUpdates, minimumLearningRateRatio
+        case shuffleEachEpoch, flipCrops, augmentationRefresh, device
+        case validationFraction, validationSeed, validationCropsPerImage, earlyStoppingPatience, exportBestWeights, checkpointEveryEpochs
+        case useEMA, emaDecay, exportEMAWeights, cacheImagesInMemory, imageCacheLimitMB, seed
     }
 
     private enum LegacyCodingKeys: String, CodingKey {
@@ -62,10 +163,38 @@ public struct MissingMapsSettings: Codable, Equatable, Sendable {
             cropsPerHighResImage = d.cropsPerHighResImage
         }
         epochs = try c.decodeIfPresent(Int.self, forKey: .epochs) ?? d.epochs
+        batchSize = try c.decodeIfPresent(Int.self, forKey: .batchSize) ?? d.batchSize
+        gradientAccumulationSteps = try c.decodeIfPresent(Int.self, forKey: .gradientAccumulationSteps) ?? d.gradientAccumulationSteps
         width = try c.decodeIfPresent(Int.self, forKey: .width) ?? d.width
-        learningRate = try c.decodeIfPresent(Double.self, forKey: .learningRate) ?? d.learningRate
         mode = try c.decodeIfPresent(MissingMapsTrainingMode.self, forKey: .mode) ?? d.mode
+        optimizer = try c.decodeIfPresent(TrainingOptimizer.self, forKey: .optimizer) ?? d.optimizer
+        learningRate = try c.decodeIfPresent(Double.self, forKey: .learningRate) ?? d.learningRate
+        weightDecay = try c.decodeIfPresent(Double.self, forKey: .weightDecay) ?? d.weightDecay
+        excludeNormAndBiasFromWeightDecay = try c.decodeIfPresent(Bool.self, forKey: .excludeNormAndBiasFromWeightDecay) ?? d.excludeNormAndBiasFromWeightDecay
+        beta1 = try c.decodeIfPresent(Double.self, forKey: .beta1) ?? d.beta1
+        beta2 = try c.decodeIfPresent(Double.self, forKey: .beta2) ?? (optimizer == .lion ? 0.99 : d.beta2)
+        momentum = try c.decodeIfPresent(Double.self, forKey: .momentum) ?? d.momentum
+        gradientClipPolicy = try c.decodeIfPresent(TrainingGradientClipping.self, forKey: .gradientClipPolicy) ?? d.gradientClipPolicy
+        gradientClipNorm = try c.decodeIfPresent(Double.self, forKey: .gradientClipNorm) ?? d.gradientClipNorm
+        gradientClipWarmupStartNorm = try c.decodeIfPresent(Double.self, forKey: .gradientClipWarmupStartNorm) ?? d.gradientClipWarmupStartNorm
+        gradientClipWarmupUpdates = try c.decodeIfPresent(Int.self, forKey: .gradientClipWarmupUpdates) ?? d.gradientClipWarmupUpdates
+        learningRateSchedule = try c.decodeIfPresent(TrainingLearningRateSchedule.self, forKey: .learningRateSchedule) ?? d.learningRateSchedule
+        warmupEpochs = try c.decodeIfPresent(Int.self, forKey: .warmupEpochs) ?? d.warmupEpochs
+        warmupUpdates = try c.decodeIfPresent(Int.self, forKey: .warmupUpdates) ?? d.warmupUpdates
+        minimumLearningRateRatio = try c.decodeIfPresent(Double.self, forKey: .minimumLearningRateRatio) ?? d.minimumLearningRateRatio
+        shuffleEachEpoch = try c.decodeIfPresent(Bool.self, forKey: .shuffleEachEpoch) ?? d.shuffleEachEpoch
         flipCrops = try c.decodeIfPresent(Bool.self, forKey: .flipCrops) ?? d.flipCrops
+        augmentationRefresh = try c.decodeIfPresent(TrainingRefresh.self, forKey: .augmentationRefresh) ?? d.augmentationRefresh
+        device = try c.decodeIfPresent(TrainingDevice.self, forKey: .device) ?? d.device
+        validationFraction = try c.decodeIfPresent(Double.self, forKey: .validationFraction) ?? d.validationFraction
+        validationSeed = try c.decodeIfPresent(Int.self, forKey: .validationSeed) ?? d.validationSeed
+        validationCropsPerImage = try c.decodeIfPresent(Int.self, forKey: .validationCropsPerImage) ?? d.validationCropsPerImage
+        earlyStoppingPatience = try c.decodeIfPresent(Int.self, forKey: .earlyStoppingPatience) ?? d.earlyStoppingPatience
+        exportBestWeights = try c.decodeIfPresent(Bool.self, forKey: .exportBestWeights) ?? d.exportBestWeights
+        checkpointEveryEpochs = try c.decodeIfPresent(Int.self, forKey: .checkpointEveryEpochs) ?? d.checkpointEveryEpochs
+        useEMA = try c.decodeIfPresent(Bool.self, forKey: .useEMA) ?? d.useEMA
+        emaDecay = try c.decodeIfPresent(Double.self, forKey: .emaDecay) ?? d.emaDecay
+        exportEMAWeights = try c.decodeIfPresent(Bool.self, forKey: .exportEMAWeights) ?? d.exportEMAWeights
         cacheImagesInMemory = try c.decodeIfPresent(Bool.self, forKey: .cacheImagesInMemory) ?? d.cacheImagesInMemory
         imageCacheLimitMB = try c.decodeIfPresent(Int.self, forKey: .imageCacheLimitMB) ?? d.imageCacheLimitMB
         seed = try c.decodeIfPresent(Int.self, forKey: .seed) ?? d.seed
@@ -77,10 +206,38 @@ public struct MissingMapsSettings: Codable, Equatable, Sendable {
         try c.encode(sourceResolutionLevels, forKey: .sourceResolutionLevels)
         try c.encode(cropsPerHighResImage, forKey: .cropsPerHighResImage)
         try c.encode(epochs, forKey: .epochs)
+        try c.encode(batchSize, forKey: .batchSize)
+        try c.encode(gradientAccumulationSteps, forKey: .gradientAccumulationSteps)
         try c.encode(width, forKey: .width)
-        try c.encode(learningRate, forKey: .learningRate)
         try c.encode(mode, forKey: .mode)
+        try c.encode(optimizer, forKey: .optimizer)
+        try c.encode(learningRate, forKey: .learningRate)
+        try c.encode(weightDecay, forKey: .weightDecay)
+        try c.encode(excludeNormAndBiasFromWeightDecay, forKey: .excludeNormAndBiasFromWeightDecay)
+        try c.encode(beta1, forKey: .beta1)
+        try c.encode(beta2, forKey: .beta2)
+        try c.encode(momentum, forKey: .momentum)
+        try c.encode(gradientClipPolicy, forKey: .gradientClipPolicy)
+        try c.encode(gradientClipNorm, forKey: .gradientClipNorm)
+        try c.encode(gradientClipWarmupStartNorm, forKey: .gradientClipWarmupStartNorm)
+        try c.encode(gradientClipWarmupUpdates, forKey: .gradientClipWarmupUpdates)
+        try c.encode(learningRateSchedule, forKey: .learningRateSchedule)
+        try c.encode(warmupEpochs, forKey: .warmupEpochs)
+        try c.encode(warmupUpdates, forKey: .warmupUpdates)
+        try c.encode(minimumLearningRateRatio, forKey: .minimumLearningRateRatio)
+        try c.encode(shuffleEachEpoch, forKey: .shuffleEachEpoch)
         try c.encode(flipCrops, forKey: .flipCrops)
+        try c.encode(augmentationRefresh, forKey: .augmentationRefresh)
+        try c.encode(device, forKey: .device)
+        try c.encode(validationFraction, forKey: .validationFraction)
+        try c.encode(validationSeed, forKey: .validationSeed)
+        try c.encode(validationCropsPerImage, forKey: .validationCropsPerImage)
+        try c.encode(earlyStoppingPatience, forKey: .earlyStoppingPatience)
+        try c.encode(exportBestWeights, forKey: .exportBestWeights)
+        try c.encode(checkpointEveryEpochs, forKey: .checkpointEveryEpochs)
+        try c.encode(useEMA, forKey: .useEMA)
+        try c.encode(emaDecay, forKey: .emaDecay)
+        try c.encode(exportEMAWeights, forKey: .exportEMAWeights)
         try c.encode(cacheImagesInMemory, forKey: .cacheImagesInMemory)
         try c.encode(imageCacheLimitMB, forKey: .imageCacheLimitMB)
         try c.encode(seed, forKey: .seed)
@@ -99,17 +256,78 @@ public struct MissingMapsSettings: Codable, Equatable, Sendable {
         if !(1...100_000).contains(epochs) {
             return "Epochs must be between 1 and 100,000."
         }
+        if !(1...64).contains(batchSize) {
+            return "Batch size must be between 1 and 64."
+        }
+        if !(1...1024).contains(gradientAccumulationSteps) {
+            return "Gradient accumulation must be between 1 and 1,024 batches."
+        }
         if !(8...256).contains(width) {
             return "Channels must be 8–256 for Compact NAF v2.1."
         }
-        if !learningRate.isFinite || !(0 < learningRate && learningRate <= 0.01) {
-            return "Learning rate must be greater than zero and at most 0.01."
+        if !learningRate.isFinite || !(0 < learningRate && learningRate <= 1) {
+            return "Learning rate must be greater than zero and at most one."
+        }
+        if gradientClipPolicy != .off {
+            if !gradientClipNorm.isFinite || !(0...1000).contains(gradientClipNorm) {
+                return "Gradient clipping must be between zero and 1,000. Zero disables clipping."
+            }
+            if gradientClipPolicy == .warmup && gradientClipNorm > 0 {
+                if !gradientClipWarmupStartNorm.isFinite || gradientClipWarmupStartNorm <= 0 || gradientClipWarmupStartNorm > gradientClipNorm {
+                    return "Initial gradient norm must be positive and at most the final maximum norm."
+                }
+                if !(1...1_000_000).contains(gradientClipWarmupUpdates) {
+                    return "Clipping warmup must use one to 1,000,000 optimizer updates."
+                }
+            }
+        }
+        if !weightDecay.isFinite || !(0...10).contains(weightDecay) {
+            return "Weight decay must be between zero and 10."
+        }
+        if !beta1.isFinite || !beta2.isFinite || !momentum.isFinite {
+            return "Optimizer coefficients must be finite numbers."
+        }
+        if optimizer != .sgd && (!(0..<1).contains(beta1) || !(0..<1).contains(beta2)) {
+            return "Optimizer betas must be between zero and one, excluding one."
+        }
+        if optimizer == .sgd && !(0...1).contains(momentum) {
+            return "Momentum must be between zero and one."
+        }
+        if warmupEpochs < 0 || warmupEpochs >= epochs {
+            return "Warmup must be shorter than the training run. Zero disables warmup."
+        }
+        if !(0...1_000_000).contains(warmupUpdates) {
+            return "Learning-rate warmup updates must be between 0 and 1,000,000."
+        }
+        if !minimumLearningRateRatio.isFinite || !(0...1).contains(minimumLearningRateRatio) {
+            return "Minimum learning-rate ratio must be between zero and one."
+        }
+        if useEMA && (!emaDecay.isFinite || emaDecay < 0.5 || emaDecay >= 1.0) {
+            return "EMA decay must be at least 0.5 and less than 1.0."
+        }
+        if !(1...9).contains(validationCropsPerImage) {
+            return "Validation crops per larger image must be between 1 and 9."
+        }
+        if !validationFraction.isFinite || !(0...0.5).contains(validationFraction) {
+            return "Validation must use between zero and 50% of the material folders."
+        }
+        if earlyStoppingPatience < 0 || earlyStoppingPatience > 100_000 {
+            return "Early stopping patience must be zero to 100,000 epochs."
+        }
+        if earlyStoppingPatience > 0 && validationFraction == 0 {
+            return "Enable held-out validation to use early stopping."
+        }
+        if !(1...100_000).contains(checkpointEveryEpochs) {
+            return "Checkpoint frequency must be between one and 100,000 epochs."
         }
         if cacheImagesInMemory && (imageCacheLimitMB < 1 || imageCacheLimitMB > Int.max / (1024 * 1024)) {
             return "Image cache limit must be a positive number of MiB."
         }
         if !(-1...Int(Int32.max)).contains(seed) {
             return "Random seed must be -1 for a new system seed, or zero to 2,147,483,647."
+        }
+        if !(0...Int(Int32.max)).contains(validationSeed) {
+            return "Validation seed must be between zero and 2,147,483,647."
         }
         return nil
     }
@@ -137,21 +355,22 @@ public struct MissingMapsQuadruple: Sendable, Equatable {
     public var width: Int { diffuse.width }
     public var height: Int { diffuse.height }
 
-    static func discover(images: [SourceImage], datasetID: String, imageSize: Int, sourceResolutionLevels: Int) -> [MissingMapsQuadruple] {
-        let active = images.filter { !$0.ignored }
-        let byFolder = Dictionary(grouping: active) { $0.url.deletingLastPathComponent().standardizedFileURL }
+    static func eligible(from scopedImages: [SourceImage], imageSize: Int) -> [MissingMapsQuadruple] {
+        let active = scopedImages.filter { !$0.ignored }
+        let byCategoryAndFolder = Dictionary(grouping: active) { image -> String in
+            let catID = image.category.map(ImageMetadataStore.categoryID) ?? ""
+            let folder = image.url.deletingLastPathComponent().standardizedFileURL.path
+            return "\(catID)|\(folder)"
+        }
         var result: [MissingMapsQuadruple] = []
-        for folder in byFolder.keys.sorted(by: { $0.path < $1.path }) {
-            let members = byFolder[folder]!
-            let tags = Dictionary(grouping: members.compactMap(\.category), by: ImageMetadataStore.categoryID)
-            guard tags.count == 1, let id = tags.keys.first,
-                  let category = tags[id]?.sorted().first,
-                  !category.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        for groupKey in byCategoryAndFolder.keys.sorted() {
+            let members = byCategoryAndFolder[groupKey]!
+            let folder = members[0].url.deletingLastPathComponent().standardizedFileURL
+            guard let firstCat = members.compactMap(\.category).first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
                 continue
             }
-            if !datasetID.isEmpty && id != datasetID { continue }
+            let id = ImageMetadataStore.categoryID(firstCat)
             let byPair = Dictionary(grouping: members, by: \.pairingKey)
-            var candidates: [MissingMapsQuadruple] = []
             for key in byPair.keys.sorted() {
                 let group = byPair[key]!
                 let diffs = group.filter { $0.role == .diffuse && $0.width >= imageSize && $0.height >= imageSize }
@@ -164,65 +383,90 @@ public struct MissingMapsQuadruple: Sendable, Equatable {
                     let roughs = group.filter { $0.role == .roughness && $0.width == diff.width && $0.height == diff.height }
                     let depths = group.filter { $0.role == .depth && $0.width == diff.width && $0.height == diff.height }
                     guard norms.count == 1, roughs.count == 1, depths.count == 1 else { continue }
-                    candidates.append(MissingMapsQuadruple(folder: folder, pairingKey: key, category: category, categoryID: id,
+                    result.append(MissingMapsQuadruple(folder: folder, pairingKey: key,
+                        category: diff.category ?? firstCat, categoryID: id,
                         diffuse: diff, normal: norms[0], roughness: roughs[0], depth: depths[0]))
                 }
             }
-            guard !candidates.isEmpty else { continue }
-            let sorted = candidates.sorted { $0.diffuse.url.path < $1.diffuse.url.path }
-            if sourceResolutionLevels > 0 {
-                let factor = 1 << (min(sourceResolutionLevels, 5) - 1)
-                let base = sorted.map { min($0.width, $0.height) }.min() ?? 0
-                let (maximum, overflow) = base.multipliedReportingOverflow(by: factor)
-                let limit = overflow ? Int.max : maximum
-                result.append(contentsOf: sorted.filter { min($0.width, $0.height) <= limit })
-            } else {
-                result.append(contentsOf: sorted)
-            }
         }
-        return result
+        return result.sorted { $0.diffuse.url.path < $1.diffuse.url.path }
     }
-}
-
-public struct MissingMapsResolutionCount: Identifiable, Sendable, Equatable {
-    public let width: Int
-    public let height: Int
-    public let count: Int
-    public var id: String { "\(width)x\(height)" }
-    public var displayName: String { "\(width.formatted()) × \(height.formatted())" }
 }
 
 public struct MissingMapsPlan: Sendable, Equatable {
-    public let materialCount: Int
-    public let sourceSetCount: Int
-    public let visitsPerEpoch: Int
-    public let resolutions: [MissingMapsResolutionCount]
-    public let quadruples: [MissingMapsQuadruple]
+    public let categoryImageCount: Int
+    public let sourceMaterialCount: Int
+    public let ignoredSourceImageCount: Int
+    public let eligibleCount: Int
+    public let eligibleMaterialCount: Int
+    public let trainingCount: Int
+    public let validationCount: Int
+    public var totalSampleCount: Int { trainingCount + validationCount }
+    public var excludedCount: Int { eligibleCount - totalSampleCount }
+    public let trainingMaterialCount: Int
+    public let validationMaterialCount: Int
+    public var unavailableMaterialCount: Int { sourceMaterialCount - trainingMaterialCount - validationMaterialCount }
+    public var materialCount: Int { trainingMaterialCount + validationMaterialCount }
+    public var sourceSetCount: Int { totalSampleCount }
+    public var visitsPerEpoch: Int { epochTrainingVisits }
+    public let epochTrainingVisits: Int
+    public let epochValidationVisits: Int
+    public let trainingSampleVisits: Int
+    public let validationSampleVisits: Int
+    public let batchesPerEpoch: Int
+    public let totalBatches: Int
+    public let optimizerStepsPerEpoch: Int
+    public let totalOptimizerUpdates: Int
+    public let resolutions: [TrainingResolutionPlan]
+    public let training: [MissingMapsQuadruple]
+    public let validation: [MissingMapsQuadruple]
+    public var quadruples: [MissingMapsQuadruple] { training + validation }
 
     static func visitsPerEpoch(for item: MissingMapsQuadruple, imageSize: Int, highResMultiplier: Int) -> Int {
-        guard highResMultiplier > 1,
-              item.width > imageSize || item.height > imageSize else { return 1 }
-        return highResMultiplier
+        TrainingSelectionMath.visitsPerEpoch(width: item.width, height: item.height,
+                                             imageSize: imageSize, highResMultiplier: highResMultiplier)
     }
 
-    public static func plan(images: [SourceImage], datasetID: String, settings: MissingMapsSettings) -> Self {
-        let quadruples = MissingMapsQuadruple.discover(images: images, datasetID: datasetID,
-            imageSize: settings.imageSize, sourceResolutionLevels: settings.sourceResolutionLevels)
-        let materials = Set(quadruples.map(\.folder)).count
-        let visits = quadruples.reduce(0) {
+    public static func plan(images: [SourceImage], datasetID: String, settings: MissingMapsSettings,
+                            sourceFolder: URL? = nil) -> Self {
+        let scoped = images.filter { image in
+            guard let cat = image.category?.trimmingCharacters(in: .whitespacesAndNewlines), !cat.isEmpty else {
+                return false
+            }
+            return datasetID.isEmpty || ImageMetadataStore.categoryID(cat) == datasetID
+        }
+        let uniqueSources = Dictionary(grouping: scoped) { $0.url.standardizedFileURL }.values.compactMap(\.first)
+        let sourceImageTotal = uniqueSources.count
+        let sourceMaterials = Set(uniqueSources.map { $0.url.deletingLastPathComponent().standardizedFileURL }).count
+        let ignoredCount = uniqueSources.filter(\.ignored).count
+
+        let eligible = MissingMapsQuadruple.eligible(from: uniqueSources, imageSize: settings.imageSize)
+        let eligibleMaterials = Set(eligible.map(\.folder)).count
+        let selected = TrainingSelectionMath.selectSourceResolutions(items: eligible,
+            levels: settings.sourceResolutionLevels, folder: \.folder, dimensions: { ($0.width, $0.height) })
+        let split = TrainingSelectionMath.splitByMaterialFolder(items: selected, sourceFolder: sourceFolder,
+            validationFraction: settings.validationFraction, validationSeed: settings.validationSeed, folder: \.folder)
+        let trainVisits = split.training.reduce(0) {
             $0 + visitsPerEpoch(for: $1, imageSize: settings.imageSize, highResMultiplier: settings.cropsPerHighResImage)
         }
-        let grouped = Dictionary(grouping: quadruples) { "\($0.width)x\($0.height)" }
-        let counts = grouped.values.compactMap { list -> MissingMapsResolutionCount? in
-            guard let first = list.first else { return nil }
-            return MissingMapsResolutionCount(width: first.width, height: first.height, count: list.count)
-        }.sorted {
-            let left = min($0.width, $0.height), right = min($1.width, $1.height)
-            if left != right { return left < right }
-            return $0.width == $1.width ? $0.height < $1.height : $0.width < $1.width
+        let valVisits = split.validation.reduce(0) {
+            $0 + visitsPerEpoch(for: $1, imageSize: settings.imageSize, highResMultiplier: settings.validationCropsPerImage)
         }
-        return MissingMapsPlan(materialCount: materials, sourceSetCount: quadruples.count,
-                               visitsPerEpoch: visits, resolutions: counts, quadruples: quadruples)
+        let batches = settings.batchesPerEpoch(pairCount: trainVisits)
+        let steps = settings.optimizerStepsPerEpoch(pairCount: trainVisits)
+        let resolutionRows = TrainingSelectionMath.resolutionBreakdown(sourceImages: uniqueSources,
+            eligible: eligible, training: split.training, validation: split.validation,
+            dimensions: { ($0.width, $0.height) })
+        return MissingMapsPlan(categoryImageCount: sourceImageTotal, sourceMaterialCount: sourceMaterials,
+            ignoredSourceImageCount: ignoredCount, eligibleCount: eligible.count, eligibleMaterialCount: eligibleMaterials,
+            trainingCount: split.training.count, validationCount: split.validation.count,
+            trainingMaterialCount: split.trainingMaterials, validationMaterialCount: split.validationMaterials,
+            epochTrainingVisits: trainVisits, epochValidationVisits: valVisits,
+            trainingSampleVisits: TrainingSelectionMath.plannedVisits(trainVisits, epochs: settings.epochs),
+            validationSampleVisits: TrainingSelectionMath.plannedVisits(valVisits, epochs: settings.epochs),
+            batchesPerEpoch: batches, totalBatches: TrainingSelectionMath.plannedVisits(batches, epochs: settings.epochs),
+            optimizerStepsPerEpoch: steps, totalOptimizerUpdates: TrainingSelectionMath.plannedVisits(steps, epochs: settings.epochs),
+            resolutions: resolutionRows, training: split.training, validation: split.validation)
     }
 }
 
@@ -237,6 +481,7 @@ public struct MissingMapsRun: Codable, Identifiable, Sendable, Equatable {
     public var sourceImageCount: Int? = nil
     public let updates: Int
     public let loss: Double
+    public var validationLoss: Double? = nil
     public let weightsSHA256: String
     public let coreMLSHA256: String
     public let architecture: String
@@ -299,6 +544,12 @@ enum MissingMapsFlow {
         }
     }
 
+    static func deterministicValidationSeed(validationSeed: Int, item: MissingMapsQuadruple,
+                                            crop: NativeCropTransform, mode: MissingMapsTrainingMode) -> UInt64 {
+        let digest = SHA256.hash(data: Data("\(validationSeed)|missing-val|\(item.diffuse.imageIDValue)|\(crop.x)|\(crop.y)|\(crop.size)|\(mode.rawValue)".utf8))
+        return digest.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }
+    }
+
     static func trainingPair(_ sample: MissingMapsQuadruple, crop: NativeCropTransform, mode: MissingMapsTrainingMode,
                              cache: NativeImageCache, random: inout FactoryRandom,
                              cancellation: NativeCancellation) throws -> ([Float], [Float]) {
@@ -357,10 +608,58 @@ enum MissingMapsFlow {
     }
 }
 
+private extension SourceImage {
+    var imageIDValue: String { id }
+}
+
 private struct MissingMapsVisit: Sendable {
     let quadrupleIndex: Int
     let repeatIndex: Int
     let repeatsPerEpoch: Int
+}
+
+private struct MissingMapsPreparedBatchItem: Sendable {
+    let item: MissingMapsQuadruple
+    let crop: NativeCropTransform
+    let seed: UInt64
+}
+
+private struct MissingMapsPreparedBatch: Sendable {
+    let input: [Float]
+    let target: [Float]
+    let count: Int
+    let names: String
+    let quadrupleIndices: [Int]
+    let preparationSeconds: Double
+
+    static func prepare(items: [MissingMapsPreparedBatchItem], quadrupleIndices: [Int], imageSize: Int,
+                        mode: MissingMapsTrainingMode, cache: NativeImageCache,
+                        cancellation: NativeCancellation) throws -> Self {
+        let start = ProcessInfo.processInfo.systemUptime
+        let area = imageSize * imageSize
+        var input = [Float](), target = [Float]()
+        input.reserveCapacity(items.count * 12 * area)
+        target.reserveCapacity(items.count * 8 * area)
+        for entry in items {
+            try cancellation.check()
+            var random = FactoryRandom(seed: entry.seed)
+            let pair = try MissingMapsFlow.trainingPair(entry.item, crop: entry.crop, mode: mode,
+                                                        cache: cache, random: &random, cancellation: cancellation)
+            input.append(contentsOf: pair.0)
+            target.append(contentsOf: pair.1)
+        }
+        let names = items.map { $0.item.folder.lastPathComponent + " / " + $0.item.diffuse.url.lastPathComponent }
+            .joined(separator: ", ")
+        return MissingMapsPreparedBatch(input: input, target: target, count: items.count,
+            names: names, quadrupleIndices: quadrupleIndices,
+            preparationSeconds: ProcessInfo.processInfo.systemUptime - start)
+    }
+}
+
+private struct MissingMapsValidationVisit: Sendable {
+    let item: MissingMapsQuadruple
+    let crop: NativeCropTransform
+    let seed: UInt64
 }
 
 extension LoomProject {
@@ -374,20 +673,33 @@ extension LoomProject {
         operationActive = true
         defer { activeTraining = nil; operationActive = false }
 
+        let initialSnapshot = try snapshot()
+        if !datasetID.isEmpty, initialSnapshot.closedCategories.contains(where: { $0.id == datasetID }) {
+            throw LoomError("Reopen this category from Models before training a missing-maps model.")
+        }
+
         var resolved = requested
         if resolved.seed == -1 { resolved.seed = Int.random(in: 0...Int(Int32.max)) }
         let settings = resolved
         let architecture = try settings.architecture
 
+        let rootURL = sourceFolder
         func discoverPlan() throws -> MissingMapsPlan {
-            MissingMapsPlan.plan(images: try scanImages(), datasetID: datasetID, settings: settings)
+            MissingMapsPlan.plan(images: try scanImages(), datasetID: datasetID,
+                                 settings: settings, sourceFolder: rootURL)
         }
-        let plan = try discoverPlan()
-        let source = plan.quadruples
-        guard !source.isEmpty else {
+        let plan = MissingMapsPlan.plan(images: initialSnapshot.images, datasetID: datasetID,
+                                        settings: settings, sourceFolder: rootURL)
+        let trainingItems = plan.training
+        let validationItems = plan.validation
+        guard !trainingItems.isEmpty else {
             throw LoomError("No aligned 4-map material sets (diffuse, OpenGL normal, roughness and depth) at least \(settings.imageSize) × \(settings.imageSize) were found.")
         }
-        let categoryName = datasetID.isEmpty ? "All categories" : source[0].category
+        if settings.earlyStoppingPatience > 0 && validationItems.isEmpty {
+            throw LoomError("Early stopping needs held-out sets from another material folder. Disable early stopping or add another aligned material folder.")
+        }
+        let source = plan.quadruples
+        let categoryName = datasetID.isEmpty ? "All categories" : trainingItems[0].category
         var initialStamps: [URL: FileStamp] = [:]
         for item in source {
             for image in [item.diffuse, item.normal, item.roughness, item.depth] {
@@ -398,10 +710,18 @@ extension LoomProject {
             }
         }
         let stamps = initialStamps
-        let epochTemplate: [MissingMapsVisit] = source.indices.flatMap { idx in
-            let repeats = MissingMapsPlan.visitsPerEpoch(for: source[idx], imageSize: settings.imageSize,
+        let epochTemplate: [MissingMapsVisit] = trainingItems.indices.flatMap { idx in
+            let repeats = MissingMapsPlan.visitsPerEpoch(for: trainingItems[idx], imageSize: settings.imageSize,
                                                          highResMultiplier: settings.cropsPerHighResImage)
             return (0..<repeats).map { MissingMapsVisit(quadrupleIndex: idx, repeatIndex: $0, repeatsPerEpoch: repeats) }
+        }
+        let validationVisits: [MissingMapsValidationVisit] = validationItems.flatMap { item in
+            factoryValidationCrops(width: item.width, height: item.height,
+                size: settings.imageSize, count: settings.validationCropsPerImage).map { crop in
+                MissingMapsValidationVisit(item: item, crop: crop,
+                    seed: MissingMapsFlow.deterministicValidationSeed(validationSeed: settings.validationSeed,
+                                                                        item: item, crop: crop, mode: settings.mode))
+            }
         }
         let runID = UUID().uuidString.lowercased()
         let folder = projectFolder.appendingPathComponent("missing-map-replacers/" + runID, isDirectory: true)
@@ -410,30 +730,83 @@ extension LoomProject {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(settings).write(to: folder.appendingPathComponent("settings.json"), options: .atomic)
         let weights = folder.appendingPathComponent("weights.safetensors")
+        let bestWeightsURL = folder.appendingPathComponent("best.safetensors")
         let coreML = folder.appendingPathComponent("replacer.mlmodel")
 
         let result = try await withTaskCancellationHandler {
             try await Task.detached(priority: .userInitiated) {
                 try token.check()
-                let options = try NativeTrainingOptions(optimizer: "adamw", weightDecay: 0,
-                    gradientClipNorm: 1, gradientClipPolicy: "fixed",
-                    scalarLoss: .linearDetailV1, emaDecay: 0.995)
+                func clock() -> Double { ProcessInfo.processInfo.systemUptime }
+                let options = try NativeTrainingOptions(optimizer: settings.optimizer.rawValue,
+                    weightDecay: settings.weightDecay, beta1: settings.beta1, beta2: settings.beta2,
+                    momentum: settings.momentum, gradientClipNorm: settings.gradientClipNorm,
+                    gradientClipPolicy: settings.gradientClipPolicy.rawValue,
+                    gradientClipWarmupStartNorm: settings.gradientClipWarmupStartNorm,
+                    gradientClipWarmupUpdates: settings.gradientClipWarmupUpdates,
+                    scalarLoss: .linearDetailV1,
+                    excludeNormAndBiasFromWeightDecay: settings.excludeNormAndBiasFromWeightDecay,
+                    emaDecay: settings.useEMA ? settings.emaDecay : 0)
                 let session = try NativeTrainingSession(architecture: architecture, options: options,
-                    seed: UInt64(settings.seed), cancellation: token)
+                    seed: UInt64(settings.seed), device: settings.device.rawValue, cancellation: token)
                 let cache = NativeImageCache(policy: settings.cacheImagesInMemory
                     ? .bounded(byteLimit: settings.imageCacheLimitMB * 1024 * 1024) : .stream)
-                defer { cache.clear(); NativeImages.clearDecodedPixelCache() }
+                let cropBytesPerBatch = max(1, settings.batchSize * settings.imageSize * settings.imageSize * 80)
+                let prepDepth = min(16, max(2, (256 * 1024 * 1024) / cropBytesPerBatch))
+                let preparation = NativePreparationPipeline<MissingMapsPreparedBatch>(cancellation: token, capacity: prepDepth)
+                defer { preparation.close(); cache.clear(); NativeImages.clearDecodedPixelCache() }
+
                 var random = FactoryRandom(seed: UInt64(settings.seed))
                 var augmentation = NativeAugmentationPlan(seed: settings.seed, cropRefresh: "per_epoch",
-                                                          augmentationRefresh: "per_epoch")
-                let stepsPerEpoch = epochTemplate.count
-                let total = settings.epochs * stepsPerEpoch
+                                                          augmentationRefresh: settings.augmentationRefresh.rawValue)
+                let stepsPerEpoch = plan.optimizerStepsPerEpoch
+                let total = plan.totalOptimizerUpdates
+                let paramCount = settings.parameterCount()
+                let effectiveBatch = settings.effectiveBatchSize
+                let useEMAWeights = settings.useEMA && settings.exportEMAWeights
+                var tracker = TrainingProgressTracker(totalEpochs: settings.epochs,
+                    trainingImages: epochTemplate.count, validationImages: validationVisits.count,
+                    stepsPerEpoch: stepsPerEpoch, checkpointEveryEpochs: settings.checkpointEveryEpochs,
+                    startSeconds: clock())
                 var lastLoss = 0.0
-                progress(.init(type: "start",
-                               message: "\(categoryName) · \(plan.materialCount) materials · \(plan.sourceSetCount) aligned 4-map sets · \(stepsPerEpoch) crops/epoch · seed \(settings.seed)",
-                               progress: 0, totalUpdates: total))
+                var bestLoss: Double?
+                var bestWeights: [String: NativeTensor]?
+                var staleEpochs = 0
+                var lastValidationLoss: Double?
+
+                func emit(_ event: TrainingEvent) {
+                    let snap = tracker.snapshot(now: clock())
+                    let merged = TrainingEvent(type: event.type, message: event.message,
+                        progress: event.progress.map { $0 == 1 ? 1 : (snap.totalSteps > 0 ? Double(snap.completedSteps) / Double(snap.totalSteps) : $0) },
+                        epoch: event.epoch, loss: event.loss, validationLoss: event.validationLoss,
+                        learningRate: event.learningRate, stepLoss: event.stepLoss ?? snap.stepLoss,
+                        rollingLoss: event.rollingLoss ?? snap.rollingLoss,
+                        update: event.update, totalUpdates: event.totalUpdates,
+                        parameterCount: event.parameterCount ?? paramCount,
+                        effectiveBatchSize: event.effectiveBatchSize ?? effectiveBatch,
+                        gradientNorm: event.gradientNorm, gradientClipThreshold: event.gradientClipThreshold,
+                        trainingProgress: snap, cycleTiming: event.cycleTiming)
+                    progress(merged)
+                }
+
+                emit(.init(type: "start",
+                    message: "\(categoryName) · \(plan.trainingMaterialCount) materials · \(plan.trainingCount) aligned 4-map sets · \(epochTemplate.count) crops/epoch · \(stepsPerEpoch) updates/epoch · seed \(settings.seed)",
+                    progress: 0, update: 0, totalUpdates: total,
+                    parameterCount: paramCount, effectiveBatchSize: effectiveBatch))
+
+                func verifyItem(_ item: MissingMapsQuadruple) throws {
+                    for (image, role) in [(item.diffuse, MapRole.diffuse), (item.normal, .normal),
+                                          (item.roughness, .roughness), (item.depth, .depth)] {
+                        guard let current = FileStamp.stat(image.url.path),
+                              let expected = stamps[image.url], current.sameContent(as: expected),
+                              let tag = try ImageMetadataStore.read(image.url), tag.id == image.id,
+                              tag.pairingKey == item.pairingKey, tag.ignored != true, tag.role == role,
+                              tag.category.map(ImageMetadataStore.categoryID) == item.categoryID else {
+                            throw LoomError("A training image or tag changed. Refresh and train again.")
+                        }
+                    }
+                }
                 func selectedWeights() throws -> [String: NativeTensor] {
-                    if session.updateCount >= 10, let ema = try session.emaWeights() { return ema }
+                    if useEMAWeights, let ema = try session.emaWeights() { return ema }
                     return try session.weights()
                 }
                 func checkpoint() throws {
@@ -441,57 +814,218 @@ extension LoomProject {
                         "architecture": architecture.identifier, "dataset": datasetID,
                         "updates": String(session.updateCount), "seed": String(settings.seed)])
                 }
+
                 do {
                     for epoch in 0..<settings.epochs {
-                        var loss = 0.0
-                        for visit in epochTemplate.shuffled(using: &random) {
-                            try token.check()
-                            let item = source[visit.quadrupleIndex]
-                            for (image, role) in [(item.diffuse, MapRole.diffuse), (item.normal, .normal),
-                                                  (item.roughness, .roughness), (item.depth, .depth)] {
-                                guard let current = FileStamp.stat(image.url.path),
-                                      let expected = stamps[image.url], current.sameContent(as: expected),
-                                      let tag = try ImageMetadataStore.read(image.url), tag.id == image.id,
-                                      tag.pairingKey == item.pairingKey, tag.ignored != true, tag.role == role,
-                                      tag.category.map(ImageMetadataStore.categoryID) == item.categoryID else {
-                                    throw LoomError("A training image or tag changed. Refresh and train again.")
+                        try token.check()
+                        tracker.beginEpoch(epoch: epoch + 1, now: clock())
+                        let order = settings.shuffleEachEpoch ? epochTemplate.shuffled(using: &random) : epochTemplate
+                        var pendingBatches: [([MissingMapsPreparedBatchItem], [Int], Int)] = []
+                        for window in stride(from: 0, to: order.count, by: effectiveBatch) {
+                            let end = min(window + effectiveBatch, order.count)
+                            for offset in stride(from: window, to: end, by: settings.batchSize) {
+                                let sliceEnd = min(offset + settings.batchSize, end)
+                                let slice = Array(order[offset..<sliceEnd])
+                                let items: [MissingMapsPreparedBatchItem] = try slice.map { visit in
+                                    let item = trainingItems[visit.quadrupleIndex]
+                                    let crop = try augmentation.transform(sampleID: item.diffuse.id, epoch: epoch,
+                                        width: item.width, height: item.height, size: settings.imageSize,
+                                        flip: settings.flipCrops, rotate: false,
+                                        repeatIndex: visit.repeatIndex, repeatsPerEpoch: visit.repeatsPerEpoch)
+                                    return MissingMapsPreparedBatchItem(item: item, crop: crop, seed: random.next())
                                 }
+                                pendingBatches.append((items, slice.map(\.quadrupleIndex), offset))
                             }
+                        }
+
+                        var nextPrepIndex = 0
+                        func submitNextIfAvailable() throws {
+                            guard nextPrepIndex < pendingBatches.count else { return }
+                            let entry = pendingBatches[nextPrepIndex]
+                            nextPrepIndex += 1
+                            let items = entry.0, indices = entry.1
+                            let imageSize = settings.imageSize, mode = settings.mode
+                            try preparation.submit { workerCancel in
+                                try MissingMapsPreparedBatch.prepare(items: items, quadrupleIndices: indices,
+                                    imageSize: imageSize, mode: mode, cache: cache, cancellation: workerCancel)
+                            }
+                        }
+                        for _ in 0..<min(prepDepth, pendingBatches.count) { try submitNextIfAvailable() }
+
+                        var epochLoss = 0.0
+                        var processedCount = 0
+                        for window in stride(from: 0, to: order.count, by: effectiveBatch) {
+                            let cycleStart = clock()
+                            var prepSeconds = 0.0, waitSeconds = 0.0, trainSeconds = 0.0, optSeconds = 0.0
+                            try token.check()
+                            let end = min(window + effectiveBatch, order.count)
                             let rate = NativeTrainingOptions.learningRate(base: settings.learningRate,
                                 step: session.updateCount, totalSteps: total, stepsPerEpoch: stepsPerEpoch,
-                                warmupEpochs: 0, schedule: "cosine", minimumRatio: 0.05)
-                            let crop = try augmentation.transform(sampleID: item.diffuse.id, epoch: epoch,
-                                width: item.width, height: item.height, size: settings.imageSize,
-                                flip: settings.flipCrops, rotate: false,
-                                repeatIndex: visit.repeatIndex, repeatsPerEpoch: visit.repeatsPerEpoch)
-                            let stepResult = try autoreleasepool {
-                                let pair = try MissingMapsFlow.trainingPair(item, crop: crop, mode: settings.mode,
-                                    cache: cache, random: &random, cancellation: token)
-                                return try session.trainStep(input: pair.0, target: pair.1, batchSize: 1,
-                                    height: settings.imageSize, width: settings.imageSize, learningRate: rate)
+                                warmupEpochs: settings.warmupEpochs, schedule: settings.learningRateSchedule.rawValue,
+                                minimumRatio: settings.minimumLearningRateRatio, warmupUpdates: settings.warmupUpdates)
+                            let stepLoss: Double
+                            let norm: Double
+
+                            if settings.gradientAccumulationSteps == 1 {
+                                tracker.begin(stage: .preparingImage, index: window + 1,
+                                    completedImages: epoch * order.count + processedCount, now: clock())
+                                let wStart = clock()
+                                let prepared = try preparation.take()
+                                waitSeconds += clock() - wStart
+                                prepSeconds += prepared.preparationSeconds
+                                try submitNextIfAvailable()
+                                for idx in prepared.quadrupleIndices { try verifyItem(trainingItems[idx]) }
+                                tracker.begin(stage: .training, image: prepared.names,
+                                    index: min(window + prepared.count, order.count), now: clock())
+                                let tStart = clock()
+                                let stepResult = try session.trainStep(input: prepared.input, target: prepared.target,
+                                    batchSize: prepared.count, height: settings.imageSize, width: settings.imageSize,
+                                    learningRate: rate)
+                                trainSeconds += clock() - tStart
+                                guard stepResult.loss.isFinite, stepResult.gradientNorm.isFinite else {
+                                    throw LoomError("Missing-maps training produced a non-finite loss or gradient norm.")
+                                }
+                                epochLoss += stepResult.loss * Double(prepared.count)
+                                processedCount += prepared.count
+                                stepLoss = stepResult.loss
+                                norm = stepResult.gradientNorm
+                            } else {
+                                session.resetAccumulatedGradients()
+                                var windowLossSum = 0.0, windowCount = 0
+                                var windowNames: [String] = []
+                                for offset in stride(from: window, to: end, by: settings.batchSize) {
+                                    tracker.begin(stage: .preparingImage, index: offset + 1,
+                                        completedImages: epoch * order.count + processedCount, now: clock())
+                                    let wStart = clock()
+                                    let prepared = try preparation.take()
+                                    waitSeconds += clock() - wStart
+                                    prepSeconds += prepared.preparationSeconds
+                                    try submitNextIfAvailable()
+                                    for idx in prepared.quadrupleIndices { try verifyItem(trainingItems[idx]) }
+                                    windowNames.append(prepared.names)
+                                    tracker.begin(stage: .training, image: prepared.names,
+                                        index: min(offset + prepared.count, order.count), now: clock())
+                                    let tStart = clock()
+                                    let loss = try session.train(input: prepared.input, target: prepared.target,
+                                        batchSize: prepared.count, height: settings.imageSize, width: settings.imageSize,
+                                        weight: Float(prepared.count) / Float(end - window))
+                                    trainSeconds += clock() - tStart
+                                    guard loss.isFinite else { throw LoomError("Missing-maps training produced a non-finite loss.") }
+                                    epochLoss += Double(loss) * Double(prepared.count)
+                                    processedCount += prepared.count
+                                    windowLossSum += Double(loss) * Double(prepared.count)
+                                    windowCount += prepared.count
+                                }
+                                try token.check()
+                                tracker.begin(stage: .optimizing, image: windowNames.joined(separator: ", "), now: clock())
+                                let oStart = clock()
+                                norm = try session.applyGradients(learningRate: rate)
+                                optSeconds = clock() - oStart
+                                guard norm.isFinite else { throw LoomError("Missing-maps training produced a non-finite gradient norm.") }
+                                stepLoss = windowCount > 0 ? windowLossSum / Double(windowCount) : 0
                             }
-                            loss += stepResult.loss
-                            progress(.init(type: "step", message: "Epoch \(epoch + 1) of \(settings.epochs) · \(item.folder.lastPathComponent)",
-                                progress: 0.98 * Double(session.updateCount) / Double(total), epoch: epoch + 1,
-                                learningRate: rate, stepLoss: stepResult.loss, update: session.updateCount, totalUpdates: total))
+
+                            let cap = options.gradientClipThreshold(updateCount: max(0, session.updateCount - 1))
+                            let cycleSeconds = clock() - cycleStart
+                            let epochStepsDone = window / effectiveBatch + 1
+                            tracker.completeStep(stepInEpoch: epochStepsDone, completedSteps: session.updateCount,
+                                completedImages: epoch * order.count + processedCount, cycleSeconds: cycleSeconds,
+                                now: clock(), stepLoss: stepLoss, gradientNorm: norm,
+                                gpuSeconds: trainSeconds + optSeconds, waitSeconds: waitSeconds)
+                            emit(.init(type: "progress",
+                                message: "Epoch \(epoch + 1) of \(settings.epochs) · step \(session.updateCount) of \(total) · \(total - session.updateCount) steps left",
+                                progress: Double(session.updateCount) / Double(total), epoch: epoch + 1,
+                                loss: epochLoss / Double(max(1, processedCount)),
+                                learningRate: rate, stepLoss: stepLoss,
+                                update: session.updateCount, totalUpdates: total,
+                                gradientNorm: norm, gradientClipThreshold: cap,
+                                cycleTiming: TrainingCycleTiming(preparationSeconds: prepSeconds,
+                                    preparationWaitSeconds: waitSeconds, trainingSeconds: trainSeconds,
+                                    optimizerSeconds: optSeconds, totalSeconds: cycleSeconds)))
+                            if session.updateCount == 1 {
+                                let ckptStart = clock()
+                                tracker.begin(stage: .checkpointing, index: nil, now: ckptStart)
+                                try? checkpoint()
+                                tracker.checkpointCompleted(durationSeconds: clock() - ckptStart, epochComplete: false, now: clock())
+                            }
                         }
-                        try checkpoint()
-                        lastLoss = loss / Double(stepsPerEpoch)
-                        progress(.init(type: "epoch", message: "Epoch \(epoch + 1) · missing-map error \(lastLoss)", epoch: epoch + 1, loss: lastLoss))
+
+                        lastLoss = epochLoss / Double(max(1, processedCount))
+                        var validationLoss: Double?
+                        if !validationVisits.isEmpty {
+                            let valStart = clock()
+                            tracker.begin(stage: .validating, index: 0, now: clock())
+                            var valSum = 0.0
+                            for (vIdx, vVisit) in validationVisits.enumerated() {
+                                try token.check()
+                                try verifyItem(vVisit.item)
+                                tracker.begin(stage: .validating, image: vVisit.item.diffuse.url.lastPathComponent, index: vIdx + 1, now: clock())
+                                var vRand = FactoryRandom(seed: vVisit.seed)
+                                let vLoss = try autoreleasepool {
+                                    let pair = try MissingMapsFlow.trainingPair(vVisit.item, crop: vVisit.crop,
+                                        mode: settings.mode, cache: cache, random: &vRand, cancellation: token)
+                                    return try session.evaluate(input: pair.0, target: pair.1, batchSize: 1,
+                                        height: settings.imageSize, width: settings.imageSize, useEMA: useEMAWeights)
+                                }
+                                guard vLoss.isFinite else { throw LoomError("Missing-maps validation produced a non-finite loss.") }
+                                valSum += vLoss
+                            }
+                            validationLoss = valSum / Double(validationVisits.count)
+                            lastValidationLoss = validationLoss
+                            tracker.completeValidation(durationSeconds: clock() - valStart, now: clock())
+                            if let vLoss = validationLoss {
+                                if bestLoss == nil || vLoss < bestLoss! {
+                                    bestLoss = vLoss
+                                    staleEpochs = 0
+                                    bestWeights = try selectedWeights()
+                                    if let bestWeights {
+                                        try NativeWeights.write(bestWeights, to: bestWeightsURL, metadata: [
+                                            "architecture": architecture.identifier, "dataset": datasetID,
+                                            "updates": String(session.updateCount), "seed": String(settings.seed)])
+                                    }
+                                } else {
+                                    staleEpochs += 1
+                                }
+                            }
+                        }
+
+                        let stopEarly = settings.earlyStoppingPatience > 0 && staleEpochs >= settings.earlyStoppingPatience
+                        if (epoch + 1) % settings.checkpointEveryEpochs == 0 || epoch + 1 == settings.epochs || stopEarly {
+                            let ckptStart = clock()
+                            tracker.begin(stage: .checkpointing, index: order.count, now: ckptStart)
+                            try checkpoint()
+                            tracker.checkpointCompleted(durationSeconds: clock() - ckptStart, epochComplete: true, now: clock())
+                        }
+                        emit(.init(type: "epoch",
+                            message: "Epoch \(epoch + 1) · missing-map error \(lastLoss)\(validationLoss.map { " · val \($0)" } ?? "")",
+                            epoch: epoch + 1, loss: lastLoss, validationLoss: validationLoss,
+                            update: session.updateCount, totalUpdates: total))
+                        if stopEarly { break }
                     }
                 } catch is CancellationError {
+                    preparation.close()
                     if session.updateCount > 0 { try? checkpoint() }
+                    tracker.begin(stage: .stopped, now: clock())
+                    emit(.init(type: "stopped", message: "Missing-maps training stopped", update: session.updateCount, totalUpdates: total))
                     throw CancellationError()
                 }
+                preparation.close()
                 try token.check()
-                let finalWeights = try selectedWeights()
+                tracker.begin(stage: .exporting, now: clock())
+                let finalWeights: [String: NativeTensor]
+                if settings.exportBestWeights, let bestWeights {
+                    finalWeights = bestWeights
+                } else {
+                    finalWeights = try selectedWeights()
+                }
                 try NativeWeights.write(finalWeights, to: weights, metadata: [
                     "architecture": architecture.identifier, "dataset": datasetID,
                     "updates": String(session.updateCount), "seed": String(settings.seed)])
                 let compiled = try NativeCoreML.export(weights: finalWeights, architecture: architecture,
                     imageSize: max(1024, settings.imageSize), to: coreML)
                 try? FileManager.default.removeItem(at: compiled)
-                return (session.updateCount, lastLoss)
+                tracker.begin(stage: .completed, now: clock())
+                return (session.updateCount, lastLoss, lastValidationLoss)
             }.value
         } onCancel: { token.cancel() }
 
@@ -503,7 +1037,7 @@ extension LoomProject {
         }
         let run = MissingMapsRun(id: runID, projectID: document.id, datasetID: datasetID, category: categoryName,
             settings: settings, createdAt: .now, materialCount: plan.materialCount, sourceImageCount: plan.sourceSetCount,
-            updates: result.0, loss: result.1,
+            updates: result.0, loss: result.1, validationLoss: result.2,
             weightsSHA256: try NativeFileHash.sha256(weights), coreMLSHA256: try NativeFileHash.sha256(coreML),
             architecture: architecture.identifier, product: architecture.mapKind, requestedSeed: requested.seed)
         try Task.checkCancellation()

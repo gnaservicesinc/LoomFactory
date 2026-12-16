@@ -1,10 +1,10 @@
 # Missing maps replacer
 
-**Missing Maps** trains one model to infer any missing material maps (diffuse, OpenGL normal, roughness or height/depth) from whichever maps are already supplied.
+**Missing Maps** trains one model to infer any missing material maps (diffuse, OpenGL normal, roughness or height/depth) from whichever maps are already supplied, following the **Training** tab's source discovery, resolution levels, optimizer, batching, gradient accumulation, clipping, learning-rate schedule, validation holdout, checkpointing, and live progress controls.
 
 ## Training data and patterns
 
-Training discovers aligned four-map material sets (`diffuse`, OpenGL `normal`, `roughness` and `depth` at matching native dimensions of at least **Training dimensions**, default 1,024 × 1,024) across selected **Source resolution levels** (1× base through 16× / 16K or all aligned local resolutions). Base-size sets run once per epoch, while larger 2K–16K sets draw **Crops per larger image** (1–16) distinct non-repeating random native crops per epoch using the same deterministic permutation and bounded RAM image cache as the **Training** tab. Review flags and notes do not affect training membership; DirectX normals and ignored files are excluded.
+Training discovers all aligned four-map material sets (`diffuse`, OpenGL `normal`, `roughness` and `depth` at matching pairing key and native dimensions of at least **Training dimensions** — `1,024 × 1,024`, `2,048 × 2,048`, or `4,096 × 4,096`) matching `TrainingPairSelector` rules across the chosen **Source resolution levels** (all local `1K–16K` tiers by default, or explicitly `1×`–`16×`). Projects seed defaults from **Training** settings with `0%` validation holdout unless explicitly raised, and persist changes in `.loom-factory/project.json`. Base-size sets run once per epoch while larger `2K–16K` sets draw `cropsPerHighResImage` (`1–16`) distinct non-repeating random native crops per epoch using the same deterministic permutation, background prefetch pipeline, and bounded RAM image cache as the **Training** tab. Review flags and notes do not affect training membership; DirectX normals and ignored files are excluded.
 
 Choose **All categories** or one specific category, then choose a training pattern:
 - **Any 1, 2, or 3 missing maps** (default): samples any subset of 1–3 missing maps each step so one model handles single missing maps, pairs of missing maps (such as normal + roughness), or geometry-only inputs.
@@ -16,7 +16,7 @@ Choose **All categories** or one specific category, then choose a training patte
 
 The `missing-maps-v1` product uses Compact NAF v2.1 (`loom-factory-missing-maps-compact-v1`) with 12 input channels (`material_maps_and_mask`: `[diffuse(3), normal(3), roughness(1), depth(1), mask(4)]` in `[0, 1]`) and 8 output channels (`completed_maps`: `[diffuse(3), normal(3), roughness(1), depth(1)]`). The mask channels signal `1` for supplied maps and `0` for missing maps, which are neutral-filled in the input tensor (`0.5`, OpenGL flat `[0.5, 0.5, 1.0]`).
 
-Training uses a mask-aware multi-scale L1 + signed native difference loss plus an OpenGL normal angular term on masked-out maps, with cosine learning-rate decay and EMA (`0.995`). Horizontal and vertical flips adjust OpenGL normal X/Y components consistently.
+Training uses a mask-aware multi-scale L1 + signed native difference loss plus an OpenGL normal angular term on masked-out maps, with configurable optimizer, gradient accumulation, gradient clipping, learning-rate schedule, EMA weights, and optional whole-material validation holdout / early stopping. Horizontal and vertical flips adjust OpenGL normal X/Y components consistently.
 
 ## Replacing missing maps
 

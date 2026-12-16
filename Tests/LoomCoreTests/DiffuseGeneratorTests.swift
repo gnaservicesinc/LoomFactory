@@ -2,6 +2,7 @@ import CoreML
 import Foundation
 import ImageIO
 import LoomNative
+import os
 import XCTest
 @testable import LoomCore
 
@@ -25,7 +26,11 @@ final class DiffuseGeneratorTests: XCTestCase {
         settings.cropsPerHighResImage = 2
         settings.epochs = 1
         let id = ImageMetadataStore.categoryID("Brick")
-        let run = try await project.trainDiffuseGenerator(datasetID: id, settings: settings) { _ in }
+        let sawProgress = OSAllocatedUnfairLock(initialState: false)
+        let run = try await project.trainDiffuseGenerator(datasetID: id, settings: settings) { event in
+            if event.trainingProgress != nil { sawProgress.withLock { $0 = true } }
+        }
+        XCTAssertTrue(sawProgress.withLock { $0 })
         XCTAssertEqual(run.materialCount, 1)
         XCTAssertEqual(run.sourceImageCount, 1)
         XCTAssertEqual(run.updates, 2)
@@ -86,9 +91,12 @@ final class DiffuseGeneratorTests: XCTestCase {
     func testDefaultsMultiResolutionLevelsDistinctCropsAndLegacyDecoding() async throws {
         let defaults = DiffuseGeneratorSettings()
         XCTAssertEqual(defaults.imageSize, 1024)
-        XCTAssertEqual(defaults.sourceResolutionLevels, 1)
+        XCTAssertEqual(defaults.sourceResolutionLevels, 0)
         XCTAssertEqual(defaults.cropsPerHighResImage, 1)
-        XCTAssertFalse(defaults.flipCrops)
+        XCTAssertEqual(defaults.batchSize, 1)
+        XCTAssertEqual(defaults.gradientAccumulationSteps, 1)
+        XCTAssertEqual(defaults.validationFraction, 0)
+        XCTAssertTrue(defaults.flipCrops)
         XCTAssertTrue(defaults.cacheImagesInMemory)
 
         let legacyJSON = """
@@ -96,6 +104,7 @@ final class DiffuseGeneratorTests: XCTestCase {
         """
         let decoded = try JSONDecoder().decode(DiffuseGeneratorSettings.self, from: Data(legacyJSON.utf8))
         XCTAssertEqual(decoded.imageSize, 256)
+        XCTAssertEqual(decoded.sourceResolutionLevels, 0)
         XCTAssertEqual(decoded.cropsPerHighResImage, 4)
         XCTAssertTrue(decoded.flipCrops)
         XCTAssertNil(decoded.validationIssue)
@@ -133,6 +142,7 @@ final class DiffuseGeneratorTests: XCTestCase {
         XCTAssertEqual(multiPlan.materialCount, 1)
         XCTAssertEqual(multiPlan.sourceImageCount, 2)
         XCTAssertEqual(multiPlan.visitsPerEpoch, 5)
+        XCTAssertEqual(multiPlan.optimizerStepsPerEpoch, 5)
         XCTAssertEqual(multiPlan.resolutions.map(\.width), [128, 256])
 
         var aug = NativeAugmentationPlan(seed: 42, cropRefresh: "per_epoch", augmentationRefresh: "per_epoch")
@@ -147,5 +157,146 @@ final class DiffuseGeneratorTests: XCTestCase {
         XCTAssertEqual(run.materialCount, 1)
         XCTAssertEqual(run.sourceImageCount, 2)
         XCTAssertEqual(run.updates, 5)
+    }
+
+    func testBricksTopologyParitySixtyTwoUpdatesBatchAccumulationValidationAndProjectPersistence() async throws {
+        // Test ProjectSettings seeding & independent persistence
+        let projectJSON = """
+        {
+          "modelName" : "Texture Loom",
+          "modelVersion" : "1.0.0",
+          "huggingFaceRepository" : "",
+          "training" : {
+            "modelArchitecture" : "loom-factory-material-compact-naf-v2.1",
+            "modelBlocks" : 1,
+            "modelWidth" : 48,
+            "imageSize" : 1024,
+            "sourceResolutionLevels" : 5,
+            "cropsPerHighResImage" : 1,
+            "batchSize" : 1,
+            "gradientAccumulationSteps" : 1,
+            "epochs" : 1,
+            "learningRate" : 0.0001,
+            "optimizer" : "adamw",
+            "validationFraction" : 0,
+            "flipCrops" : true,
+            "augmentationRefresh" : "per_sample",
+            "imageCacheLimitMB" : 52384
+          }
+        }
+        """
+        var persisted = try JSONDecoder().decode(ProjectSettings.self, from: Data(projectJSON.utf8))
+        XCTAssertEqual(persisted.diffuseGenerator.sourceResolutionLevels, 5)
+        XCTAssertEqual(persisted.diffuseGenerator.width, 48)
+        XCTAssertEqual(persisted.diffuseGenerator.validationFraction, 0)
+        XCTAssertEqual(persisted.diffuseGenerator.imageCacheLimitMB, 52384)
+        XCTAssertEqual(persisted.diffuseGenerator.epochs, 1)
+        XCTAssertTrue(persisted.diffuseGenerator.flipCrops)
+
+        persisted.diffuseGenerator.epochs = 17
+        persisted.diffuseGenerator.batchSize = 2
+        let roundTripped = try JSONDecoder().decode(ProjectSettings.self, from: JSONEncoder().encode(persisted))
+        XCTAssertEqual(roundTripped.diffuseGenerator.epochs, 17)
+        XCTAssertEqual(roundTripped.diffuseGenerator.batchSize, 2)
+        XCTAssertEqual(roundTripped.training.epochs, 1)
+
+        // Build Bricks-topology fixture: 15 folders (11x4 tiers, 1x3 tiers, 3x5 tiers = 62 items)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("diffgen-bricks62-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        func makeTier(_ folder: URL, name: String, width: Int, height: Int, category: String) throws {
+            let area = width * height
+            let diff = [Float](repeating: 0.4, count: 3 * area)
+            let depth = [Float](repeating: 0.5, count: area)
+            let diffURL = folder.appendingPathComponent("\(name)_diff.png")
+            let depthURL = folder.appendingPathComponent("\(name)_disp.png")
+            try ModelTestImage.writePNG(diff, channels: 3, width: width, height: height, to: diffURL)
+            try ModelTestImage.writePNG(depth, channels: 1, width: width, height: height, to: depthURL)
+            try ImageMetadataStore.write(.init(pairingKey: name, role: .diffuse, category: category), to: diffURL)
+            try ImageMetadataStore.write(.init(pairingKey: name, role: .depth, category: category), to: depthURL)
+        }
+
+        // 11 folders x 4 tiers (32, 64, 128, 256)
+        for i in 0..<11 {
+            let folder = root.appendingPathComponent("Brick4Tier_\(i)")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            for tier in [32, 64, 128, 256] {
+                try makeTier(folder, name: "b\(i)_\(tier)", width: tier, height: tier, category: "Bricks")
+            }
+        }
+        // Add an extra untagged file inside one Bricks folder to ensure it does not drop the folder
+        let untagged = root.appendingPathComponent("Brick4Tier_0/extra_untagged.png")
+        try ModelTestImage.writePNG([Float](repeating: 0.2, count: 3 * 32 * 32), channels: 3, width: 32, height: 32, to: untagged)
+        try ImageMetadataStore.write(.init(pairingKey: "extra", role: .diffuse, category: nil), to: untagged)
+
+        // 1 folder x 3 tiers (64x32, 128x64, 256x128)
+        let rectFolder = root.appendingPathComponent("Brick3Tier")
+        try FileManager.default.createDirectory(at: rectFolder, withIntermediateDirectories: true)
+        for tier in [32, 64, 128] {
+            try makeTier(rectFolder, name: "rect_\(tier)", width: tier * 2, height: tier, category: "Bricks")
+        }
+
+        // 3 folders x 5 tiers (32, 64, 128, 256, 512)
+        for i in 0..<3 {
+            let folder = root.appendingPathComponent("Brick5Tier_\(i)")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            for tier in [32, 64, 128, 256, 512] {
+                try makeTier(folder, name: "b5_\(i)_\(tier)", width: tier, height: tier, category: "Bricks")
+            }
+        }
+
+        let project = try LoomProject(sourceFolder: root)
+        let snap = try await project.snapshot()
+        let bricksID = ImageMetadataStore.categoryID("Bricks")
+
+        var trainTabSettings = TrainingSettings(imageSize: 32, sourceResolutionLevels: 5, epochs: 1, batchSize: 1,
+            learningRate: 0.0001, modelWidth: 48, modelBlocks: 1, gradientAccumulationSteps: 1,
+            modelArchitecture: TrainingNetwork.compactNAFV2Shared.rawValue, cropsPerHighResImage: 1)
+        trainTabSettings.validationFraction = 0
+        let trainingPlan = try XCTUnwrap(snap.trainingPlan(datasetID: bricksID, map: .depth, settings: trainTabSettings))
+        XCTAssertEqual(trainingPlan.eligiblePairCount, 62)
+        XCTAssertEqual(trainingPlan.trainingPairCount, 62)
+        XCTAssertEqual(trainingPlan.optimizerStepsPerEpoch, 62)
+        XCTAssertEqual(trainingPlan.totalOptimizerUpdates, 62)
+
+        var defaultGenSettings = DiffuseGeneratorSettings()
+        defaultGenSettings.imageSize = 32
+        defaultGenSettings.epochs = 1
+        let defaultGenPlan = DiffuseGeneratorPlan.plan(images: snap.images, datasetID: bricksID, settings: defaultGenSettings, sourceFolder: root)
+        XCTAssertEqual(defaultGenPlan.sourceMaterialCount, 15)
+        XCTAssertEqual(defaultGenPlan.eligibleCount, 62)
+        XCTAssertEqual(defaultGenPlan.trainingCount, 62)
+        XCTAssertEqual(defaultGenPlan.optimizerStepsPerEpoch, 62)
+        XCTAssertEqual(defaultGenPlan.totalOptimizerUpdates, 62)
+
+        // Batch accumulation math check: 62 items / (batch 2 * accum 2 = 4) = 16 updates/epoch
+        var accumSettings = defaultGenSettings
+        accumSettings.width = 8
+        accumSettings.batchSize = 2
+        accumSettings.gradientAccumulationSteps = 2
+        let accumPlan = DiffuseGeneratorPlan.plan(images: snap.images, datasetID: bricksID, settings: accumSettings, sourceFolder: root)
+        XCTAssertEqual(accumPlan.batchesPerEpoch, 31)
+        XCTAssertEqual(accumPlan.optimizerStepsPerEpoch, 16)
+        XCTAssertEqual(accumPlan.totalOptimizerUpdates, 16)
+
+        // Execute full 62-step 1-epoch Bricks run
+        var run62Settings = defaultGenSettings
+        run62Settings.width = 8
+        let run62 = try await project.trainDiffuseGenerator(datasetID: bricksID, settings: run62Settings) { _ in }
+        XCTAssertEqual(run62.materialCount, 15)
+        XCTAssertEqual(run62.sourceImageCount, 62)
+        XCTAssertEqual(run62.updates, 62)
+        XCTAssertNil(run62.validationLoss)
+
+        // Execute batch + accumulation + validation holdout + exportBestWeights run
+        accumSettings.validationFraction = 0.2
+        accumSettings.exportBestWeights = true
+        let accumValPlan = DiffuseGeneratorPlan.plan(images: snap.images, datasetID: bricksID, settings: accumSettings, sourceFolder: root)
+        XCTAssertGreaterThan(accumValPlan.validationCount, 0)
+        let runAccum = try await project.trainDiffuseGenerator(datasetID: bricksID, settings: accumSettings) { _ in }
+        XCTAssertEqual(runAccum.updates, accumValPlan.totalOptimizerUpdates)
+        XCTAssertNotNil(runAccum.validationLoss)
+        XCTAssertTrue(runAccum.validationLoss!.isFinite)
     }
 }

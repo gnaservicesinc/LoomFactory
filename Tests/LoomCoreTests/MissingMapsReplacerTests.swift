@@ -1,6 +1,7 @@
 import CoreML
 import Foundation
 import LoomNative
+import os
 import XCTest
 @testable import LoomCore
 
@@ -54,7 +55,11 @@ final class MissingMapsReplacerTests: XCTestCase {
         settings.epochs = 1
         settings.mode = .anyMissing
 
-        let run = try await project.trainMissingMapsReplacer(datasetID: "", settings: settings) { _ in }
+        let sawProgress = OSAllocatedUnfairLock(initialState: false)
+        let run = try await project.trainMissingMapsReplacer(datasetID: "", settings: settings) { event in
+            if event.trainingProgress != nil { sawProgress.withLock { $0 = true } }
+        }
+        XCTAssertTrue(sawProgress.withLock { $0 })
         XCTAssertEqual(run.materialCount, 1)
         XCTAssertEqual(run.sourceImageCount, 1)
         XCTAssertEqual(run.updates, 2)
@@ -144,9 +149,12 @@ final class MissingMapsReplacerTests: XCTestCase {
     func testMultiResolutionDiscoveryDistinctCropsAndLegacyDecoding() async throws {
         let defaults = MissingMapsSettings()
         XCTAssertEqual(defaults.imageSize, 1024)
-        XCTAssertEqual(defaults.sourceResolutionLevels, 1)
+        XCTAssertEqual(defaults.sourceResolutionLevels, 0)
         XCTAssertEqual(defaults.cropsPerHighResImage, 1)
-        XCTAssertFalse(defaults.flipCrops)
+        XCTAssertEqual(defaults.batchSize, 1)
+        XCTAssertEqual(defaults.gradientAccumulationSteps, 1)
+        XCTAssertEqual(defaults.validationFraction, 0)
+        XCTAssertTrue(defaults.flipCrops)
         XCTAssertTrue(defaults.cacheImagesInMemory)
 
         let legacyJSON = """
@@ -154,6 +162,7 @@ final class MissingMapsReplacerTests: XCTestCase {
         """
         let decoded = try JSONDecoder().decode(MissingMapsSettings.self, from: Data(legacyJSON.utf8))
         XCTAssertEqual(decoded.imageSize, 256)
+        XCTAssertEqual(decoded.sourceResolutionLevels, 0)
         XCTAssertEqual(decoded.cropsPerHighResImage, 4)
         XCTAssertTrue(decoded.flipCrops)
         XCTAssertNil(decoded.validationIssue)
@@ -203,11 +212,152 @@ final class MissingMapsReplacerTests: XCTestCase {
         XCTAssertEqual(multiPlan.materialCount, 1)
         XCTAssertEqual(multiPlan.sourceSetCount, 2)
         XCTAssertEqual(multiPlan.visitsPerEpoch, 4)
+        XCTAssertEqual(multiPlan.optimizerStepsPerEpoch, 4)
         XCTAssertEqual(multiPlan.resolutions.map(\.width), [128, 256])
 
         let run = try await project.trainMissingMapsReplacer(datasetID: "", settings: multiSettings) { _ in }
         XCTAssertEqual(run.materialCount, 1)
         XCTAssertEqual(run.sourceImageCount, 2)
         XCTAssertEqual(run.updates, 4)
+    }
+
+    func testBricksTopologyParitySixtyTwoUpdatesAccumulationValidationAndProjectPersistence() async throws {
+        let projectJSON = """
+        {
+          "modelName" : "Texture Loom",
+          "modelVersion" : "1.0.0",
+          "huggingFaceRepository" : "",
+          "training" : {
+            "modelArchitecture" : "loom-factory-material-compact-naf-v2.1",
+            "modelBlocks" : 1,
+            "modelWidth" : 48,
+            "imageSize" : 1024,
+            "sourceResolutionLevels" : 5,
+            "cropsPerHighResImage" : 1,
+            "batchSize" : 1,
+            "gradientAccumulationSteps" : 1,
+            "epochs" : 1,
+            "learningRate" : 0.0001,
+            "optimizer" : "adamw",
+            "validationFraction" : 0,
+            "flipCrops" : true,
+            "augmentationRefresh" : "per_sample",
+            "imageCacheLimitMB" : 52384
+          }
+        }
+        """
+        var persisted = try JSONDecoder().decode(ProjectSettings.self, from: Data(projectJSON.utf8))
+        XCTAssertEqual(persisted.missingMaps.sourceResolutionLevels, 5)
+        XCTAssertEqual(persisted.missingMaps.width, 48)
+        XCTAssertEqual(persisted.missingMaps.validationFraction, 0)
+        XCTAssertEqual(persisted.missingMaps.imageCacheLimitMB, 52384)
+        XCTAssertEqual(persisted.missingMaps.epochs, 1)
+
+        persisted.missingMaps.mode = .geometryToDiffuse
+        persisted.missingMaps.epochs = 12
+        let roundTripped = try JSONDecoder().decode(ProjectSettings.self, from: JSONEncoder().encode(persisted))
+        XCTAssertEqual(roundTripped.missingMaps.mode, .geometryToDiffuse)
+        XCTAssertEqual(roundTripped.missingMaps.epochs, 12)
+        XCTAssertEqual(roundTripped.training.epochs, 1)
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("missing-bricks62-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        func makeQuad(_ folder: URL, name: String, width: Int, height: Int, category: String) throws {
+            let area = width * height
+            let diff = [Float](repeating: 0.4, count: 3 * area)
+            var norm = [Float](repeating: 0.5, count: 3 * area)
+            for p in 0..<area { norm[2 * area + p] = 1.0 }
+            let scalar = [Float](repeating: 0.5, count: area)
+            let d = folder.appendingPathComponent("\(name)_diff.png")
+            let n = folder.appendingPathComponent("\(name)_nor_gl.png")
+            let r = folder.appendingPathComponent("\(name)_rough.png")
+            let h = folder.appendingPathComponent("\(name)_disp.png")
+            try ModelTestImage.writePNG(diff, channels: 3, width: width, height: height, to: d)
+            try ModelTestImage.writePNG(norm, channels: 3, width: width, height: height, to: n)
+            try ModelTestImage.writePNG(scalar, channels: 1, width: width, height: height, to: r)
+            try ModelTestImage.writePNG(scalar, channels: 1, width: width, height: height, to: h)
+            for (url, role) in [(d, MapRole.diffuse), (n, .normal), (r, .roughness), (h, .depth)] {
+                try ImageMetadataStore.write(.init(pairingKey: name, role: role, category: category), to: url)
+            }
+        }
+
+        for i in 0..<11 {
+            let folder = root.appendingPathComponent("Brick4Tier_\(i)")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            for tier in [32, 64, 128, 256] {
+                try makeQuad(folder, name: "b\(i)_\(tier)", width: tier, height: tier, category: "Bricks")
+            }
+        }
+        // Untagged extra file inside a Bricks folder must not cause the folder to be dropped.
+        let untagged = root.appendingPathComponent("Brick4Tier_0/extra_untagged.png")
+        try ModelTestImage.writePNG([Float](repeating: 0.2, count: 3 * 32 * 32), channels: 3, width: 32, height: 32, to: untagged)
+        try ImageMetadataStore.write(.init(pairingKey: "extra", role: .diffuse, category: nil), to: untagged)
+
+        let rectFolder = root.appendingPathComponent("Brick3Tier")
+        try FileManager.default.createDirectory(at: rectFolder, withIntermediateDirectories: true)
+        for tier in [32, 64, 128] {
+            try makeQuad(rectFolder, name: "rect_\(tier)", width: tier * 2, height: tier, category: "Bricks")
+        }
+
+        for i in 0..<3 {
+            let folder = root.appendingPathComponent("Brick5Tier_\(i)")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            for tier in [32, 64, 128, 256, 512] {
+                try makeQuad(folder, name: "b5_\(i)_\(tier)", width: tier, height: tier, category: "Bricks")
+            }
+        }
+
+        let project = try LoomProject(sourceFolder: root)
+        let snap = try await project.snapshot()
+        let bricksID = ImageMetadataStore.categoryID("Bricks")
+
+        var trainTabSettings = TrainingSettings(imageSize: 32, sourceResolutionLevels: 5, epochs: 1, batchSize: 1,
+            learningRate: 0.0001, modelWidth: 48, modelBlocks: 1, gradientAccumulationSteps: 1,
+            modelArchitecture: TrainingNetwork.compactNAFV2Shared.rawValue, cropsPerHighResImage: 1)
+        trainTabSettings.validationFraction = 0
+        let trainingPlan = try XCTUnwrap(snap.trainingPlan(datasetID: bricksID, map: .normal, settings: trainTabSettings))
+        XCTAssertEqual(trainingPlan.eligiblePairCount, 62)
+        XCTAssertEqual(trainingPlan.trainingPairCount, 62)
+        XCTAssertEqual(trainingPlan.optimizerStepsPerEpoch, 62)
+
+        var defaultSettings = MissingMapsSettings()
+        defaultSettings.imageSize = 32
+        defaultSettings.epochs = 1
+        let defaultPlan = MissingMapsPlan.plan(images: snap.images, datasetID: bricksID, settings: defaultSettings, sourceFolder: root)
+        XCTAssertEqual(defaultPlan.sourceMaterialCount, 15)
+        XCTAssertEqual(defaultPlan.eligibleCount, 62)
+        XCTAssertEqual(defaultPlan.trainingCount, 62)
+        XCTAssertEqual(defaultPlan.optimizerStepsPerEpoch, 62)
+        XCTAssertEqual(defaultPlan.totalOptimizerUpdates, 62)
+
+        var accumSettings = defaultSettings
+        accumSettings.width = 8
+        accumSettings.batchSize = 2
+        accumSettings.gradientAccumulationSteps = 2
+        let accumPlan = MissingMapsPlan.plan(images: snap.images, datasetID: bricksID, settings: accumSettings, sourceFolder: root)
+        XCTAssertEqual(accumPlan.batchesPerEpoch, 31)
+        XCTAssertEqual(accumPlan.optimizerStepsPerEpoch, 16)
+        XCTAssertEqual(accumPlan.totalOptimizerUpdates, 16)
+
+        // Full 62-step 1-epoch Bricks run
+        var run62Settings = defaultSettings
+        run62Settings.width = 8
+        let run62 = try await project.trainMissingMapsReplacer(datasetID: bricksID, settings: run62Settings) { _ in }
+        XCTAssertEqual(run62.materialCount, 15)
+        XCTAssertEqual(run62.sourceImageCount, 62)
+        XCTAssertEqual(run62.updates, 62)
+        XCTAssertNil(run62.validationLoss)
+
+        // Batch + accumulation + validation holdout + exportBestWeights run
+        accumSettings.validationFraction = 0.2
+        accumSettings.exportBestWeights = true
+        let accumValPlan = MissingMapsPlan.plan(images: snap.images, datasetID: bricksID, settings: accumSettings, sourceFolder: root)
+        XCTAssertGreaterThan(accumValPlan.validationCount, 0)
+        let runAccum = try await project.trainMissingMapsReplacer(datasetID: bricksID, settings: accumSettings) { _ in }
+        XCTAssertEqual(runAccum.updates, accumValPlan.totalOptimizerUpdates)
+        XCTAssertNotNil(runAccum.validationLoss)
+        XCTAssertTrue(runAccum.validationLoss!.isFinite)
     }
 }

@@ -1,5 +1,6 @@
 import AppKit
 import LoomCore
+import LoomNative
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -21,137 +22,254 @@ struct MissingMapsWorkspace: View {
     private var suppliedCount: Int {
         [diffuseURL, normalURL, roughnessURL, depthURL].compactMap { $0 }.count
     }
+    private var scopeTitle: String {
+        snapshot.datasets.first(where: { $0.id == model.missingMapsCategory })?.name ?? "All categories"
+    }
 
     var body: some View {
         let plan = model.missingMapsPlan(for: model.missingMapsCategory)
-        ScrollView {
-            HStack(alignment: .top, spacing: FactoryStyle.spacing) {
-                VStack(spacing: FactoryStyle.spacing) {
-                    FactoryPanel("Missing maps replacer", subtitle: "Compact NAF v2.1 · infer any missing diffuse, normal, roughness, or height maps.") {
+        let issue = optionsIssue(plan: plan)
+        let canTrain = !model.busy && !model.missingMapsCategoryIsClosed && issue == nil && plan.trainingCount > 0
+
+        HStack(alignment: .top, spacing: FactoryStyle.spacing) {
+            ScrollView {
+                FactoryPanel("Missing maps replacer", subtitle: "Compact NAF v2.1 · infer any missing diffuse, normal, roughness, or height maps.") {
+                    VStack(alignment: .leading, spacing: 7) {
+                        Text("Category").font(.caption.weight(.medium)).foregroundStyle(.secondary)
                         Picker("Category", selection: $model.missingMapsCategory) {
                             Text("All categories").tag("")
                             ForEach(snapshot.datasets) { Text($0.name).tag($0.id) }
-                        }
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("\(plan.materialCount) materials · \(plan.sourceSetCount) aligned 4-map sets · \(plan.visitsPerEpoch) crops per epoch")
-                                .font(.callout).foregroundStyle(.secondary)
-                            if !plan.resolutions.isEmpty {
-                                Text(plan.resolutions.map { "\($0.displayName): \($0.count)" }.joined(separator: " · "))
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                        Picker("Training pattern", selection: $model.missingMapsSettings.mode) {
-                            ForEach(MissingMapsTrainingMode.allCases) { mode in
-                                Text(mode.displayName).tag(mode)
-                            }
-                        }
-                        Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 12) {
-                            GridRow {
-                                Text("Training dimensions")
-                                Picker("Training dimensions", selection: $model.missingMapsSettings.imageSize) {
-                                    ForEach([1024, 2048, 4096], id: \.self) { value in
-                                        Text("\(value.formatted()) × \(value.formatted())").tag(value)
-                                    }
-                                }.labelsHidden()
-                                Text("Source resolutions")
-                                resolutionPicker($model.missingMapsSettings.sourceResolutionLevels)
-                            }
-                            GridRow {
-                                Text("Crops per larger image")
-                                number("Crops per larger image", $model.missingMapsSettings.cropsPerHighResImage)
-                                Text("Channels")
-                                choices("Channels", [16, 24, 32, 48, 64], $model.missingMapsSettings.width)
-                            }
-                            GridRow {
-                                Text("Epochs")
-                                number("Epochs", $model.missingMapsSettings.epochs)
-                                Text("Learning rate")
-                                TextField("Learning rate", value: $model.missingMapsSettings.learningRate,
-                                          format: .number.precision(.fractionLength(0...8))).textFieldStyle(.roundedBorder)
-                            }
-                            GridRow {
-                                Text("Training seed")
-                                number("Training seed", $model.missingMapsSettings.seed)
-                                Spacer()
-                                Spacer()
-                            }
-                        }
-                        Text("Base-size sets run once per epoch; larger 2K–16K sets draw this many distinct random crops per epoch without scaling or rotation.")
-                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        Toggle("Random horizontal and vertical flips", isOn: $model.missingMapsSettings.flipCrops)
-                        Toggle("Keep decoded images in RAM", isOn: $model.missingMapsSettings.cacheImagesInMemory)
-                        if model.missingMapsSettings.cacheImagesInMemory {
-                            HStack {
-                                Text("Image cache limit (MiB)")
-                                number("Image cache limit (MiB)", $model.missingMapsSettings.imageCacheLimitMB)
-                            }
-                        }
-                        Text("Trains a 12-to-8 channel Compact NAF v2.1 model on aligned 4-map native images and distinct random crops across selected 1K–16K sources, with OpenGL normal flip consistency. Use −1 for a fresh seed.")
-                            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        if let issue = model.missingMapsSettings.validationIssue {
-                            Text(issue).foregroundStyle(.orange)
-                        }
-                        FactoryActionButton(title: "Train Replacer", symbol: "play.fill", prominent: true) {
-                            model.trainMissingMaps()
-                        }
-                        .disabled(plan.sourceSetCount == 0 || model.missingMapsSettings.validationIssue != nil)
-                        .accessibilityIdentifier("missingMaps.train")
+                        }.labelsHidden().frame(maxWidth: 260, alignment: .leading)
+                            .accessibilityIdentifier("missingMaps.category")
                     }.disabled(model.busy)
-                    if model.primaryBusy || !model.events.isEmpty { RunPanel(model: model) }
-                }
 
-                FactoryPanel("Replace missing maps", subtitle: "Supply any 1–3 aligned maps at native resolution to generate the missing ones.") {
-                    if let run = current {
-                        Picker("Model", selection: Binding(get: { run.id }, set: { model.missingMapsRunID = $0 })) {
-                            ForEach(runs) { choice in
-                                Text("\(choice.category) · \(choice.settings.mode.displayName) · \(choice.id.prefix(6))").tag(choice.id)
+                    if model.missingMapsCategoryIsClosed {
+                        Label("This category is closed. Reopen it from Models to restore its sources before training.", systemImage: "archivebox")
+                            .font(.callout).foregroundStyle(.orange)
+                    }
+
+                    readinessCard(plan: plan)
+
+                    TrainingFormSection(title: "Model", symbol: "cube", disabled: model.busy) {
+                        Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 11) {
+                            TrainingGridRow(title: "Training pattern", detail: "Chooses which combinations of missing maps are sampled at each training step.") {
+                                Picker("Training pattern", selection: $model.missingMapsSettings.mode) {
+                                    ForEach(MissingMapsTrainingMode.allCases) { mode in
+                                        Text(mode.displayName).tag(mode)
+                                    }
+                                }.labelsHidden().accessibilityIdentifier("missingMaps.mode")
                             }
                         }
-                        let seedText = run.requestedSeed == -1 ? "\(run.settings.seed) (from −1)" : String(run.settings.seed)
-                        Text("\(run.materialCount) materials · \(run.settings.imageSize.formatted()) px · width \(run.settings.width) · seed \(seedText)")
-                            .font(.caption).textSelection(.enabled)
-                        Divider()
-                        slotRow(title: "Diffuse", url: $diffuseURL)
-                        slotRow(title: "Normal (OpenGL)", url: $normalURL)
-                        slotRow(title: "Roughness", url: $roughnessURL)
-                        slotRow(title: "Height / Depth", url: $depthURL)
-                        Text("All supplied maps must have identical dimensions (at least 32 px, up to 16K, and multiples of 8). Leave at least one slot empty.")
-                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        FactoryActionButton(title: "Generate Missing Maps", symbol: "wand.and.stars", prominent: true) {
-                            model.replaceMissingMaps(run: run, diffuse: diffuseURL, normal: normalURL,
-                                                     roughness: roughnessURL, depth: depthURL)
-                        }
-                        .disabled(suppliedCount < 1 || suppliedCount >= 4)
-                        .accessibilityIdentifier("missingMaps.generate")
+                        CompactModelArchitectureControls(width: $model.missingMapsSettings.width,
+                            identifierPrefix: "missingMaps",
+                            parameterCountForWidth: { w in
+                                var copy = model.missingMapsSettings; copy.width = w
+                                return copy.parameterCount()
+                            })
+                    }
 
-                        if let result = model.missingMapsResult,
-                           result.outputDirectory.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent == run.id {
+                    TrainingFormSection(title: "Optimizer and batches", symbol: "slider.horizontal.3", disabled: model.busy) {
+                        OptimizerAndBatchesControls(
+                            optimizer: $model.missingMapsSettings.optimizer,
+                            learningRate: $model.missingMapsSettings.learningRate,
+                            batchSize: $model.missingMapsSettings.batchSize,
+                            gradientAccumulationSteps: $model.missingMapsSettings.gradientAccumulationSteps,
+                            gradientClipPolicy: $model.missingMapsSettings.gradientClipPolicy,
+                            gradientClipNorm: $model.missingMapsSettings.gradientClipNorm,
+                            gradientClipWarmupStartNorm: $model.missingMapsSettings.gradientClipWarmupStartNorm,
+                            gradientClipWarmupUpdates: $model.missingMapsSettings.gradientClipWarmupUpdates,
+                            weightDecay: $model.missingMapsSettings.weightDecay,
+                            excludeNormAndBiasFromWeightDecay: $model.missingMapsSettings.excludeNormAndBiasFromWeightDecay,
+                            beta1: $model.missingMapsSettings.beta1,
+                            beta2: $model.missingMapsSettings.beta2,
+                            momentum: $model.missingMapsSettings.momentum,
+                            useEMA: $model.missingMapsSettings.useEMA,
+                            emaDecay: $model.missingMapsSettings.emaDecay,
+                            exportEMAWeights: $model.missingMapsSettings.exportEMAWeights,
+                            identifierPrefix: "missingMaps")
+                    }
+
+                    TrainingFormSection(title: "Run", symbol: "play.circle", disabled: model.busy) {
+                        RunSettingsControls(
+                            imageSize: $model.missingMapsSettings.imageSize,
+                            sourceResolutionLevels: $model.missingMapsSettings.sourceResolutionLevels,
+                            cacheImagesInMemory: $model.missingMapsSettings.cacheImagesInMemory,
+                            imageCacheLimitMB: $model.missingMapsSettings.imageCacheLimitMB,
+                            epochs: $model.missingMapsSettings.epochs,
+                            device: $model.missingMapsSettings.device,
+                            seed: $model.missingMapsSettings.seed,
+                            identifierPrefix: "missingMaps")
+                    }
+
+                    TrainingFormSection(title: "Crops and image order", symbol: "crop.rotate", disabled: model.busy) {
+                        CropsAndOrderControls(
+                            cropsPerHighResImage: $model.missingMapsSettings.cropsPerHighResImage,
+                            shuffleEachEpoch: $model.missingMapsSettings.shuffleEachEpoch,
+                            flipCrops: $model.missingMapsSettings.flipCrops,
+                            augmentationRefresh: $model.missingMapsSettings.augmentationRefresh,
+                            flipNote: "Random flips choose horizontal and vertical directions; OpenGL normal-map vectors follow the same transforms.",
+                            identifierPrefix: "missingMaps")
+                    }
+
+                    TrainingFormSection(title: "Learning-rate schedule", symbol: "chart.xyaxis.line", disabled: model.busy) {
+                        LearningRateScheduleControls(
+                            schedule: $model.missingMapsSettings.learningRateSchedule,
+                            warmupEpochs: $model.missingMapsSettings.warmupEpochs,
+                            warmupUpdates: $model.missingMapsSettings.warmupUpdates,
+                            minimumLearningRateRatio: $model.missingMapsSettings.minimumLearningRateRatio,
+                            identifierPrefix: "missingMaps")
+                    }
+
+                    TrainingFormSection(title: "Validation and checkpoints", symbol: "checkmark.seal", disabled: model.busy) {
+                        ValidationAndCheckpointsControls(
+                            validationFraction: $model.missingMapsSettings.validationFraction,
+                            validationSeed: $model.missingMapsSettings.validationSeed,
+                            validationCropsPerImage: $model.missingMapsSettings.validationCropsPerImage,
+                            earlyStoppingPatience: $model.missingMapsSettings.earlyStoppingPatience,
+                            exportBestWeights: $model.missingMapsSettings.exportBestWeights,
+                            checkpointEveryEpochs: $model.missingMapsSettings.checkpointEveryEpochs,
+                            validationCount: plan.validationCount,
+                            itemPlural: "aligned sets",
+                            identifierPrefix: "missingMaps")
+                    }
+
+                    NextRunSummaryCard(
+                        optimizer: model.missingMapsSettings.optimizer,
+                        batchSize: model.missingMapsSettings.batchSize,
+                        accumulation: model.missingMapsSettings.gradientAccumulationSteps,
+                        epochs: model.missingMapsSettings.epochs,
+                        trainingCount: plan.trainingCount,
+                        trainingMaterials: plan.trainingMaterialCount,
+                        validationCount: plan.validationCount,
+                        validationMaterials: plan.validationMaterialCount,
+                        batchesPerEpoch: plan.batchesPerEpoch,
+                        optimizerStepsPerEpoch: plan.optimizerStepsPerEpoch,
+                        trainingSampleVisits: plan.trainingSampleVisits,
+                        validationSampleVisits: plan.validationSampleVisits,
+                        totalBatches: plan.totalBatches,
+                        totalOptimizerUpdates: plan.totalOptimizerUpdates,
+                        validationFraction: model.missingMapsSettings.validationFraction,
+                        shuffleEachEpoch: model.missingMapsSettings.shuffleEachEpoch,
+                        flipCrops: model.missingMapsSettings.flipCrops,
+                        augmentationRefresh: model.missingMapsSettings.augmentationRefresh,
+                        itemSingular: "aligned set",
+                        itemPlural: "aligned sets",
+                        identifierPrefix: "missingMaps")
+
+                    if let issue {
+                        Label(issue, systemImage: "exclamationmark.triangle")
+                            .font(.callout).foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("missingMaps.optionsIssue")
+                    }
+
+                    FactoryActionButton(title: "Train Replacer", symbol: "play.fill", prominent: true) {
+                        model.trainMissingMaps()
+                    }
+                    .disabled(!canTrain)
+                    .accessibilityIdentifier("missingMaps.train")
+                }.frame(maxWidth: .infinity)
+            }
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: FactoryStyle.spacing) {
+                    if model.primaryBusy || model.trainingProgress != nil || !model.events.isEmpty {
+                        RunPanel(model: model)
+                    }
+
+                    FactoryPanel("Replace missing maps", subtitle: "Supply any 1–3 aligned maps at native resolution to generate the missing ones.") {
+                        if let run = current {
+                            Picker("Model", selection: Binding(get: { run.id }, set: { model.missingMapsRunID = $0 })) {
+                                ForEach(runs) { choice in
+                                    Text("\(choice.category) · \(choice.settings.mode.displayName) · \(choice.id.prefix(6))").tag(choice.id)
+                                }
+                            }
+                            let seedText = run.requestedSeed == -1 ? "\(run.settings.seed) (from −1)" : String(run.settings.seed)
+                            Text("\(run.materialCount) materials · \(run.settings.imageSize.formatted()) px · width \(run.settings.width) · seed \(seedText)")
+                                .font(.caption).textSelection(.enabled)
                             Divider()
-                            Text("Generated \(result.generatedFiles.count) map(s) · \(result.width) × \(result.height)")
-                                .font(.callout.weight(.medium))
-                            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
-                                ForEach([MapRole.diffuse, .normal, .roughness, .depth], id: \.self) { role in
-                                    if let preview = result.previewFiles[role], let nsImage = NSImage(contentsOf: preview) {
-                                        VStack(alignment: .leading, spacing: 4) {
-                                            Image(nsImage: nsImage).resizable().aspectRatio(contentMode: .fit).frame(maxHeight: 140)
-                                            Text(result.generatedFiles[role]?.lastPathComponent ?? role.displayName)
-                                                .font(.caption).lineLimit(1)
+                            slotRow(title: "Diffuse", url: $diffuseURL)
+                            slotRow(title: "Normal (OpenGL)", url: $normalURL)
+                            slotRow(title: "Roughness", url: $roughnessURL)
+                            slotRow(title: "Height / Depth", url: $depthURL)
+                            Text("All supplied maps must have identical dimensions (at least 32 px, up to 16K, and multiples of 8). Leave at least one slot empty.")
+                                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            FactoryActionButton(title: "Generate Missing Maps", symbol: "wand.and.stars", prominent: true) {
+                                model.replaceMissingMaps(run: run, diffuse: diffuseURL, normal: normalURL,
+                                                         roughness: roughnessURL, depth: depthURL)
+                            }
+                            .disabled(suppliedCount < 1 || suppliedCount >= 4)
+                            .accessibilityIdentifier("missingMaps.generate")
+
+                            if let result = model.missingMapsResult,
+                               result.outputDirectory.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent == run.id {
+                                Divider()
+                                Text("Generated \(result.generatedFiles.count) map(s) · \(result.width) × \(result.height)")
+                                    .font(.callout.weight(.medium))
+                                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+                                    ForEach([MapRole.diffuse, .normal, .roughness, .depth], id: \.self) { role in
+                                        if let preview = result.previewFiles[role], let nsImage = NSImage(contentsOf: preview) {
+                                            VStack(alignment: .leading, spacing: 4) {
+                                                Image(nsImage: nsImage).resizable().aspectRatio(contentMode: .fit).frame(maxHeight: 140)
+                                                Text(result.generatedFiles[role]?.lastPathComponent ?? role.displayName)
+                                                    .font(.caption).lineLimit(1)
+                                            }
                                         }
                                     }
                                 }
+                                Button("Show Output Folder in Finder") { model.reveal(result.outputDirectory) }
                             }
-                            Button("Show Output Folder in Finder") { model.reveal(result.outputDirectory) }
+                            Button("Show Model Files") {
+                                model.reveal(snapshot.sourceURL.appendingPathComponent(".loom-factory/missing-map-replacers/" + run.id))
+                            }
+                        } else {
+                            ContentUnavailableView("No saved replacer model", systemImage: "square.stack.3d.down.right",
+                                description: Text("Choose a category (or All categories) with aligned 4-map materials and train its model."))
                         }
-                        Button("Show Model Files") {
-                            model.reveal(snapshot.sourceURL.appendingPathComponent(".loom-factory/missing-map-replacers/" + run.id))
-                        }
-                    } else {
-                        ContentUnavailableView("No saved replacer model", systemImage: "square.stack.3d.down.right",
-                            description: Text("Choose a category (or All categories) with aligned 4-map materials and train its model."))
-                    }
-                }.frame(width: 410).disabled(model.busy)
-            }.padding(22)
+                    }.disabled(model.busy)
+                }
+            }.frame(width: 410)
         }
+        .padding(22)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+
+    private func readinessCard(plan: MissingMapsPlan) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 9) {
+                Image(systemName: "square.stack.3d.up").foregroundStyle(FactoryStyle.accent)
+                Text("\(plan.totalSampleCount.formatted()) aligned 4-map \(plan.totalSampleCount == 1 ? "set" : "sets") ready in \(scopeTitle)")
+                    .font(.callout.weight(.medium))
+            }
+            Text("Requires paired diffuse, OpenGL normal, roughness and depth maps at matching native dimensions; originals are preserved.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Divider().padding(.vertical, 4)
+            SourceResolutionBreakdownView(
+                sourceMaterialCount: plan.sourceMaterialCount,
+                sourceImageCount: plan.categoryImageCount,
+                trainingCount: plan.trainingCount,
+                trainingMaterialCount: plan.trainingMaterialCount,
+                validationCount: plan.validationCount,
+                validationMaterialCount: plan.validationMaterialCount,
+                excludedCount: plan.excludedCount,
+                unavailableMaterialCount: plan.unavailableMaterialCount,
+                resolutions: plan.resolutions,
+                itemSingular: "aligned set",
+                itemPlural: "aligned sets",
+                footer: "Image files include all tagged maps in scope. An aligned set needs diffuse, OpenGL normal, roughness and depth maps at matching native dimensions.",
+                identifierPrefix: "missingMaps")
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(FactoryStyle.accent.opacity(0.06), in: RoundedRectangle(cornerRadius: 9))
+    }
+
+    private func optionsIssue(plan: MissingMapsPlan) -> String? {
+        if let issue = model.missingMapsSettings.validationIssue { return issue }
+        if model.missingMapsSettings.earlyStoppingPatience > 0, plan.validationCount == 0 {
+            return "Early stopping needs held-out sets from another material folder. Disable early stopping or add another aligned material folder."
+        }
+        return nil
     }
 
     @ViewBuilder
@@ -181,24 +299,5 @@ struct MissingMapsWorkspace: View {
         panel.allowsMultipleSelection = false
         panel.directoryURL = snapshot.sourceURL
         if panel.runModal() == .OK { target.wrappedValue = panel.url }
-    }
-
-    private func number(_ label: String, _ binding: Binding<Int>) -> some View {
-        TextField(label, value: binding, format: .number.grouping(.never)).textFieldStyle(.roundedBorder)
-    }
-
-    private func choices(_ label: String, _ values: [Int], _ binding: Binding<Int>) -> some View {
-        Picker(label, selection: binding) { ForEach(values, id: \.self) { Text(String($0)).tag($0) } }.labelsHidden()
-    }
-
-    private func resolutionPicker(_ binding: Binding<Int>) -> some View {
-        Picker("Source resolution levels", selection: binding) {
-            Text("1 (base)").tag(1)
-            Text("2 (up to 2×)").tag(2)
-            Text("3 (up to 4×)").tag(3)
-            Text("4 (up to 8×)").tag(4)
-            Text("5 (up to 16×, includes 16K)").tag(5)
-            Text("Match category (all local)").tag(0)
-        }.labelsHidden()
     }
 }

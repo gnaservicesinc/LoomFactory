@@ -15,6 +15,96 @@ public struct TrainingResolutionPlan: Identifiable, Sendable, Equatable {
     public var excludedPairCount: Int { eligiblePairCount - totalPairCount }
 }
 
+enum TrainingSelectionMath {
+    static func selectSourceResolutions<T>(items: [T], levels: Int,
+                                           folder: (T) -> URL,
+                                           dimensions: (T) -> (width: Int, height: Int)) -> [T] {
+        guard levels > 0 else { return items }
+        let groups = Dictionary(grouping: items) { folder($0).standardizedFileURL }
+        let factor = 1 << (min(levels, 5) - 1)
+        let maximumDimensions = groups.mapValues { group in
+            let base = group.map {
+                let d = dimensions($0)
+                return min(d.width, d.height)
+            }.min() ?? 0
+            let (maximum, overflow) = base.multipliedReportingOverflow(by: factor)
+            return overflow ? Int.max : maximum
+        }
+        // Only choose originals already present in the current scan.
+        // Trainers take exact native crops from those originals at imageSize.
+        return items.filter { item in
+            let key = folder(item).standardizedFileURL
+            let d = dimensions(item)
+            return min(d.width, d.height) <= (maximumDimensions[key] ?? 0)
+        }
+    }
+
+    static func splitByMaterialFolder<T>(items: [T], sourceFolder: URL?,
+                                         validationFraction: Double, validationSeed: Int,
+                                         folder: (T) -> URL) -> (training: [T], validation: [T], trainingMaterials: Int, validationMaterials: Int) {
+        let groups = Dictionary(grouping: items) { folder($0).standardizedFileURL }
+        let root = sourceFolder?.standardizedFileURL.path
+        let ordered = groups.keys.sorted { left, right in
+            func key(_ folderURL: URL) -> String {
+                let relative: String
+                if let root, folderURL.path.hasPrefix(root + "/") {
+                    relative = String(folderURL.path.dropFirst(root.count + 1))
+                } else {
+                    relative = folderURL.lastPathComponent
+                }
+                return SHA256.hash(data: Data("\(validationSeed)|\(relative)".utf8)).map { String(format: "%02x", $0) }.joined()
+            }
+            let a = key(left), b = key(right)
+            return a == b ? left.path < right.path : a < b
+        }
+        let heldOutCount = validationFraction > 0 && ordered.count > 1
+            ? min(ordered.count - 1, max(1, Int((Double(ordered.count) * validationFraction).rounded()))) : 0
+        let heldOut = Set(ordered.prefix(heldOutCount))
+        let validation = items.filter { heldOut.contains(folder($0).standardizedFileURL) }
+        let training = items.filter { !heldOut.contains(folder($0).standardizedFileURL) }
+        return (training, validation, groups.count - heldOut.count, heldOut.count)
+    }
+
+    static func visitsPerEpoch(width: Int, height: Int, imageSize: Int, highResMultiplier: Int) -> Int {
+        guard highResMultiplier > 1,
+              width > imageSize || height > imageSize else { return 1 }
+        return highResMultiplier
+    }
+
+    static func resolutionBreakdown<T>(sourceImages: [SourceImage], eligible: [T], training: [T], validation: [T],
+                                       dimensions: (T) -> (width: Int, height: Int)) -> [TrainingResolutionPlan] {
+        func sourceKey(_ image: SourceImage) -> String { "\(image.width)x\(image.height)" }
+        func itemKey(_ item: T) -> String {
+            let d = dimensions(item)
+            return "\(d.width)x\(d.height)"
+        }
+        let uniqueSources = Dictionary(grouping: sourceImages) { $0.url.standardizedFileURL }.values.compactMap(\.first)
+        let sourceGrids = Dictionary(grouping: uniqueSources, by: sourceKey)
+        let eligibleGrids = Dictionary(grouping: eligible, by: itemKey)
+        let trainingGrids = Dictionary(grouping: training, by: itemKey)
+        let validationGrids = Dictionary(grouping: validation, by: itemKey)
+        return sourceGrids.map { key, images in
+            let first = images[0]
+            return TrainingResolutionPlan(width: first.width, height: first.height,
+                sourceImageCount: images.count,
+                sourceMaterialCount: Set(images.map { $0.url.deletingLastPathComponent().standardizedFileURL }).count,
+                eligiblePairCount: eligibleGrids[key]?.count ?? 0,
+                trainingPairCount: trainingGrids[key]?.count ?? 0,
+                validationPairCount: validationGrids[key]?.count ?? 0)
+        }.sorted {
+            let left = min($0.width, $0.height), right = min($1.width, $1.height)
+            if left != right { return left < right }
+            return $0.width == $1.width ? $0.height < $1.height : $0.width < $1.width
+        }
+    }
+
+    static func plannedVisits(_ count: Int, epochs: Int) -> Int {
+        guard count > 0, epochs > 0 else { return 0 }
+        let (total, overflow) = count.multipliedReportingOverflow(by: epochs)
+        return overflow ? Int.max : total
+    }
+}
+
 public struct TrainingDataPlan: Sendable {
     /// All current files tagged into this category, including ignored and
     /// unpaired files. These counts come from the current source scan.
@@ -61,59 +151,28 @@ public struct TrainingDataPlan: Sendable {
         ignoredSourceImageCount = uniqueSources.filter(\.ignored).count
         eligiblePairCount = eligible.count
         eligibleMaterialCount = Set(eligible.map { $0.input.url.deletingLastPathComponent().standardizedFileURL }).count
-        let groups = Dictionary(grouping: pairs) { $0.input.url.deletingLastPathComponent().standardizedFileURL }
-        let root = sourceFolder.standardizedFileURL.path
-        let ordered = groups.keys.sorted { left, right in
-            func key(_ folder: URL) -> String {
-                let relative = folder.path.hasPrefix(root + "/") ? String(folder.path.dropFirst(root.count + 1)) : folder.lastPathComponent
-                return SHA256.hash(data: Data("\(settings.validationSeed)|\(relative)".utf8)).map { String(format: "%02x", $0) }.joined()
-            }
-            let a = key(left), b = key(right)
-            return a == b ? left.path < right.path : a < b
-        }
-        let heldOutCount = settings.validationFraction > 0 && ordered.count > 1
-            ? min(ordered.count - 1, max(1, Int((Double(ordered.count) * settings.validationFraction).rounded()))) : 0
-        let heldOut = Set(ordered.prefix(heldOutCount))
-        validation = pairs.filter { heldOut.contains($0.input.url.deletingLastPathComponent().standardizedFileURL) }
-        training = pairs.filter { !heldOut.contains($0.input.url.deletingLastPathComponent().standardizedFileURL) }
+        let split = TrainingSelectionMath.splitByMaterialFolder(items: pairs, sourceFolder: sourceFolder,
+            validationFraction: settings.validationFraction, validationSeed: settings.validationSeed,
+            folder: { $0.input.url.deletingLastPathComponent() })
+        validation = split.validation
+        training = split.training
         trainingPairCount = training.count; validationPairCount = validation.count
-        validationMaterialCount = heldOut.count; trainingMaterialCount = groups.count - heldOut.count
+        validationMaterialCount = split.validationMaterials; trainingMaterialCount = split.trainingMaterials
         let trainVisits = training.reduce(0) { $0 + Self.visitsPerEpoch(for: $1, imageSize: settings.imageSize, highResMultiplier: settings.cropsPerHighResImage) }
         let valVisits = validation.reduce(0) { $0 + Self.visitsPerEpoch(for: $1, imageSize: settings.imageSize, highResMultiplier: settings.validationCropsPerImage) }
         epochTrainingVisits = trainVisits
         epochValidationVisits = valVisits
         batchesPerEpoch = settings.batchesPerEpoch(pairCount: trainVisits)
         optimizerStepsPerEpoch = settings.optimizerStepsPerEpoch(pairCount: trainVisits)
-        totalBatches = plannedVisits(batchesPerEpoch, epochs: settings.epochs)
-        totalOptimizerUpdates = plannedVisits(optimizerStepsPerEpoch, epochs: settings.epochs)
-        trainingSampleVisits = plannedVisits(trainVisits, epochs: settings.epochs)
-        validationSampleVisits = plannedVisits(valVisits, epochs: settings.epochs)
+        totalBatches = TrainingSelectionMath.plannedVisits(batchesPerEpoch, epochs: settings.epochs)
+        totalOptimizerUpdates = TrainingSelectionMath.plannedVisits(optimizerStepsPerEpoch, epochs: settings.epochs)
+        trainingSampleVisits = TrainingSelectionMath.plannedVisits(trainVisits, epochs: settings.epochs)
+        validationSampleVisits = TrainingSelectionMath.plannedVisits(valVisits, epochs: settings.epochs)
 
-        func resolutionKey(_ image: SourceImage) -> String { "\(image.width)x\(image.height)" }
-        let sourceGrids = Dictionary(grouping: uniqueSources, by: resolutionKey)
-        let eligibleGrids = Dictionary(grouping: eligible) { resolutionKey($0.input) }
-        let trainingGrids = Dictionary(grouping: training) { resolutionKey($0.input) }
-        let validationGrids = Dictionary(grouping: validation) { resolutionKey($0.input) }
-        resolutions = sourceGrids.map { key, images in
-            let first = images[0]
-            return TrainingResolutionPlan(width: first.width, height: first.height,
-                sourceImageCount: images.count,
-                sourceMaterialCount: Set(images.map { $0.url.deletingLastPathComponent().standardizedFileURL }).count,
-                eligiblePairCount: eligibleGrids[key]?.count ?? 0,
-                trainingPairCount: trainingGrids[key]?.count ?? 0,
-                validationPairCount: validationGrids[key]?.count ?? 0)
-        }.sorted {
-            let left = min($0.width, $0.height), right = min($1.width, $1.height)
-            if left != right { return left < right }
-            return $0.width == $1.width ? $0.height < $1.height : $0.width < $1.width
-        }
+        resolutions = TrainingSelectionMath.resolutionBreakdown(sourceImages: uniqueSources,
+            eligible: eligible, training: training, validation: validation,
+            dimensions: { ($0.input.width, $0.input.height) })
     }
-}
-
-private func plannedVisits(_ count: Int, epochs: Int) -> Int {
-    guard count > 0, epochs > 0 else { return 0 }
-    let (total, overflow) = count.multipliedReportingOverflow(by: epochs)
-    return overflow ? Int.max : total
 }
 
 extension ProjectSnapshot {

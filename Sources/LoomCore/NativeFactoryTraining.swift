@@ -787,7 +787,7 @@ private struct FactoryValidationVisit {
     let crop: NativeCropTransform
 }
 
-private func factoryValidationCrops(width: Int, height: Int, size: Int, count: Int) -> [NativeCropTransform] {
+func factoryValidationCrops(width: Int, height: Int, size: Int, count: Int) -> [NativeCropTransform] {
     let centerX = (width - size) / 2
     let centerY = (height - size) / 2
     guard count > 1, width > size || height > size else {

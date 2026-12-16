@@ -89,10 +89,14 @@ struct LoomRoomTests {
         let settings = model.settings
         model.workspaceSection = .missingMaps
         model.missingMapsSettings.epochs = 1
-        model.missingMapsSettings.sourceResolutionLevels = 1
         model.missingMapsSettings.cropsPerHighResImage = 1
         model.missingMapsSettings.width = 16
         model.missingMapsSettings.imageSize = 128
+        #expect(model.missingMapsSettings.sourceResolutionLevels == 0)
+        #expect(model.missingMapsPlan(for: "").materialCount == 3)
+        #expect(model.missingMapsPlan(for: "").sourceSetCount == 6)
+        #expect(model.missingMapsPlan(for: "").optimizerStepsPerEpoch == 6)
+        model.missingMapsSettings.sourceResolutionLevels = 1
         #expect(model.missingMapsPlan(for: "").materialCount == 3)
         #expect(model.missingMapsPlan(for: "").sourceSetCount == 3)
         model.trainMissingMaps()

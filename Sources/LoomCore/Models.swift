@@ -21,11 +21,21 @@ public struct ProjectSettings: Codable, Sendable, Equatable {
     public var modelVersion: String
     public var huggingFaceRepository: String
     public var training: TrainingSettings
-    // Optional storage keeps projects from before the Classifier tab readable.
+    // Optional storage keeps projects from before each tab readable.
     private var classifierSettings: ClassifierSettings?
     public var classifier: ClassifierSettings {
         get { classifierSettings?.forTraining ?? .init() }
         set { classifierSettings = newValue.forTraining }
+    }
+    private var diffuseGeneratorSettings: DiffuseGeneratorSettings?
+    public var diffuseGenerator: DiffuseGeneratorSettings {
+        get { diffuseGeneratorSettings ?? .seeded(from: training) }
+        set { diffuseGeneratorSettings = newValue }
+    }
+    private var missingMapsSettings: MissingMapsSettings?
+    public var missingMaps: MissingMapsSettings {
+        get { missingMapsSettings ?? .seeded(from: training) }
+        set { missingMapsSettings = newValue }
     }
     public init(modelName: String = "Texture Loom", modelVersion: String = "1.0.0",
                 huggingFaceRepository: String = "", training: TrainingSettings = .init()) {
