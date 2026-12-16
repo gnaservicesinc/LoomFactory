@@ -18,6 +18,12 @@ enum TrainingSourceRecovery {
         let size: Int
     }
     static func materials(images: [SourceImage], category: String, settings: TrainingSettings) -> [Material] {
+        materials(images: images, category: category,
+                  imageSize: settings.imageSize, sourceResolutionLevels: settings.sourceResolutionLevels)
+    }
+
+    static func materials(images: [SourceImage], category: String,
+                          imageSize: Int, sourceResolutionLevels: Int) -> [Material] {
         let inputs = images.filter { $0.category == category && !$0.ignored && $0.role == .diffuse }
         // Match the category's existing tiers, with an automatic ceiling of 8K.
         // 16K originals are requested only with an explicit resolution setting.
@@ -40,10 +46,10 @@ enum TrainingSourceRecovery {
             return Dictionary(grouping: named, by: { $0.0 + "|" + $0.2 }).values.sorted(by: { $0[0].0 + $0[0].2 < $1[0].0 + $1[0].2 }).compactMap { group in
                 let asset = group[0].0, suffix = group[0].2
                 let present = group.map(\.1)
-                let cropTier = [1, 2, 4, 8, 16].first { $0 * 1024 >= settings.imageSize } ?? 16
+                let cropTier = [1, 2, 4, 8, 16].first { $0 * 1024 >= imageSize } ?? 16
                 let base = max(cropTier, present.min() ?? cropTier)
-                let maximum = settings.sourceResolutionLevels == 0 ? min(8, max(base, categoryMaximum))
-                    : min(16, base * (1 << (settings.sourceResolutionLevels - 1)))
+                let maximum = sourceResolutionLevels == 0 ? min(8, max(base, categoryMaximum))
+                    : min(16, base * (1 << (sourceResolutionLevels - 1)))
                 let tiers = [1, 2, 4, 8, 16].filter { $0 >= base && $0 <= maximum }
                 return Material(asset: asset, folder: folder, category: category, tiers: tiers, diffuseSuffix: suffix)
             }
@@ -75,26 +81,54 @@ enum TrainingSourceRecovery {
     static func recover(images: [SourceImage], sourceRoot: URL, category: String, map: MapRole, settings: TrainingSettings,
                         explicit: Bool = true,
                         progress: @escaping @Sendable (TrainingEvent) -> Void) async throws -> Int {
-        let materials = materials(images: images, category: category, settings: settings)
+        try await recover(images: images, sourceRoot: sourceRoot, category: category,
+                          roles: [.diffuse, map], imageSize: settings.imageSize,
+                          sourceResolutionLevels: settings.sourceResolutionLevels,
+                          explicit: explicit, progress: progress)
+    }
+
+    static func recover(images: [SourceImage], sourceRoot: URL, category: String, roles: [MapRole],
+                        imageSize: Int, sourceResolutionLevels: Int,
+                        explicit: Bool = true,
+                        progress: @escaping @Sendable (TrainingEvent) -> Void) async throws -> Int {
+        let materials = materials(images: images, category: category, imageSize: imageSize,
+                                  sourceResolutionLevels: sourceResolutionLevels)
+        func counterpartRoles(for role: MapRole) -> [MapRole] {
+            let others = roles.filter { $0 != role }
+            return others.isEmpty ? [.diffuse] : others
+        }
+        func counterpartImages(for material: Material, tier: Int, role: MapRole) -> [SourceImage] {
+            let otherRoles = counterpartRoles(for: role)
+            let stems = Set(otherRoles.map {
+                URL(fileURLWithPath: filename(asset: material.asset, role: $0, tier: tier,
+                                              diffuseSuffix: material.diffuseSuffix))
+                    .deletingPathExtension().lastPathComponent
+            })
+            return images.filter {
+                $0.category == category && otherRoles.contains($0.role) &&
+                $0.width == tier * 1024 && $0.height == tier * 1024 &&
+                $0.url.deletingLastPathComponent().standardizedFileURL == material.folder &&
+                stems.contains($0.url.deletingPathExtension().lastPathComponent)
+            }
+        }
         let pending: [(material: Material, missing: [(Int, MapRole)])] = materials.compactMap { material in
             // Existing ignored or deliberately retagged files are not replaced.
-            let missing = material.tiers.flatMap { tier in [MapRole.diffuse, map].compactMap { role -> (Int, MapRole)? in
+            let missing = material.tiers.flatMap { tier in roles.compactMap { role -> (Int, MapRole)? in
                 let file = material.folder.appendingPathComponent(filename(asset: material.asset, role: role, tier: tier, diffuseSuffix: material.diffuseSuffix))
                 let existing = images.contains {
                     $0.url.deletingPathExtension().standardizedFileURL == file.deletingPathExtension().standardizedFileURL
                 }
-                let counterparts = images.filter {
-                    $0.category == category && $0.role == (role == .diffuse ? map : .diffuse) &&
-                    $0.width == tier * 1024 && $0.height == tier * 1024 &&
-                    $0.url.deletingLastPathComponent().standardizedFileURL == material.folder &&
-                    $0.url.deletingPathExtension().lastPathComponent == URL(fileURLWithPath: filename(asset: material.asset,
-                        role: role == .diffuse ? map : .diffuse, tier: tier, diffuseSuffix: material.diffuseSuffix)).deletingPathExtension().lastPathComponent
-                }
-                let alreadyPaired = images.contains { image in
-                    image.category == category && image.role == role && image.width == tier * 1024 && image.height == tier * 1024 &&
-                    (image.role != .normal || image.normalConvention?.lowercased() != "directx") &&
-                    image.url.deletingLastPathComponent().standardizedFileURL == material.folder &&
-                    counterparts.contains { $0.pairingKey == image.pairingKey }
+                let alreadyPaired: Bool
+                if roles.count > 1 {
+                    let counterparts = counterpartImages(for: material, tier: tier, role: role)
+                    alreadyPaired = images.contains { image in
+                        image.category == category && image.role == role && image.width == tier * 1024 && image.height == tier * 1024 &&
+                        (image.role != .normal || image.normalConvention?.lowercased() != "directx") &&
+                        image.url.deletingLastPathComponent().standardizedFileURL == material.folder &&
+                        counterparts.contains { $0.pairingKey == image.pairingKey }
+                    }
+                } else {
+                    alreadyPaired = false
                 }
                 return existing || alreadyPaired || FileManager.default.fileExists(atPath: file.path) ? nil : (tier, role)
             } }
@@ -148,11 +182,9 @@ enum TrainingSourceRecovery {
                 var tag = ImageMetadataStore.initialMetadata(file: destination, sourceRoot: sourceRoot,
                     width: tier * 1024, height: tier * 1024)
                 // Preserve deliberate pairing of a surviving counterpart.
-                if let counterpart = images.first(where: {
-                    $0.url.deletingLastPathComponent().standardizedFileURL == material.folder &&
-                    $0.width == tier * 1024 && $0.height == tier * 1024 &&
-                    $0.url.deletingPathExtension().lastPathComponent == URL(fileURLWithPath: filename(asset: material.asset, role: role == .diffuse ? map : .diffuse, tier: tier, diffuseSuffix: material.diffuseSuffix)).deletingPathExtension().lastPathComponent
-                }) { tag.pairingKey = counterpart.pairingKey }
+                if let counterpart = counterpartImages(for: material, tier: tier, role: role).first {
+                    tag.pairingKey = counterpart.pairingKey
+                }
                 tag.category = material.category; tag.role = role
                 if role == .normal { tag.normalConvention = "opengl" }
                 try ImageMetadataStore.write(tag, to: temporary)
@@ -221,7 +253,41 @@ extension LoomProject {
         defer { operationActive = false }
         return try await recoverTrainingSources(datasetID: datasetID, map: map, settings: settings, progress: progress)
     }
+
+    @discardableResult public func prepareDiffuseGeneratorSources(datasetID: String, settings: DiffuseGeneratorSettings,
+        progress: @escaping @Sendable (TrainingEvent) -> Void) async throws -> Int {
+        let lease = try TrainingQueueLease.requireAvailable(projectFolder: projectFolder)
+        defer { withExtendedLifetime(lease) {} }
+        guard !operationActive else { throw LoomError("An operation is already running in this source project.") }
+        if let issue = settings.validationIssue { throw LoomError(issue) }
+        operationActive = true
+        defer { operationActive = false }
+        return try await recoverSources(datasetID: datasetID, roles: [.diffuse],
+            imageSize: settings.imageSize, sourceResolutionLevels: settings.sourceResolutionLevels, progress: progress)
+    }
+
+    @discardableResult public func prepareMissingMapsSources(datasetID: String, settings: MissingMapsSettings,
+        progress: @escaping @Sendable (TrainingEvent) -> Void) async throws -> Int {
+        let lease = try TrainingQueueLease.requireAvailable(projectFolder: projectFolder)
+        defer { withExtendedLifetime(lease) {} }
+        guard !operationActive else { throw LoomError("An operation is already running in this source project.") }
+        guard !datasetID.isEmpty else { throw LoomError("Choose a category before preparing Poly Haven source resolutions.") }
+        if let issue = settings.validationIssue { throw LoomError(issue) }
+        operationActive = true
+        defer { operationActive = false }
+        return try await recoverSources(datasetID: datasetID, roles: [.diffuse, .normal, .roughness, .depth],
+            imageSize: settings.imageSize, sourceResolutionLevels: settings.sourceResolutionLevels, progress: progress)
+    }
+
     func recoverTrainingSources(datasetID: String, map: MapRole, settings: TrainingSettings,
+        explicit: Bool = true,
+        progress: @escaping @Sendable (TrainingEvent) -> Void) async throws -> Int {
+        try await recoverSources(datasetID: datasetID, roles: [.diffuse, map],
+            imageSize: settings.imageSize, sourceResolutionLevels: settings.sourceResolutionLevels,
+            explicit: explicit, progress: progress)
+    }
+
+    private func recoverSources(datasetID: String, roles: [MapRole], imageSize: Int, sourceResolutionLevels: Int,
         explicit: Bool = true,
         progress: @escaping @Sendable (TrainingEvent) -> Void) async throws -> Int {
         let current = try snapshot()
@@ -234,8 +300,9 @@ extension LoomProject {
         let log = try SourcePreparationLog(url: projectFolder.appendingPathComponent("source-preparation.log"))
         let report: @Sendable (TrainingEvent) -> Void = { event in log.append(event); progress(event) }
         do {
-            return try await TrainingSourceRecovery.recover(images: current.images, sourceRoot: sourceFolder, category: dataset.name, map: map,
-                                                           settings: settings, explicit: explicit, progress: report)
+            return try await TrainingSourceRecovery.recover(images: current.images, sourceRoot: sourceFolder,
+                category: dataset.name, roles: roles, imageSize: imageSize,
+                sourceResolutionLevels: sourceResolutionLevels, explicit: explicit, progress: report)
         } catch {
             report(.init(type: "source_recovery", message: "Source preparation stopped: \(error.localizedDescription)"))
             throw error

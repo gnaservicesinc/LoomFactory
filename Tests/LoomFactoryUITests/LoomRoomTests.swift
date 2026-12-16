@@ -127,6 +127,111 @@ struct LoomRoomTests {
     }
 
     @Test @MainActor
+    func diffuseGeneratorAndMissingMapsSupportSaveCheckpointAndSaveAndStopInUIModel() async throws {
+        let fixture = try Fixture(grouped: true, classifier: false, quadruple: true)
+        defer { fixture.remove() }
+        let model = FactoryModel(rememberSourceFolder: false)
+        try await load(model, fixture.source)
+
+        // Diffuse Generator: live Save Checkpoint + Save & Stop -> generate from checkpoint -> resume
+        model.workspaceSection = .diffuseGenerator
+        model.generatorCategory = try #require(model.snapshot?.datasets.map(\.id).sorted().first)
+        model.generatorSettings.epochs = 4
+        model.generatorSettings.sourceResolutionLevels = 2
+        model.generatorSettings.cropsPerHighResImage = 2
+        model.generatorSettings.width = 16
+        model.generatorSettings.imageSize = 128
+        model.generatorSettings.seed = 42
+        model.generatorSettings.checkpointEveryEpochs = 10
+        model.generatorRunLabel = "UI Save & Stop Flow"
+        model.trainGenerator()
+        #expect(model.isTraining)
+
+        for _ in 0..<1500 {
+            if model.hasSaveableTrainingCheckpoint { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(model.hasSaveableTrainingCheckpoint)
+        model.saveCheckpoint()
+        for _ in 0..<1500 {
+            if !model.checkpointRequestPending { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(model.errorMessage == nil)
+        #expect(model.isTraining)
+
+        model.saveAndStopTraining()
+        for _ in 0..<1500 {
+            if !model.primaryBusy { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(model.errorMessage == nil)
+        #expect(!model.isTraining)
+        #expect(model.activityTitle == "Checkpoint saved · training stopped")
+        let stoppedGen = try #require(model.generatorVersions.first { $0.id == model.generatorRunID })
+        #expect(stoppedGen.status == "saved_stopped")
+        #expect(stoppedGen.label == "UI Save & Stop Flow")
+        #expect(model.generatorWeightSource == .checkpoint)
+        model.generateDiffuse(
+            version: stoppedGen, source: .checkpoint,
+            checkpointID: stoppedGen.checkpoint?.revisionID,
+            seed: 7, size: 1024, steps: 2
+        )
+        for _ in 0..<1500 {
+            if !model.busy { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(model.errorMessage == nil)
+        #expect(model.generatedDiffuse != nil)
+
+        // Missing Maps: live Save & Stop -> replace missing diffuse from stopped checkpoint
+        model.workspaceSection = .missingMaps
+        model.missingMapsSettings.epochs = 4
+        model.missingMapsSettings.sourceResolutionLevels = 2
+        model.missingMapsSettings.cropsPerHighResImage = 2
+        model.missingMapsSettings.width = 16
+        model.missingMapsSettings.imageSize = 128
+        model.missingMapsSettings.seed = 42
+        model.missingMapsSettings.checkpointEveryEpochs = 10
+        model.missingMapsRunLabel = "UI Save & Stop Replacer"
+        model.trainMissingMaps()
+        #expect(model.isTraining)
+
+        for _ in 0..<1500 {
+            if model.hasSaveableTrainingCheckpoint { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(model.hasSaveableTrainingCheckpoint)
+        model.saveAndStopTraining()
+        for _ in 0..<1500 {
+            if !model.primaryBusy { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(model.errorMessage == nil)
+        #expect(!model.isTraining)
+        #expect(model.activityTitle == "Checkpoint saved · training stopped")
+        let stoppedMap = try #require(model.missingMapsVersions.first { $0.id == model.missingMapsRunID })
+        #expect(stoppedMap.status == "saved_stopped")
+        #expect(stoppedMap.label == "UI Save & Stop Replacer")
+        #expect(model.missingMapsWeightSource == .checkpoint)
+
+        let normal = fixture.source.appendingPathComponent("bark_brown_01/bark_brown_01_nor_gl_1k.png")
+        let rough = fixture.source.appendingPathComponent("bark_brown_01/bark_brown_01_rough_1k.png")
+        let depth = fixture.source.appendingPathComponent("bark_brown_01/bark_brown_01_disp_1k.png")
+        model.replaceMissingMaps(
+            version: stoppedMap, source: .checkpoint,
+            checkpointID: stoppedMap.checkpoint?.revisionID,
+            diffuse: nil, normal: normal, roughness: rough, depth: depth
+        )
+        for _ in 0..<1500 {
+            if !model.busy { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(model.errorMessage == nil)
+        #expect(model.missingMapsResult?.generatedFiles[.diffuse] != nil)
+    }
+
+    @Test @MainActor
     func classifierWorkspaceKeepsMaterialTrainingIndependent() async throws {
         let fixture = try Fixture(grouped: true, classifier: true)
         defer { fixture.remove() }

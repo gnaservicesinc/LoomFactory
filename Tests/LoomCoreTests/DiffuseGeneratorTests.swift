@@ -95,12 +95,11 @@ final class DiffuseGeneratorTests: XCTestCase {
         XCTAssertEqual(defaults.cropsPerHighResImage, 1)
         XCTAssertEqual(defaults.batchSize, 1)
         XCTAssertEqual(defaults.gradientAccumulationSteps, 1)
-        XCTAssertEqual(defaults.validationFraction, 0)
         XCTAssertTrue(defaults.flipCrops)
         XCTAssertTrue(defaults.cacheImagesInMemory)
 
         let legacyJSON = """
-        {"cropSize": 256, "samplesPerMaterial": 4, "flipHorizontal": true, "epochs": 10, "width": 32, "learningRate": 0.0002, "seed": 42}
+        {"cropSize": 256, "samplesPerMaterial": 4, "flipHorizontal": true, "validationFraction": 0.2, "earlyStoppingPatience": 3, "epochs": 10, "width": 32, "learningRate": 0.0002, "seed": 42}
         """
         let decoded = try JSONDecoder().decode(DiffuseGeneratorSettings.self, from: Data(legacyJSON.utf8))
         XCTAssertEqual(decoded.imageSize, 256)
@@ -159,8 +158,8 @@ final class DiffuseGeneratorTests: XCTestCase {
         XCTAssertEqual(run.updates, 5)
     }
 
-    func testBricksTopologyParitySixtyTwoUpdatesBatchAccumulationValidationAndProjectPersistence() async throws {
-        // Test ProjectSettings seeding & independent persistence
+    func testBricksTopologyParitySixtyTwoUpdatesBatchAccumulationAndProjectPersistence() async throws {
+        // Test ProjectSettings seeding & independent persistence (ignores legacy validation keys cleanly)
         let projectJSON = """
         {
           "modelName" : "Texture Loom",
@@ -178,7 +177,7 @@ final class DiffuseGeneratorTests: XCTestCase {
             "epochs" : 1,
             "learningRate" : 0.0001,
             "optimizer" : "adamw",
-            "validationFraction" : 0,
+            "validationFraction" : 0.1,
             "flipCrops" : true,
             "augmentationRefresh" : "per_sample",
             "imageCacheLimitMB" : 52384
@@ -188,7 +187,6 @@ final class DiffuseGeneratorTests: XCTestCase {
         var persisted = try JSONDecoder().decode(ProjectSettings.self, from: Data(projectJSON.utf8))
         XCTAssertEqual(persisted.diffuseGenerator.sourceResolutionLevels, 5)
         XCTAssertEqual(persisted.diffuseGenerator.width, 48)
-        XCTAssertEqual(persisted.diffuseGenerator.validationFraction, 0)
         XCTAssertEqual(persisted.diffuseGenerator.imageCacheLimitMB, 52384)
         XCTAssertEqual(persisted.diffuseGenerator.epochs, 1)
         XCTAssertTrue(persisted.diffuseGenerator.flipCrops)
@@ -263,7 +261,7 @@ final class DiffuseGeneratorTests: XCTestCase {
         var defaultGenSettings = DiffuseGeneratorSettings()
         defaultGenSettings.imageSize = 32
         defaultGenSettings.epochs = 1
-        let defaultGenPlan = DiffuseGeneratorPlan.plan(images: snap.images, datasetID: bricksID, settings: defaultGenSettings, sourceFolder: root)
+        let defaultGenPlan = DiffuseGeneratorPlan.plan(images: snap.images, datasetID: bricksID, settings: defaultGenSettings)
         XCTAssertEqual(defaultGenPlan.sourceMaterialCount, 15)
         XCTAssertEqual(defaultGenPlan.eligibleCount, 62)
         XCTAssertEqual(defaultGenPlan.trainingCount, 62)
@@ -275,7 +273,7 @@ final class DiffuseGeneratorTests: XCTestCase {
         accumSettings.width = 8
         accumSettings.batchSize = 2
         accumSettings.gradientAccumulationSteps = 2
-        let accumPlan = DiffuseGeneratorPlan.plan(images: snap.images, datasetID: bricksID, settings: accumSettings, sourceFolder: root)
+        let accumPlan = DiffuseGeneratorPlan.plan(images: snap.images, datasetID: bricksID, settings: accumSettings)
         XCTAssertEqual(accumPlan.batchesPerEpoch, 31)
         XCTAssertEqual(accumPlan.optimizerStepsPerEpoch, 16)
         XCTAssertEqual(accumPlan.totalOptimizerUpdates, 16)
@@ -287,16 +285,182 @@ final class DiffuseGeneratorTests: XCTestCase {
         XCTAssertEqual(run62.materialCount, 15)
         XCTAssertEqual(run62.sourceImageCount, 62)
         XCTAssertEqual(run62.updates, 62)
-        XCTAssertNil(run62.validationLoss)
 
-        // Execute batch + accumulation + validation holdout + exportBestWeights run
-        accumSettings.validationFraction = 0.2
-        accumSettings.exportBestWeights = true
-        let accumValPlan = DiffuseGeneratorPlan.plan(images: snap.images, datasetID: bricksID, settings: accumSettings, sourceFolder: root)
-        XCTAssertGreaterThan(accumValPlan.validationCount, 0)
+        // Execute batch + accumulation run (batchSize 2 * gradientAccumulationSteps 2 = 16 updates)
         let runAccum = try await project.trainDiffuseGenerator(datasetID: bricksID, settings: accumSettings) { _ in }
-        XCTAssertEqual(runAccum.updates, accumValPlan.totalOptimizerUpdates)
-        XCTAssertNotNil(runAccum.validationLoss)
-        XCTAssertTrue(runAccum.validationLoss!.isFinite)
+        XCTAssertEqual(runAccum.updates, accumPlan.totalOptimizerUpdates)
+        XCTAssertTrue(runAccum.loss.isFinite)
+    }
+
+    func testSaveCheckpointSaveAndStopExactResumeCheckpointExportAndDeletion() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("diffgen-ckpt-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        var originalHashes: [URL: String] = [:]
+        for i in 0..<4 {
+            let folder = root.appendingPathComponent("BrickMat_\(i)")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let url = folder.appendingPathComponent("brick\(i)_diff.png")
+            let rgb = (0..<(3 * 128 * 128)).map { Float(($0 + i * 17) % 41) / 42 }
+            try ModelTestImage.writePNG(rgb, channels: 3, width: 128, height: 128, to: url)
+            try ImageMetadataStore.write(.init(pairingKey: "brick_\(i)", role: .diffuse, category: "Bricks"), to: url)
+            originalHashes[url] = try NativeFileHash.sha256(url)
+        }
+
+        let project = try LoomProject(sourceFolder: root)
+        let datasetID = ImageMetadataStore.categoryID("Bricks")
+        var settings = DiffuseGeneratorSettings()
+        settings.imageSize = 64
+        settings.sourceResolutionLevels = 1
+        settings.cropsPerHighResImage = 2 // 4 images * 2 crops = 8 updates/epoch
+        settings.epochs = 2               // 16 total updates
+        settings.width = 8
+        settings.seed = 42
+        settings.useEMA = true
+        settings.exportEMAWeights = true
+        settings.checkpointEveryEpochs = 10
+
+        // 1. Uninterrupted fixed-seed baseline
+        let baseline = try await project.trainDiffuseGenerator(
+            datasetID: datasetID, settings: settings, start: .fresh, runLabel: "Baseline"
+        ) { _ in }
+        XCTAssertEqual(baseline.updates, 16)
+        let baselineWeights = try NativeWeights.read(
+            from: project.projectFolder.appendingPathComponent("diffuse-generators/\(baseline.id)/weights.safetensors")
+        )
+
+        // 2. Live Save Checkpoint mid-run (training continues to completion with immutable revisions)
+        let queuedSave = OSAllocatedUnfairLock(initialState: false)
+        let midReceiptTask = OSAllocatedUnfairLock<Task<TrainingCheckpointReceipt, Error>?>(initialState: nil)
+        let continuedRun = try await project.trainDiffuseGenerator(
+            datasetID: datasetID, settings: settings, start: .fresh, runLabel: "Mid Checkpoint"
+        ) { event in
+            if event.type == "progress", (event.update ?? 0) >= 1 {
+                let shouldTrigger = queuedSave.withLock { state in
+                    guard !state else { return false }
+                    state = true
+                    return true
+                }
+                if shouldTrigger {
+                    midReceiptTask.withLock {
+                        $0 = Task { @MainActor in try await project.saveTrainingCheckpoint(stopAfterSaving: false) }
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(continuedRun.updates, 16)
+        let midReceipt = try await XCTUnwrap(midReceiptTask.withLock { $0 }).value
+        XCTAssertFalse(midReceipt.stopped)
+        XCTAssertGreaterThanOrEqual(midReceipt.completedUpdates, 1)
+        let continuedVersions = try await project.diffuseGeneratorVersions(datasetID: datasetID)
+        let continuedVer = try XCTUnwrap(continuedVersions.first { $0.id == continuedRun.id })
+        XCTAssertGreaterThanOrEqual(continuedVer.checkpointVersions.count, 2)
+        XCTAssertTrue(continuedVer.checkpointVersions.allSatisfy { $0.restoresOptimizer && $0.hasEMAWeights })
+
+        // 3. Live Save & Stop mid-run -> stopped checkpoint inference, standalone export, and exact resume parity
+        let queuedStop = OSAllocatedUnfairLock(initialState: false)
+        let stopReceiptTask = OSAllocatedUnfairLock<Task<TrainingCheckpointReceipt, Error>?>(initialState: nil)
+        var stoppedRunID: String?
+        do {
+            _ = try await project.trainDiffuseGenerator(
+                datasetID: datasetID, settings: settings, start: .fresh, runLabel: "Stopped Run"
+            ) { event in
+                if event.type == "progress", (event.update ?? 0) >= 1 {
+                    let shouldStop = queuedStop.withLock { state in
+                        guard !state else { return false }
+                        state = true
+                        return true
+                    }
+                    if shouldStop {
+                        stopReceiptTask.withLock {
+                            $0 = Task { @MainActor in try await project.saveTrainingCheckpoint(stopAfterSaving: true) }
+                        }
+                    }
+                }
+            }
+            XCTFail("Save & Stop must throw TrainingSavedStop")
+        } catch let stop as TrainingSavedStop {
+            stoppedRunID = stop.runID
+        }
+        let partialID = try XCTUnwrap(stoppedRunID)
+        let stopReceipt = try await XCTUnwrap(stopReceiptTask.withLock { $0 }).value
+        XCTAssertTrue(stopReceipt.stopped)
+        XCTAssertGreaterThanOrEqual(stopReceipt.completedUpdates, 1)
+        XCTAssertLessThan(stopReceipt.completedUpdates, 16)
+
+        let partialDir = project.projectFolder.appendingPathComponent("diffuse-generators/\(partialID)")
+        let stoppedDescriptor = try ExperimentalRunFiles.checkpointDescriptor(
+            in: partialDir, projectID: await project.document.id,
+            expectedProduct: NativeModelProduct.diffuseGenerator.rawValue,
+            expectedArchitecture: NativeArchitecture.diffuseFlowIdentifier
+        )
+        XCTAssertEqual(stoppedDescriptor["status"] as? String, "saved_stopped")
+        XCTAssertNotNil(stoppedDescriptor["resume_cursor"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: partialDir.appendingPathComponent("generator.json").path))
+
+        // Generate directly from saved_stopped checkpoint
+        let ckptSample = try await project.generateDiffuse(
+            runID: partialID, source: .checkpoint, seed: 99, size: 1024, steps: 2
+        ) { _ in }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ckptSample.path))
+
+        // Export saved checkpoint as standalone model without modifying original run
+        let exportedFromCkpt = try await project.exportDiffuseGeneratorCheckpoint(runID: partialID)
+        XCTAssertEqual(exportedFromCkpt.updates, stopReceipt.completedUpdates)
+        XCTAssertEqual(exportedFromCkpt.lineage?.parentRunID, partialID)
+        XCTAssertEqual(exportedFromCkpt.lineage?.source, .checkpoint)
+
+        // Exact resume from saved_stopped checkpoint finishes epoch & matches uninterrupted baseline
+        let resumedRun = try await project.trainDiffuseGenerator(
+            datasetID: datasetID, settings: settings, start: .checkpoint(runID: partialID), runLabel: "Resumed Run"
+        ) { _ in }
+        XCTAssertEqual(resumedRun.updates, 16)
+        XCTAssertEqual(resumedRun.lineage?.parentRunID, partialID)
+        XCTAssertEqual(resumedRun.lineage?.source, .checkpoint)
+        let resumedWeights = try NativeWeights.read(
+            from: project.projectFolder.appendingPathComponent("diffuse-generators/\(resumedRun.id)/weights.safetensors")
+        )
+        XCTAssertEqual(resumedWeights.keys.sorted(), baselineWeights.keys.sorted())
+        for key in baselineWeights.keys {
+            for (lhs, rhs) in zip(try XCTUnwrap(resumedWeights[key]).values, try XCTUnwrap(baselineWeights[key]).values) {
+                XCTAssertEqual(lhs, rhs, accuracy: 2e-5)
+            }
+        }
+
+        // Continue from exported model with random seed -1 -> fresh optimizer & inherits prior work
+        var freshContSettings = settings
+        freshContSettings.seed = -1
+        freshContSettings.epochs = 1
+        let modelContinued = try await project.trainDiffuseGenerator(
+            datasetID: datasetID, settings: freshContSettings,
+            start: .model(runID: exportedFromCkpt.id), runLabel: "Continued Export"
+        ) { _ in }
+        XCTAssertEqual(modelContinued.lineage?.parentRunID, exportedFromCkpt.id)
+        XCTAssertEqual(modelContinued.lineage?.source, .model)
+        XCTAssertEqual(modelContinued.priorUpdates, stopReceipt.completedUpdates)
+        XCTAssertEqual(modelContinued.updates, stopReceipt.completedUpdates + 8)
+
+        // Metadata rename/notes + isolated deletion (keeps unrelated map runs & originals)
+        try await project.updateDiffuseGeneratorMetadata(runID: resumedRun.id, name: "Bricks Best Flow", notes: "Matched baseline")
+        let renamed = try await project.diffuseGeneratorVersions(datasetID: datasetID).first { $0.id == resumedRun.id }
+        XCTAssertEqual(renamed?.label, "Bricks Best Flow")
+        XCTAssertEqual(renamed?.notes, "Matched baseline")
+
+        let sentinelMapDir = project.projectFolder.appendingPathComponent("runs/" + UUID().uuidString.lowercased())
+        try FileManager.default.createDirectory(at: sentinelMapDir, withIntermediateDirectories: true)
+        let trashedPaths = OSAllocatedUnfairLock<[URL]>(initialState: [])
+        let deletion = try await project.deleteDiffuseGeneratorRuns(runIDs: [partialID]) { url in
+            trashedPaths.withLock { $0.append(url) }
+            try FileManager.default.removeItem(at: url)
+            return nil
+        }
+        XCTAssertEqual(deletion.runIDs, [partialID])
+        XCTAssertEqual(trashedPaths.withLock { $0.map(\.lastPathComponent) }, [partialID])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: partialDir.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sentinelMapDir.path))
+        for (url, expectedHash) in originalHashes {
+            XCTAssertEqual(try NativeFileHash.sha256(url), expectedHash)
+        }
     }
 }

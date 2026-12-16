@@ -62,6 +62,7 @@ public actor LoomProject {
     var activeProcess: Process?
     var activeTraining: NativeCancellation?
     var activeTrainingControl: TrainingRunControl?
+    public var activeTrainingRunID: String? { activeTrainingControl?.runID }
     var operationActive = false
     var modelTestActive = false
     private var mapTypePredictor: (any MapTypePredictor)?

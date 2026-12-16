@@ -100,6 +100,37 @@ final class NativeSourceProofStore: @unchecked Sendable {
         return SHA256.hash(data: Data(rows.sorted().joined(separator: "\n").utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
+    func fingerprintIfComplete(entries: [(label: String, urls: [URL])]) -> String? {
+        let proofs = snapshots()
+        var rows: [String] = []
+        rows.reserveCapacity(entries.count)
+        for entry in entries {
+            var hashes: [String] = []
+            hashes.reserveCapacity(entry.urls.count)
+            for url in entry.urls {
+                guard let proof = proofs[url.path] else { return nil }
+                hashes.append(proof.hash)
+            }
+            rows.append("\(entry.label)|" + hashes.joined(separator: "|"))
+        }
+        return SHA256.hash(data: Data(rows.sorted().joined(separator: "\n").utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    func fingerprint(entries: [(label: String, urls: [URL])], cancellation: NativeCancellation) throws -> String {
+        var rows: [String] = []
+        rows.reserveCapacity(entries.count)
+        for entry in entries {
+            var hashes: [String] = []
+            hashes.reserveCapacity(entry.urls.count)
+            for url in entry.urls {
+                let proof = try ensure(url, cancellation: cancellation)
+                hashes.append(proof.hash)
+            }
+            rows.append("\(entry.label)|" + hashes.joined(separator: "|"))
+        }
+        return SHA256.hash(data: Data(rows.sorted().joined(separator: "\n").utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
     func verifyAll(cancellation: NativeCancellation, beforeEach: (URL) throws -> Void = { _ in }) throws {
         for path in urls.keys.sorted() {
             try cancellation.check()

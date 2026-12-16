@@ -360,4 +360,198 @@ final class MissingMapsReplacerTests: XCTestCase {
         XCTAssertNotNil(runAccum.validationLoss)
         XCTAssertTrue(runAccum.validationLoss!.isFinite)
     }
+
+    func testSaveCheckpointSaveAndStopExactResumeLiveInferenceExportAndDeletion() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("missing-ckpt-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        var origHashes: [URL: String] = [:]
+        var sampleNorm: URL!, sampleRough: URL!, sampleDepth: URL!
+        for i in 0..<4 {
+            let folder = root.appendingPathComponent("BrickMat_\(i)")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let size = 128, area = size * size
+            let diff = (0..<(3 * area)).map { Float(($0 + i * 13) % 37) / 38 }
+            var norm = [Float](repeating: 0.5, count: 3 * area)
+            for p in 0..<area { norm[2 * area + p] = 0.98 }
+            let rough = (0..<area).map { Float(($0 + i * 5) % 29) / 30 }
+            let depth = (0..<area).map { Float(($0 + i * 7) % 23) / 24 }
+            let d = folder.appendingPathComponent("b\(i)_diff.png")
+            let n = folder.appendingPathComponent("b\(i)_nor_gl.png")
+            let r = folder.appendingPathComponent("b\(i)_rough.png")
+            let h = folder.appendingPathComponent("b\(i)_disp.png")
+            try ModelTestImage.writePNG(diff, channels: 3, width: size, height: size, to: d)
+            try ModelTestImage.writePNG(norm, channels: 3, width: size, height: size, to: n)
+            try ModelTestImage.writePNG(rough, channels: 1, width: size, height: size, to: r)
+            try ModelTestImage.writePNG(depth, channels: 1, width: size, height: size, to: h)
+            for (url, role) in [(d, MapRole.diffuse), (n, .normal), (r, .roughness), (h, .depth)] {
+                try ImageMetadataStore.write(.init(pairingKey: "b_\(i)", role: role, category: "Bricks"), to: url)
+                origHashes[url] = try NativeFileHash.sha256(url)
+            }
+            if i == 0 { sampleNorm = n; sampleRough = r; sampleDepth = h }
+        }
+
+        let project = try LoomProject(sourceFolder: root)
+        let datasetID = ImageMetadataStore.categoryID("Bricks")
+        var settings = MissingMapsSettings()
+        settings.imageSize = 64
+        settings.sourceResolutionLevels = 1
+        settings.cropsPerHighResImage = 2 // 4 sets * 2 crops = 8 updates/epoch
+        settings.epochs = 2               // 16 total updates
+        settings.width = 8
+        settings.seed = 42
+        settings.mode = .anyMissing
+        settings.useEMA = true
+        settings.exportEMAWeights = true
+        settings.checkpointEveryEpochs = 10
+
+        // 1. Uninterrupted fixed-seed baseline
+        let baseline = try await project.trainMissingMapsReplacer(
+            datasetID: datasetID, settings: settings, start: .fresh, runLabel: "Baseline"
+        ) { _ in }
+        XCTAssertEqual(baseline.updates, 16)
+        let baselineWeights = try NativeWeights.read(
+            from: project.projectFolder.appendingPathComponent("missing-map-replacers/\(baseline.id)/weights.safetensors")
+        )
+
+        // 2. Live Save Checkpoint + live inference between updates during active training
+        let savedMid = OSAllocatedUnfairLock(initialState: false)
+        let midReceiptTask = OSAllocatedUnfairLock<Task<TrainingCheckpointReceipt, Error>?>(initialState: nil)
+        let startedLiveTest = OSAllocatedUnfairLock(initialState: false)
+        let liveTestTask = OSAllocatedUnfairLock<Task<MissingMapsResult, Error>?>(initialState: nil)
+        let normURL = sampleNorm!, roughURL = sampleRough!, depthURL = sampleDepth!
+
+        let liveRun = try await project.trainMissingMapsReplacer(
+            datasetID: datasetID, settings: settings, start: .fresh, runLabel: "Live Checkpoint + Inference"
+        ) { event in
+            if event.type == "progress", (event.update ?? 0) >= 1 {
+                let triggerCkpt = savedMid.withLock { state in
+                    guard !state else { return false }
+                    state = true
+                    return true
+                }
+                if triggerCkpt {
+                    midReceiptTask.withLock {
+                        $0 = Task { @MainActor in try await project.saveTrainingCheckpoint(stopAfterSaving: false) }
+                    }
+                }
+            }
+            if event.type == "checkpoint" {
+                let triggerInfer = startedLiveTest.withLock { state in
+                    guard !state else { return false }
+                    state = true
+                    return true
+                }
+                if triggerInfer {
+                    liveTestTask.withLock {
+                        $0 = Task { @MainActor in
+                            guard let activeID = await project.activeTrainingRunID else {
+                                throw LoomError("Missing active run ID during live training test.")
+                            }
+                            return try await project.replaceMissingMaps(
+                                runID: activeID, source: .checkpoint,
+                                diffuse: nil, normal: normURL, roughness: roughURL, depth: depthURL
+                            ) { _ in }
+                        }
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(liveRun.updates, 16)
+        let midReceipt = try await XCTUnwrap(midReceiptTask.withLock { $0 }).value
+        XCTAssertFalse(midReceipt.stopped)
+        let liveResult = try await XCTUnwrap(liveTestTask.withLock { $0 }).value
+        XCTAssertTrue(FileManager.default.fileExists(atPath: try XCTUnwrap(liveResult.generatedFiles[.diffuse]).path))
+
+        // 3. Live Save & Stop mid-run -> stopped checkpoint inference, standalone export, and exact resume parity
+        let queuedStop = OSAllocatedUnfairLock(initialState: false)
+        let stopReceiptTask = OSAllocatedUnfairLock<Task<TrainingCheckpointReceipt, Error>?>(initialState: nil)
+        var stoppedRunID: String?
+        do {
+            _ = try await project.trainMissingMapsReplacer(
+                datasetID: datasetID, settings: settings, start: .fresh, runLabel: "Stopped Replacer"
+            ) { event in
+                if event.type == "progress", (event.update ?? 0) >= 1 {
+                    let triggerStop = queuedStop.withLock { state in
+                        guard !state else { return false }
+                        state = true
+                        return true
+                    }
+                    if triggerStop {
+                        stopReceiptTask.withLock {
+                            $0 = Task { @MainActor in try await project.saveTrainingCheckpoint(stopAfterSaving: true) }
+                        }
+                    }
+                }
+            }
+            XCTFail("Save & Stop must throw TrainingSavedStop")
+        } catch let stop as TrainingSavedStop {
+            stoppedRunID = stop.runID
+        }
+        let partialID = try XCTUnwrap(stoppedRunID)
+        let stopReceipt = try await XCTUnwrap(stopReceiptTask.withLock { $0 }).value
+        XCTAssertTrue(stopReceipt.stopped)
+        XCTAssertGreaterThanOrEqual(stopReceipt.completedUpdates, 1)
+        XCTAssertLessThan(stopReceipt.completedUpdates, 16)
+
+        let partialDir = project.projectFolder.appendingPathComponent("missing-map-replacers/\(partialID)")
+        let stoppedDescriptor = try ExperimentalRunFiles.checkpointDescriptor(
+            in: partialDir, projectID: await project.document.id,
+            expectedProduct: NativeModelProduct.missingMapsReplacer.rawValue,
+            expectedArchitecture: NativeArchitecture.missingMapsCompactIdentifier
+        )
+        XCTAssertEqual(stoppedDescriptor["status"] as? String, "saved_stopped")
+        XCTAssertNotNil(stoppedDescriptor["resume_cursor"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: partialDir.appendingPathComponent("replacer.json").path))
+
+        // Replace missing diffuse directly from saved_stopped checkpoint
+        let ckptResult = try await project.replaceMissingMaps(
+            runID: partialID, source: .checkpoint,
+            diffuse: nil, normal: normURL, roughness: roughURL, depth: depthURL
+        ) { _ in }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: try XCTUnwrap(ckptResult.generatedFiles[.diffuse]).path))
+
+        // Export saved checkpoint as standalone model
+        let exportedFromCkpt = try await project.exportMissingMapsCheckpoint(runID: partialID)
+        XCTAssertEqual(exportedFromCkpt.updates, stopReceipt.completedUpdates)
+        XCTAssertEqual(exportedFromCkpt.lineage?.parentRunID, partialID)
+
+        // Exact resume from saved_stopped checkpoint finishes epoch & matches uninterrupted baseline
+        let resumedRun = try await project.trainMissingMapsReplacer(
+            datasetID: datasetID, settings: settings, start: .checkpoint(runID: partialID), runLabel: "Resumed Replacer"
+        ) { _ in }
+        XCTAssertEqual(resumedRun.updates, 16)
+        let resumedWeights = try NativeWeights.read(
+            from: project.projectFolder.appendingPathComponent("missing-map-replacers/\(resumedRun.id)/weights.safetensors")
+        )
+        XCTAssertEqual(resumedWeights.keys.sorted(), baselineWeights.keys.sorted())
+        for key in baselineWeights.keys {
+            for (lhs, rhs) in zip(try XCTUnwrap(resumedWeights[key]).values, try XCTUnwrap(baselineWeights[key]).values) {
+                XCTAssertEqual(lhs, rhs, accuracy: 2e-5)
+            }
+        }
+
+        // Metadata rename/notes & safe deletion
+        try await project.updateMissingMapsMetadata(runID: resumedRun.id, name: "Bricks 4-Map V2", notes: "Exact resume matched")
+        let renamed = try await project.missingMapsVersions(datasetID: datasetID).first { $0.id == resumedRun.id }
+        XCTAssertEqual(renamed?.label, "Bricks 4-Map V2")
+        XCTAssertEqual(renamed?.notes, "Exact resume matched")
+
+        let sentinelMapDir = project.projectFolder.appendingPathComponent("runs/" + UUID().uuidString.lowercased())
+        try FileManager.default.createDirectory(at: sentinelMapDir, withIntermediateDirectories: true)
+        let trashedPaths = OSAllocatedUnfairLock<[URL]>(initialState: [])
+        let deletion = try await project.deleteMissingMapsRuns(runIDs: [partialID]) { url in
+            trashedPaths.withLock { $0.append(url) }
+            try FileManager.default.removeItem(at: url)
+            return nil
+        }
+        XCTAssertEqual(deletion.runIDs, [partialID])
+        XCTAssertEqual(trashedPaths.withLock { $0.map(\.lastPathComponent) }, [partialID])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: partialDir.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sentinelMapDir.path))
+        for (url, expectedHash) in origHashes {
+            XCTAssertEqual(try NativeFileHash.sha256(url), expectedHash)
+        }
+    }
 }

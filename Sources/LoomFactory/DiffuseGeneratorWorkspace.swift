@@ -9,15 +9,63 @@ struct DiffuseGeneratorWorkspace: View {
     @State private var seed = -1
     @State private var size = 1024
     @State private var steps = 32
+    @State private var managedRunID = ""
 
-    private var runs: [DiffuseGeneratorRun] { model.generatorRuns.filter { $0.datasetID == model.generatorCategory } }
-    private var current: DiffuseGeneratorRun? { runs.first { $0.id == model.generatorRunID } ?? runs.first }
+    private var versions: [DiffuseGeneratorVersion] { model.scopedGeneratorVersions }
+    private var usableVersions: [DiffuseGeneratorVersion] { versions.filter(\.canGenerate) }
+    private var current: DiffuseGeneratorVersion? {
+        usableVersions.first { $0.id == model.generatorRunID } ?? usableVersions.first
+    }
     private var selectedDataset: DatasetCategory? { snapshot.datasets.first { $0.id == model.generatorCategory } }
+
+    private var continuableTitles: [(id: String, title: String)] {
+        model.continuableGeneratorVersions.map { version in
+            let clean = version.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            let base = clean.isEmpty ? "Run \(version.id.prefix(8))" : clean
+            return (version.id, "\(base) · \(version.totalUpdatesCompleted.formatted()) updates · \(version.createdAt.formatted(date: .abbreviated, time: .shortened))")
+        }
+    }
+
+    private var savedRunSummaries: [ExperimentalSavedRunSummary] {
+        versions.map { version in
+            let s = version.settings
+            let summary = "\(s.optimizer.displayName) · LR \(ModelVersionPresentation.number(s.learningRate)) · batch \(s.batchSize) × \(s.gradientAccumulationSteps) · \(s.imageSize) px · \(s.width) channels"
+            return ExperimentalSavedRunSummary(
+                id: version.id,
+                directory: version.directory,
+                label: version.label,
+                notes: version.notes,
+                status: version.status,
+                createdAt: version.createdAt,
+                epochsCompleted: version.totalEpochsCompleted,
+                updatesCompleted: version.totalUpdatesCompleted,
+                settingsSummary: summary,
+                hasModel: version.run != nil,
+                hasCheckpoint: version.checkpoint != nil,
+                checkpointRevisions: version.checkpointVersions,
+                history: version.history,
+                lineage: version.lineage,
+                showValidation: false
+            )
+        }
+    }
+
+    private var effectiveWeightSource: TrainingWeightSource? {
+        guard let current else { return nil }
+        let available: [TrainingWeightSource] = (current.run == nil ? [] : [.model]) + (current.checkpointVersions.isEmpty ? [] : [.checkpoint])
+        if let chosen = model.generatorWeightSource, available.contains(chosen) { return chosen }
+        return available.first
+    }
+
+    private var startButtonTitle: String {
+        if model.continuingGenerator { return "Continue Generator Training" }
+        return versions.isEmpty ? "Train Generator" : "Train Replacement Generator"
+    }
 
     var body: some View {
         let plan = model.generatorCategory.isEmpty ? nil : model.generatorPlan(for: model.generatorCategory)
-        let issue = optionsIssue(plan: plan)
-        let canTrain = !model.busy && !model.generatorCategoryIsClosed && issue == nil && (plan?.trainingCount ?? 0) > 0
+        let configured = model.effectiveGeneratorSettings
+        let issue = model.generatorOptionsIssue
 
         HStack(alignment: .top, spacing: FactoryStyle.spacing) {
             ScrollView {
@@ -36,13 +84,76 @@ struct DiffuseGeneratorWorkspace: View {
                             .font(.callout).foregroundStyle(.orange)
                     }
 
+                    ExperimentalSavedRunsSection(
+                        runs: savedRunSummaries,
+                        managedRunID: $managedRunID,
+                        reviewLocked: model.reviewLocked,
+                        busy: model.busy,
+                        identifierPrefix: "diffuse",
+                        onSaveMetadata: { runID, name, notes in
+                            if let target = versions.first(where: { $0.id == runID }) {
+                                model.updateGeneratorVersionMetadata(target, name: name, notes: notes)
+                            }
+                        },
+                        onLoadModel: { runID in
+                            if let target = versions.first(where: { $0.id == runID }) {
+                                model.continueGeneratorVersion(target, source: .exportedModel)
+                            }
+                        },
+                        onLoadCheckpoint: { runID in
+                            if let target = versions.first(where: { $0.id == runID }) {
+                                model.continueGeneratorVersion(target, source: .checkpoint)
+                            }
+                        },
+                        onSelectForInference: { runID in
+                            if let target = versions.first(where: { $0.id == runID }) {
+                                model.generatorRunID = target.id
+                                model.generatorWeightSource = target.run != nil ? .model : .checkpoint
+                            }
+                        },
+                        onExportCheckpoint: { runID, checkpointID, _ in
+                            if let target = versions.first(where: { $0.id == runID }) {
+                                model.useGeneratorCheckpointAsModel(target, checkpointID: checkpointID)
+                            }
+                        },
+                        onReveal: { model.reveal($0) },
+                        onDelete: { runID in
+                            if let target = versions.first(where: { $0.id == runID }) {
+                                model.confirmDeleteGeneratorRun(target)
+                            }
+                        }
+                    )
+
                     readinessCard(plan: plan)
 
                     TrainingFormSection(title: "Model", symbol: "cube", disabled: model.busy) {
-                        CompactModelArchitectureControls(width: $model.generatorSettings.width,
+                        ExperimentalStartAndLabelControls(
+                            startMode: Binding(
+                                get: { model.generatorStartMode },
+                                set: { model.setGeneratorStartMode($0) }
+                            ),
+                            selectedVersionID: Binding(
+                                get: { model.selectedGeneratorContinueVersion?.id ?? "" },
+                                set: { model.selectedGeneratorContinueID = $0 }
+                            ),
+                            runLabel: $model.generatorRunLabel,
+                            continuableVersions: continuableTitles,
+                            emptyChoiceText: "No saved generator weights in this category",
+                            namePrompt: "Name this run, e.g. Bricks flow · 100 epochs",
+                            freshHelp: "Starts new weights and keeps every previous generator run for this category.",
                             identifierPrefix: "diffuse",
+                            onRestoreSettings: { model.restoreSelectedGeneratorSettings() }
+                        )
+
+                        CompactModelArchitectureControls(
+                            width: Binding(
+                                get: { configured.width },
+                                set: { model.generatorSettings.width = $0 }
+                            ),
+                            identifierPrefix: "diffuse",
+                            locked: model.continuingGenerator,
                             parameterCountForWidth: { w in
-                                var copy = model.generatorSettings; copy.width = w
+                                var copy = configured; copy.width = w
                                 return copy.parameterCount()
                             })
                     }
@@ -65,7 +176,9 @@ struct DiffuseGeneratorWorkspace: View {
                             useEMA: $model.generatorSettings.useEMA,
                             emaDecay: $model.generatorSettings.emaDecay,
                             exportEMAWeights: $model.generatorSettings.exportEMAWeights,
-                            identifierPrefix: "diffuse")
+                            identifierPrefix: "diffuse",
+                            supportsValidation: false,
+                            batchItemPlural: "diffuse maps")
                     }
 
                     TrainingFormSection(title: "Run", symbol: "play.circle", disabled: model.busy) {
@@ -77,7 +190,12 @@ struct DiffuseGeneratorWorkspace: View {
                             epochs: $model.generatorSettings.epochs,
                             device: $model.generatorSettings.device,
                             seed: $model.generatorSettings.seed,
-                            identifierPrefix: "diffuse")
+                            identifierPrefix: "diffuse",
+                            seedTitle: "Training seed",
+                            seedDetail: "-1 chooses a new system seed on every start or resume, with a fresh optimizer and image order. Set a fixed seed to resume compatible checkpoint optimizer state. Separate from Draw seed.",
+                            onPrepareSources: { model.prepareGeneratorSources() },
+                            prepareSourcesDisabled: model.generatorCategory.isEmpty || model.generatorCategoryIsClosed || model.busy || issue != nil,
+                            prepareSourcesDetail: "Check and download missing Poly Haven diffuse maps for this category, then refresh counts.")
                     }
 
                     TrainingFormSection(title: "Crops and image order", symbol: "crop.rotate", disabled: model.busy) {
@@ -99,42 +217,38 @@ struct DiffuseGeneratorWorkspace: View {
                             identifierPrefix: "diffuse")
                     }
 
-                    TrainingFormSection(title: "Validation and checkpoints", symbol: "checkmark.seal", disabled: model.busy) {
-                        ValidationAndCheckpointsControls(
-                            validationFraction: $model.generatorSettings.validationFraction,
-                            validationSeed: $model.generatorSettings.validationSeed,
-                            validationCropsPerImage: $model.generatorSettings.validationCropsPerImage,
-                            earlyStoppingPatience: $model.generatorSettings.earlyStoppingPatience,
-                            exportBestWeights: $model.generatorSettings.exportBestWeights,
+                    TrainingFormSection(title: "Checkpoints", symbol: "square.and.arrow.down", disabled: model.busy) {
+                        CheckpointsOnlyControls(
                             checkpointEveryEpochs: $model.generatorSettings.checkpointEveryEpochs,
-                            validationCount: plan?.validationCount ?? 0,
-                            itemPlural: "diffuse maps",
                             identifierPrefix: "diffuse")
                     }
 
                     if let plan {
                         NextRunSummaryCard(
-                            optimizer: model.generatorSettings.optimizer,
-                            batchSize: model.generatorSettings.batchSize,
-                            accumulation: model.generatorSettings.gradientAccumulationSteps,
-                            epochs: model.generatorSettings.epochs,
+                            optimizer: configured.optimizer,
+                            batchSize: configured.batchSize,
+                            accumulation: configured.gradientAccumulationSteps,
+                            epochs: configured.epochs,
                             trainingCount: plan.trainingCount,
                             trainingMaterials: plan.trainingMaterialCount,
-                            validationCount: plan.validationCount,
-                            validationMaterials: plan.validationMaterialCount,
+                            validationCount: 0,
+                            validationMaterials: 0,
                             batchesPerEpoch: plan.batchesPerEpoch,
                             optimizerStepsPerEpoch: plan.optimizerStepsPerEpoch,
                             trainingSampleVisits: plan.trainingSampleVisits,
-                            validationSampleVisits: plan.validationSampleVisits,
+                            validationSampleVisits: 0,
                             totalBatches: plan.totalBatches,
                             totalOptimizerUpdates: plan.totalOptimizerUpdates,
-                            validationFraction: model.generatorSettings.validationFraction,
-                            shuffleEachEpoch: model.generatorSettings.shuffleEachEpoch,
-                            flipCrops: model.generatorSettings.flipCrops,
-                            augmentationRefresh: model.generatorSettings.augmentationRefresh,
+                            validationFraction: 0,
+                            shuffleEachEpoch: configured.shuffleEachEpoch,
+                            flipCrops: configured.flipCrops,
+                            augmentationRefresh: configured.augmentationRefresh,
                             itemSingular: "diffuse map",
                             itemPlural: "diffuse maps",
-                            identifierPrefix: "diffuse")
+                            identifierPrefix: "diffuse",
+                            showValidation: false,
+                            batchItemSingular: "diffuse map",
+                            batchItemPlural: "diffuse maps")
                     }
 
                     if let issue {
@@ -144,57 +258,92 @@ struct DiffuseGeneratorWorkspace: View {
                             .accessibilityIdentifier("diffuse.optionsIssue")
                     }
 
-                    FactoryActionButton(title: "Train Generator", symbol: "play.fill", prominent: true) {
+                    FactoryActionButton(title: startButtonTitle, symbol: "play.fill", prominent: true) {
                         model.trainGenerator()
                     }
-                    .disabled(!canTrain)
+                    .disabled(!model.canTrainGenerator)
                     .accessibilityIdentifier("diffuse.train")
+
+                    ExperimentalRunDeletionControl(
+                        runCount: model.generatorRunCount,
+                        nounSingular: "diffuse generator run",
+                        nounPlural: "diffuse generator runs",
+                        busy: model.busy,
+                        identifierPrefix: "diffuse",
+                        onDeleteAll: { model.confirmDeleteAllGeneratorRuns() }
+                    )
                 }.frame(maxWidth: .infinity)
             }
 
             ScrollView {
                 VStack(alignment: .leading, spacing: FactoryStyle.spacing) {
-                    if model.primaryBusy || model.trainingProgress != nil || !model.events.isEmpty {
+                    if model.primaryBusy || model.trainingProgress != nil || !model.events.isEmpty
+                        || model.checkpointStatus != nil || model.lastCheckpointDirectory != nil {
                         RunPanel(model: model)
                     }
 
                     FactoryPanel("Generate a diffuse map", subtitle: "Start with noise and integrate with Heun sampling. Saves a 16-bit PNG.") {
-                        if let run = current {
-                            Picker("Model", selection: Binding(get: { run.id }, set: { model.generatorRunID = $0 })) {
-                                ForEach(runs) { choice in
-                                    Text("\(choice.category) · \(choice.updates) updates · \(choice.id.prefix(6))").tag(choice.id)
+                        if let version = current, let source = effectiveWeightSource {
+                            Picker("Model", selection: Binding(get: { version.id }, set: { model.generatorRunID = $0 })) {
+                                ForEach(usableVersions) { choice in
+                                    let clean = choice.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    let name = clean.isEmpty ? choice.category : clean
+                                    Text("\(name) · \(choice.totalUpdatesCompleted) updates · \(choice.id.prefix(6))").tag(choice.id)
                                 }
                             }
-                            let seedText = run.requestedSeed == -1 ? "\(run.settings.seed) (from −1)" : String(run.settings.seed)
-                            Text("\(run.materialCount) materials · \(run.settings.imageSize.formatted()) px · width \(run.settings.width) · seed \(seedText)")
+                            let seedText = version.requestedSeed == -1 ? "\(version.settings.seed) (from −1)" : String(version.settings.seed)
+                            Text("\(version.materialCount) materials · \(version.settings.imageSize.formatted()) px · width \(version.settings.width) · seed \(seedText)")
                                 .font(.caption).textSelection(.enabled)
+
+                            ExperimentalWeightSourcePicker(
+                                hasModel: version.run != nil,
+                                checkpoints: version.checkpointVersions,
+                                weightSource: $model.generatorWeightSource,
+                                checkpointID: $model.generatorCheckpointID,
+                                identifierPrefix: "diffuse"
+                            )
+
                             Grid(alignment: .leading) {
                                 GridRow { Text("Size"); choices("Map size", [1024, 2048], $size) }
                                 GridRow { Text("Steps"); number("Steps", $steps) }
                                 GridRow { Text("Draw seed"); number("Draw seed", $seed) }
                             }
-                            Text("Choose 2–128 steps. Leave the seed at −1 to draw a different map each time.")
+                            Text("Choose 2–128 steps. Leave Draw seed at −1 to sample a different map each time.")
                                 .font(.caption).foregroundStyle(.secondary)
                             FactoryActionButton(title: "Generate Diffuse", symbol: "dice", prominent: true) {
-                                model.generateDiffuse(run: run, seed: seed, size: size, steps: steps)
+                                model.generateDiffuse(
+                                    version: version, source: source,
+                                    checkpointID: model.generatorCheckpointID,
+                                    seed: seed, size: size, steps: steps
+                                )
                             }.disabled(seed < -1 || !(2...128).contains(steps)).accessibilityIdentifier("diffuse.generate")
+
+                            if model.isTesting {
+                                HStack(spacing: 8) {
+                                    ProgressView().controlSize(.small)
+                                    Text(model.testStatus).font(.caption).foregroundStyle(.secondary)
+                                    Spacer()
+                                    Button("Stop") { model.cancelTest() }
+                                }
+                            }
+
                             if let file = model.generatedDiffuse,
-                               file.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent == run.id,
+                               file.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent == version.id,
                                let image = NSImage(contentsOf: file) {
                                 Image(nsImage: image).resizable().aspectRatio(contentMode: .fit).frame(maxHeight: 320)
                                 Text(file.lastPathComponent).font(.caption).textSelection(.enabled)
                                 Button("Show PNG in Finder") { model.reveal(file) }
                             }
                             Button("Show Generator Files") {
-                                model.reveal(snapshot.sourceURL.appendingPathComponent(".loom-factory/diffuse-generators/" + run.id))
+                                model.reveal(version.directory)
                             }
                             Text("Inspect each result at full size. Choose Import Diffuse in Texture Studio to use a PNG. Generator models stay in this project.")
                                 .font(.callout).foregroundStyle(.secondary)
                         } else {
                             ContentUnavailableView("No saved generator", systemImage: "square.grid.3x3",
-                                description: Text("Choose a category and train its first model."))
+                                description: Text("Choose a category and train its first model, or save a checkpoint."))
                         }
-                    }.disabled(model.busy)
+                    }.disabled(model.testControlsLocked)
                 }
             }.frame(width: 385)
         }
@@ -222,28 +371,21 @@ struct DiffuseGeneratorWorkspace: View {
                     sourceImageCount: plan.categoryImageCount,
                     trainingCount: plan.trainingCount,
                     trainingMaterialCount: plan.trainingMaterialCount,
-                    validationCount: plan.validationCount,
-                    validationMaterialCount: plan.validationMaterialCount,
+                    validationCount: 0,
+                    validationMaterialCount: 0,
                     excludedCount: plan.excludedCount,
                     unavailableMaterialCount: plan.unavailableMaterialCount,
                     resolutions: plan.resolutions,
                     itemSingular: "diffuse map",
                     itemPlural: "diffuse maps",
                     footer: "Image files include all non-ignored and ignored maps in this category. Usable diffuse maps meet the training crop dimensions.",
-                    identifierPrefix: "diffuse")
+                    identifierPrefix: "diffuse",
+                    showValidation: false)
             }
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(FactoryStyle.accent.opacity(0.06), in: RoundedRectangle(cornerRadius: 9))
-    }
-
-    private func optionsIssue(plan: DiffuseGeneratorPlan?) -> String? {
-        if let issue = model.generatorSettings.validationIssue { return issue }
-        if let plan, model.generatorSettings.earlyStoppingPatience > 0, plan.validationCount == 0 {
-            return "Early stopping needs held-out pairs from another material folder. Disable early stopping or add another tagged material folder."
-        }
-        return nil
     }
 
     private func number(_ label: String, _ binding: Binding<Int>) -> some View {

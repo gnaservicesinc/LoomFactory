@@ -25,8 +25,40 @@ final class FactoryModel {
         get { settings.diffuseGenerator }
         set { settings.diffuseGenerator = newValue }
     }
-    var generatorCategory = ""
-    var generatorRunID = ""
+    var generatorCategory = "" {
+        didSet {
+            if generatorCategory != oldValue {
+                selectedGeneratorContinueID = ""
+                generatorWeightSource = nil
+                generatorCheckpointID = nil
+                restoreSelectedGeneratorSettings()
+            }
+        }
+    }
+    var generatorRunID = "" {
+        didSet {
+            if generatorRunID != oldValue {
+                generatorWeightSource = nil
+                generatorCheckpointID = nil
+            }
+        }
+    }
+    var generatorWeightSource: TrainingWeightSource? = nil {
+        didSet {
+            if generatorWeightSource != oldValue {
+                generatorCheckpointID = nil
+            }
+        }
+    }
+    var generatorCheckpointID: String? = nil
+    var generatorStartMode: FactoryTrainingStartMode = .fresh
+    var selectedGeneratorContinueID = "" {
+        didSet {
+            if selectedGeneratorContinueID != oldValue { restoreSelectedGeneratorSettings() }
+        }
+    }
+    var generatorRunLabel = ""
+    private(set) var generatorVersions = [DiffuseGeneratorVersion]()
     private(set) var generatorRuns = [DiffuseGeneratorRun]()
     private(set) var generatedDiffuse: URL?
     @ObservationIgnored private var cachedGeneratorPlan: (revision: Int, datasetID: String, settings: DiffuseGeneratorSettings, plan: DiffuseGeneratorPlan)?
@@ -34,8 +66,40 @@ final class FactoryModel {
         get { settings.missingMaps }
         set { settings.missingMaps = newValue }
     }
-    var missingMapsCategory = ""
-    var missingMapsRunID = ""
+    var missingMapsCategory = "" {
+        didSet {
+            if missingMapsCategory != oldValue {
+                selectedMissingMapsContinueID = ""
+                missingMapsWeightSource = nil
+                missingMapsCheckpointID = nil
+                restoreSelectedMissingMapsSettings()
+            }
+        }
+    }
+    var missingMapsRunID = "" {
+        didSet {
+            if missingMapsRunID != oldValue {
+                missingMapsWeightSource = nil
+                missingMapsCheckpointID = nil
+            }
+        }
+    }
+    var missingMapsWeightSource: TrainingWeightSource? = nil {
+        didSet {
+            if missingMapsWeightSource != oldValue {
+                missingMapsCheckpointID = nil
+            }
+        }
+    }
+    var missingMapsCheckpointID: String? = nil
+    var missingMapsStartMode: FactoryTrainingStartMode = .fresh
+    var selectedMissingMapsContinueID = "" {
+        didSet {
+            if selectedMissingMapsContinueID != oldValue { restoreSelectedMissingMapsSettings() }
+        }
+    }
+    var missingMapsRunLabel = ""
+    private(set) var missingMapsVersions = [MissingMapsVersion]()
     private(set) var missingMapsRuns = [MissingMapsRun]()
     private(set) var missingMapsResult: MissingMapsResult?
     @ObservationIgnored private var cachedMissingMapsPlan: (revision: Int, datasetID: String, settings: MissingMapsSettings, plan: MissingMapsPlan)?
@@ -146,10 +210,13 @@ final class FactoryModel {
     private var reviewOperation: Task<Void, Never>?
     @ObservationIgnored private var saveOperation: Task<Void, Never>?
     @ObservationIgnored private var checkpointOperation: Task<Bool, Never>?
+    @ObservationIgnored private var trainingRefreshOperation: Task<Void, Never>?
     @ObservationIgnored private var originalMapOperation: Task<Void, Never>?
     @ObservationIgnored private var checkpointWillStop = false
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var polling = false
+    @ObservationIgnored private var trainingActionActive = false
+    @ObservationIgnored private var trainingRefreshSerial: UInt64 = 0
     @ObservationIgnored private var loadedComparisonKey = ""
     @ObservationIgnored private var packageNeedsExport = false
     @ObservationIgnored private var comparisonImageRevisions: [String: String] = [:]
@@ -464,6 +531,10 @@ final class FactoryModel {
             return
         }
         operation?.cancel()
+        trainingRefreshOperation?.cancel()
+        trainingRefreshOperation = nil
+        trainingRefreshSerial &+= 1
+        trainingActionActive = false
         originalMapOperation?.cancel()
         saveOperation?.cancel()
         let oldProject = project
@@ -481,11 +552,23 @@ final class FactoryModel {
         completedMapRunID = nil
         generatorCategory = ""
         generatorRunID = ""
+        generatorWeightSource = nil
+        generatorCheckpointID = nil
+        generatorStartMode = .fresh
+        selectedGeneratorContinueID = ""
+        generatorRunLabel = ""
+        generatorVersions = []
         generatorRuns = []
         generatedDiffuse = nil
         cachedGeneratorPlan = nil
         missingMapsCategory = ""
         missingMapsRunID = ""
+        missingMapsWeightSource = nil
+        missingMapsCheckpointID = nil
+        missingMapsStartMode = .fresh
+        selectedMissingMapsContinueID = ""
+        missingMapsRunLabel = ""
+        missingMapsVersions = []
         missingMapsRuns = []
         missingMapsResult = nil
         cachedMissingMapsPlan = nil
@@ -550,17 +633,23 @@ final class FactoryModel {
     }
 
     private func refreshTrainingSnapshot() {
-        guard let project, isTraining, !polling else { return }
+        guard let project, trainingActionActive, !polling else { return }
         let serial = progressDeliverySerial
+        let refreshSerial = trainingRefreshSerial
         polling = true
-        Task {
-            defer { polling = false }
+        trainingRefreshOperation = Task {
+            defer {
+                polling = false
+                if refreshSerial == trainingRefreshSerial { trainingRefreshOperation = nil }
+            }
             do {
                 let value = try await project.snapshot()
-                guard isTraining, serial == progressDeliverySerial else { return }
+                guard !Task.isCancelled, trainingActionActive,
+                      serial == progressDeliverySerial, refreshSerial == trainingRefreshSerial else { return }
                 await adopt(value, restoreSettings: false)
             } catch {
-                guard isTraining, serial == progressDeliverySerial else { return }
+                guard !Task.isCancelled, trainingActionActive,
+                      serial == progressDeliverySerial, refreshSerial == trainingRefreshSerial else { return }
                 events.append(.init(type: "warning", message: "Could not refresh the source folder. \(error.localizedDescription)"))
             }
         }
@@ -695,7 +784,8 @@ final class FactoryModel {
         let label = runLabel
         let onProgress = progressHandler()
         let current = generation
-        perform("Training \(dataset.name) · \(map.displayName)", clearEvents: true, training: true) { [weak self] project in
+        perform("Training \(dataset.name) · \(map.displayName)", clearEvents: true, training: true,
+                onSavedStop: { [weak self] runID in self?.completedMapRunID = runID }) { [weak self] project in
             try await project.updateSettings(value)
             let artifact = try await project.trainMap(datasetID: dataset.id, map: map, settings: configuredTraining,
                 start: start, runLabel: label, scalarLossOverride: objective, progress: onProgress)
@@ -1306,8 +1396,7 @@ final class FactoryModel {
            cached.settings == config {
             return cached.plan
         }
-        let plan = DiffuseGeneratorPlan.plan(images: images, datasetID: datasetID,
-                                             settings: config, sourceFolder: snapshot?.sourceURL)
+        let plan = DiffuseGeneratorPlan.plan(images: images, datasetID: datasetID, settings: config)
         cachedGeneratorPlan = (presentationRevision, datasetID, config, plan)
         return plan
     }
@@ -1327,42 +1416,400 @@ final class FactoryModel {
         return plan
     }
 
-    func trainMissingMaps() {
-        let dataset = missingMapsCategory, options = missingMapsSettings, value = settings, handler = progressHandler()
+    var hasGeneratorRuns: Bool { !generatorVersions.isEmpty }
+    var generatorRunCount: Int { generatorVersions.count }
+    var scopedGeneratorVersions: [DiffuseGeneratorVersion] {
+        generatorVersions.filter { $0.datasetID == generatorCategory }
+    }
+    var continuableGeneratorVersions: [DiffuseGeneratorVersion] {
+        switch generatorStartMode {
+        case .fresh: []
+        case .exportedModel: scopedGeneratorVersions.filter(\.canContinueModel)
+        case .checkpoint: scopedGeneratorVersions.filter(\.canContinueCheckpoint)
+        }
+    }
+    var selectedGeneratorContinueVersion: DiffuseGeneratorVersion? {
+        let versions = continuableGeneratorVersions
+        if !selectedGeneratorContinueID.isEmpty,
+           let matched = versions.first(where: { $0.id == selectedGeneratorContinueID }) {
+            return matched
+        }
+        return versions.first
+    }
+    var continuingGenerator: Bool { generatorStartMode != .fresh }
+    var effectiveGeneratorSettings: DiffuseGeneratorSettings {
+        var resolved = generatorSettings
+        if continuingGenerator, let saved = selectedGeneratorContinueVersion?.settings {
+            resolved.width = saved.width
+            resolved.blocks = saved.blocks
+        }
+        return resolved
+    }
+    var generatorStart: TrainingStart? {
+        guard continuingGenerator else { return .fresh }
+        guard let version = selectedGeneratorContinueVersion else { return nil }
+        return generatorStartMode == .exportedModel ? .model(runID: version.id) : .checkpoint(runID: version.id)
+    }
+    var generatorOptionsIssue: String? {
+        if continuingGenerator && !selectedGeneratorContinueID.isEmpty && selectedGeneratorContinueVersion == nil {
+            return "The selected saved diffuse generator version is no longer available. Choose another version or start a fresh model."
+        }
+        if continuingGenerator && generatorStart == nil {
+            return generatorStartMode == .exportedModel
+                ? "Choose a saved exported diffuse generator for this category, or start a fresh model."
+                : "Choose a saved checkpoint for this category, or start a fresh model."
+        }
+        return effectiveGeneratorSettings.validationIssue
+    }
+    var canTrainGenerator: Bool {
+        project != nil && !busy && !generatorCategoryIsClosed && generatorOptionsIssue == nil
+            && (generatorCategory.isEmpty ? false : generatorPlan(for: generatorCategory).trainingCount > 0)
+            && (!continuingGenerator || generatorStart != nil)
+    }
+
+    var hasMissingMapsRuns: Bool { !missingMapsVersions.isEmpty }
+    var missingMapsRunCount: Int { missingMapsVersions.count }
+    var scopedMissingMapsVersions: [MissingMapsVersion] {
+        missingMapsVersions.filter { $0.datasetID == missingMapsCategory }
+    }
+    var continuableMissingMapsVersions: [MissingMapsVersion] {
+        switch missingMapsStartMode {
+        case .fresh: []
+        case .exportedModel: scopedMissingMapsVersions.filter(\.canContinueModel)
+        case .checkpoint: scopedMissingMapsVersions.filter(\.canContinueCheckpoint)
+        }
+    }
+    var selectedMissingMapsContinueVersion: MissingMapsVersion? {
+        let versions = continuableMissingMapsVersions
+        if !selectedMissingMapsContinueID.isEmpty,
+           let matched = versions.first(where: { $0.id == selectedMissingMapsContinueID }) {
+            return matched
+        }
+        return versions.first
+    }
+    var continuingMissingMaps: Bool { missingMapsStartMode != .fresh }
+    var effectiveMissingMapsSettings: MissingMapsSettings {
+        var resolved = missingMapsSettings
+        if continuingMissingMaps, let saved = selectedMissingMapsContinueVersion?.settings {
+            resolved.width = saved.width
+        }
+        return resolved
+    }
+    var missingMapsStart: TrainingStart? {
+        guard continuingMissingMaps else { return .fresh }
+        guard let version = selectedMissingMapsContinueVersion else { return nil }
+        return missingMapsStartMode == .exportedModel ? .model(runID: version.id) : .checkpoint(runID: version.id)
+    }
+    func missingMapsOptionsIssue(plan: MissingMapsPlan) -> String? {
+        if continuingMissingMaps && !selectedMissingMapsContinueID.isEmpty && selectedMissingMapsContinueVersion == nil {
+            return "The selected saved missing-maps version is no longer available. Choose another version or start a fresh model."
+        }
+        if continuingMissingMaps && missingMapsStart == nil {
+            return missingMapsStartMode == .exportedModel
+                ? "Choose a saved exported missing-maps model for this category, or start a fresh model."
+                : "Choose a saved checkpoint for this category, or start a fresh model."
+        }
+        let configured = effectiveMissingMapsSettings
+        if let issue = configured.validationIssue { return issue }
+        if configured.earlyStoppingPatience > 0 && plan.validationCount == 0 {
+            return "Early stopping needs held-out sets from another material folder. Disable early stopping or add another aligned material folder."
+        }
+        return nil
+    }
+    func canTrainMissingMaps(plan: MissingMapsPlan) -> Bool {
+        project != nil && !busy && !missingMapsCategoryIsClosed
+            && missingMapsOptionsIssue(plan: plan) == nil && plan.trainingCount > 0
+            && (!continuingMissingMaps || missingMapsStart != nil)
+    }
+
+    func setGeneratorStartMode(_ mode: FactoryTrainingStartMode) {
+        generatorStartMode = mode
+        selectedGeneratorContinueID = ""
+        if mode != .fresh { restoreSelectedGeneratorSettings() }
+    }
+
+    func continueGeneratorVersion(_ version: DiffuseGeneratorVersion, source: FactoryTrainingStartMode) {
+        generatorCategory = version.datasetID
+        generatorStartMode = source
+        selectedGeneratorContinueID = version.id
+        restoreSelectedGeneratorSettings()
+        generatorRunLabel = version.label
+    }
+
+    func restoreSelectedGeneratorSettings() {
+        guard continuingGenerator, let version = selectedGeneratorContinueVersion else { return }
+        var restored = version.settings
+        restored.seed = version.requestedSeed ?? restored.seed
+        generatorSettings = restored
+    }
+
+    func updateGeneratorVersionMetadata(_ version: DiffuseGeneratorVersion, name: String, notes: String) {
+        saveReview { project in
+            try await project.updateDiffuseGeneratorMetadata(runID: version.id, name: name, notes: notes)
+        }
+    }
+
+    func useGeneratorCheckpointAsModel(_ version: DiffuseGeneratorVersion, checkpointID: String? = nil) {
+        guard !version.checkpointVersions.isEmpty else { return }
         let current = generation
-        perform("Training missing-maps model", clearEvents: true) { [weak self] project in
+        let onProgress = progressHandler()
+        perform("Exporting diffuse generator checkpoint", clearEvents: true) { [weak self] project in
+            let run = try await project.exportDiffuseGeneratorCheckpoint(
+                runID: version.id, checkpointID: checkpointID, progress: onProgress
+            )
+            guard let self, current == self.generation else { return }
+            self.generatorCategory = run.datasetID
+            self.generatorRunID = run.id
+            self.generatorWeightSource = .model
+            self.generatorCheckpointID = nil
+        }
+    }
+
+    func confirmDeleteGeneratorRun(_ version: DiffuseGeneratorVersion) {
+        guard !busy else { return }
+        let alert = NSAlert()
+        alert.messageText = "Delete this diffuse generator run?"
+        let title = version.label.isEmpty ? "Run \(version.id.prefix(8))" : version.label
+        alert.informativeText = "\(title) (\(version.category)) will move to Trash, including its saved model, checkpoints and history. Original images remain available."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Move to Trash")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        deleteGeneratorRuns([version.id])
+    }
+
+    func confirmDeleteAllGeneratorRuns() {
+        guard !busy, hasGeneratorRuns else { return }
+        let alert = NSAlert()
+        alert.messageText = "Delete all \(generatorRunCount.formatted()) diffuse generator runs?"
+        alert.informativeText = "Every diffuse generator run in this source folder will move to Trash, including saved models, checkpoints, samples and histories. Original images and map training runs remain untouched."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Move All to Trash")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        deleteGeneratorRuns(generatorVersions.map(\.id))
+    }
+
+    func deleteGeneratorRuns(_ runIDs: [String]) {
+        guard !busy, !runIDs.isEmpty else { return }
+        let current = generation
+        perform("Deleting diffuse generator runs", clearEvents: true) { [weak self] project in
+            let result = try await project.deleteDiffuseGeneratorRuns(runIDs: runIDs)
+            guard let self, current == self.generation else { return }
+            if result.runIDs.contains(self.selectedGeneratorContinueID) { self.selectedGeneratorContinueID = "" }
+            if result.runIDs.contains(self.generatorRunID) {
+                self.generatorRunID = ""
+                self.generatorWeightSource = nil
+                self.generatorCheckpointID = nil
+            }
+            if !self.scopedGeneratorVersions.contains(where: { !result.runIDs.contains($0.id) }) {
+                self.generatorStartMode = .fresh
+            }
+            self.events.append(.init(type: "summary",
+                message: "Moved \(result.count.formatted()) diffuse generator \(result.count == 1 ? "run" : "runs") to Trash."))
+        }
+    }
+
+    func prepareGeneratorSources() {
+        guard !generatorCategory.isEmpty, !generatorCategoryIsClosed else { return }
+        let dataset = generatorCategory, configured = effectiveGeneratorSettings, value = settings
+        let onProgress = progressHandler()
+        perform("Preparing diffuse sources", clearEvents: true) { project in
             try await project.updateSettings(value)
-            let run = try await project.trainMissingMapsReplacer(datasetID: dataset, settings: options, progress: handler)
+            _ = try await project.prepareDiffuseGeneratorSources(datasetID: dataset, settings: configured, progress: onProgress)
+        }
+    }
+
+    func setMissingMapsStartMode(_ mode: FactoryTrainingStartMode) {
+        missingMapsStartMode = mode
+        selectedMissingMapsContinueID = ""
+        if mode != .fresh { restoreSelectedMissingMapsSettings() }
+    }
+
+    func continueMissingMapsVersion(_ version: MissingMapsVersion, source: FactoryTrainingStartMode) {
+        missingMapsCategory = version.datasetID
+        missingMapsStartMode = source
+        selectedMissingMapsContinueID = version.id
+        restoreSelectedMissingMapsSettings()
+        missingMapsRunLabel = version.label
+    }
+
+    func restoreSelectedMissingMapsSettings() {
+        guard continuingMissingMaps, let version = selectedMissingMapsContinueVersion else { return }
+        var restored = version.settings
+        restored.seed = version.requestedSeed ?? restored.seed
+        missingMapsSettings = restored
+    }
+
+    func updateMissingMapsVersionMetadata(_ version: MissingMapsVersion, name: String, notes: String) {
+        saveReview { project in
+            try await project.updateMissingMapsMetadata(runID: version.id, name: name, notes: notes)
+        }
+    }
+
+    func useMissingMapsCheckpointAsModel(_ version: MissingMapsVersion, checkpointID: String? = nil,
+                                         preferBestValidation: Bool = false) {
+        guard !version.checkpointVersions.isEmpty else { return }
+        let current = generation
+        let onProgress = progressHandler()
+        perform("Exporting missing-maps checkpoint", clearEvents: true) { [weak self] project in
+            let run = try await project.exportMissingMapsCheckpoint(
+                runID: version.id, checkpointID: checkpointID,
+                preferBestValidation: preferBestValidation, progress: onProgress
+            )
+            guard let self, current == self.generation else { return }
+            self.missingMapsCategory = run.datasetID
+            self.missingMapsRunID = run.id
+            self.missingMapsWeightSource = .model
+            self.missingMapsCheckpointID = nil
+        }
+    }
+
+    func confirmDeleteMissingMapsRun(_ version: MissingMapsVersion) {
+        guard !busy else { return }
+        let alert = NSAlert()
+        alert.messageText = "Delete this missing-maps run?"
+        let title = version.label.isEmpty ? "Run \(version.id.prefix(8))" : version.label
+        alert.informativeText = "\(title) (\(version.category)) will move to Trash, including its saved model, checkpoints and history. Original images remain available."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Move to Trash")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        deleteMissingMapsRuns([version.id])
+    }
+
+    func confirmDeleteAllMissingMapsRuns() {
+        guard !busy, hasMissingMapsRuns else { return }
+        let alert = NSAlert()
+        alert.messageText = "Delete all \(missingMapsRunCount.formatted()) missing-maps runs?"
+        alert.informativeText = "Every missing-maps run in this source folder will move to Trash, including saved models, checkpoints, outputs and histories. Original images and map training runs remain untouched."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Move All to Trash")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        deleteMissingMapsRuns(missingMapsVersions.map(\.id))
+    }
+
+    func deleteMissingMapsRuns(_ runIDs: [String]) {
+        guard !busy, !runIDs.isEmpty else { return }
+        let current = generation
+        perform("Deleting missing-maps runs", clearEvents: true) { [weak self] project in
+            let result = try await project.deleteMissingMapsRuns(runIDs: runIDs)
+            guard let self, current == self.generation else { return }
+            if result.runIDs.contains(self.selectedMissingMapsContinueID) { self.selectedMissingMapsContinueID = "" }
+            if result.runIDs.contains(self.missingMapsRunID) {
+                self.missingMapsRunID = ""
+                self.missingMapsWeightSource = nil
+                self.missingMapsCheckpointID = nil
+            }
+            if !self.scopedMissingMapsVersions.contains(where: { !result.runIDs.contains($0.id) }) {
+                self.missingMapsStartMode = .fresh
+            }
+            self.events.append(.init(type: "summary",
+                message: "Moved \(result.count.formatted()) missing-maps \(result.count == 1 ? "run" : "runs") to Trash."))
+        }
+    }
+
+    func prepareMissingMapsSources() {
+        guard !missingMapsCategory.isEmpty, !missingMapsCategoryIsClosed else { return }
+        let dataset = missingMapsCategory, configured = effectiveMissingMapsSettings, value = settings
+        let onProgress = progressHandler()
+        perform("Preparing missing-maps sources", clearEvents: true) { project in
+            try await project.updateSettings(value)
+            _ = try await project.prepareMissingMapsSources(datasetID: dataset, settings: configured, progress: onProgress)
+        }
+    }
+
+    func trainMissingMaps() {
+        let dataset = missingMapsCategory, options = effectiveMissingMapsSettings, value = settings, handler = progressHandler()
+        let start = missingMapsStart ?? .fresh
+        let label = missingMapsRunLabel
+        let current = generation
+        perform("Training missing-maps model", clearEvents: true, training: true,
+                onSavedStop: { [weak self] runID in
+                    guard let self else { return }
+                    self.missingMapsRunID = runID
+                    self.missingMapsWeightSource = .checkpoint
+                    self.missingMapsCheckpointID = nil
+                }) { [weak self] project in
+            try await project.updateSettings(value)
+            let run = try await project.trainMissingMapsReplacer(
+                datasetID: dataset, settings: options, start: start, runLabel: label, progress: handler
+            )
             guard let self, current == self.generation else { return }
             self.missingMapsRunID = run.id
+            self.missingMapsWeightSource = .model
+            self.missingMapsCheckpointID = nil
         }
     }
 
     func replaceMissingMaps(run: MissingMapsRun, diffuse: URL?, normal: URL?, roughness: URL?, depth: URL?) {
-        let handler = progressHandler(), current = generation
-        perform("Generating missing maps", clearEvents: true) { [weak self] project in
-            let result = try await project.replaceMissingMaps(runID: run.id, diffuse: diffuse, normal: normal,
-                                                              roughness: roughness, depth: depth, progress: handler)
+        let current = generation
+        performTest("Generating missing maps", usesTrainingWorker: true) { [weak self] project, onProgress in
+            let result = try await project.replaceMissingMaps(runID: run.id, source: .model,
+                                                              diffuse: diffuse, normal: normal,
+                                                              roughness: roughness, depth: depth, progress: onProgress)
+            guard let self, current == self.generation else { return }
+            self.missingMapsResult = result
+        }
+    }
+
+    func replaceMissingMaps(version: MissingMapsVersion, source: TrainingWeightSource, checkpointID: String?,
+                            diffuse: URL?, normal: URL?, roughness: URL?, depth: URL?) {
+        let current = generation
+        let resolvedCheckpointID = source == .checkpoint ? checkpointID : nil
+        performTest("Generating missing maps", usesTrainingWorker: true) { [weak self] project, onProgress in
+            let result = try await project.replaceMissingMaps(
+                runID: version.id, source: source, checkpointID: resolvedCheckpointID,
+                diffuse: diffuse, normal: normal, roughness: roughness, depth: depth, progress: onProgress
+            )
             guard let self, current == self.generation else { return }
             self.missingMapsResult = result
         }
     }
 
     func trainGenerator() {
-        let dataset = generatorCategory, options = generatorSettings, value = settings, handler = progressHandler()
+        let dataset = generatorCategory, options = effectiveGeneratorSettings, value = settings, handler = progressHandler()
+        let start = generatorStart ?? .fresh
+        let label = generatorRunLabel
         let current = generation
-        perform("Training diffuse generator", clearEvents: true) { [weak self] project in
+        perform("Training diffuse generator", clearEvents: true, training: true,
+                onSavedStop: { [weak self] runID in
+                    guard let self else { return }
+                    self.generatorRunID = runID
+                    self.generatorWeightSource = .checkpoint
+                    self.generatorCheckpointID = nil
+                }) { [weak self] project in
             try await project.updateSettings(value)
-            let run = try await project.trainDiffuseGenerator(datasetID: dataset, settings: options, progress: handler)
+            let run = try await project.trainDiffuseGenerator(
+                datasetID: dataset, settings: options, start: start, runLabel: label, progress: handler
+            )
             guard let self, current == self.generation else { return }
             self.generatorRunID = run.id
+            self.generatorWeightSource = .model
+            self.generatorCheckpointID = nil
         }
     }
 
     func generateDiffuse(run: DiffuseGeneratorRun, seed: Int, size: Int, steps: Int) {
-        let handler = progressHandler(), current = generation
-        perform("Generating diffuse", clearEvents: true) { [weak self] project in
-            let file = try await project.generateDiffuse(runID: run.id, seed: seed, size: size, steps: steps, progress: handler)
+        let current = generation
+        performTest("Generating diffuse", usesTrainingWorker: true) { [weak self] project, onProgress in
+            let file = try await project.generateDiffuse(runID: run.id, source: .model,
+                                                         seed: seed, size: size, steps: steps, progress: onProgress)
+            guard let self, current == self.generation else { return }
+            self.generatedDiffuse = file
+        }
+    }
+
+    func generateDiffuse(version: DiffuseGeneratorVersion, source: TrainingWeightSource,
+                         checkpointID: String?, seed: Int, size: Int, steps: Int) {
+        let current = generation
+        let resolvedCheckpointID = source == .checkpoint ? checkpointID : nil
+        performTest("Generating diffuse", usesTrainingWorker: true) { [weak self] project, onProgress in
+            let file = try await project.generateDiffuse(
+                runID: version.id, source: source, checkpointID: resolvedCheckpointID,
+                seed: seed, size: size, steps: steps, progress: onProgress
+            )
             guard let self, current == self.generation else { return }
             self.generatedDiffuse = file
         }
@@ -1615,6 +2062,7 @@ final class FactoryModel {
         checkpointStatus = stop ? "Save & Stop queued; finishing the current optimizer update…" : "Checkpoint queued; finishing the current optimizer update…"
         errorMessage = nil
         let current = generation
+        let refreshSerial = trainingRefreshSerial
         checkpointOperation = Task { [weak self] in
             do {
                 let receipt = try await project.saveTrainingCheckpoint(stopAfterSaving: stop)
@@ -1623,7 +2071,8 @@ final class FactoryModel {
                 let result = stop ? (self.isTraining ? "; stopping…" : "; training stopped") : "; training continues"
                 self.checkpointStatus = "Saved step \(receipt.completedUpdates.formatted()) at \(Date().formatted(date: .omitted, time: .shortened))\(result)"
                 self.checkpointRequestPending = false
-                if !stop, let value = try? await project.snapshot(), self.generation == current, self.isTraining {
+                if !stop, let value = try? await project.snapshot(),
+                   self.generation == current, self.trainingActionActive, refreshSerial == self.trainingRefreshSerial {
                     await self.adopt(value, restoreSettings: false)
                 }
                 return true
@@ -1684,6 +2133,7 @@ final class FactoryModel {
     func reveal(_ url: URL) { NSWorkspace.shared.activateFileViewerSelecting([url]) }
 
     private func perform(_ title: String, clearEvents: Bool = false, training: Bool = false,
+                         onSavedStop: (@MainActor (String) -> Void)? = nil,
                          action: @escaping @MainActor (LoomProject) async throws -> Void) {
         guard let project, !busy else { return }
         saveOperation?.cancel()
@@ -1692,6 +2142,10 @@ final class FactoryModel {
         adoptionSerial &+= 1
         primaryBusy = true
         isTraining = training
+        trainingRefreshSerial &+= 1
+        trainingRefreshOperation?.cancel()
+        trainingRefreshOperation = nil
+        trainingActionActive = training
         checkpointRequestPending = false; checkpointStatus = nil; lastCheckpointDirectory = nil
         activityTitle = title
         progress = nil
@@ -1703,6 +2157,10 @@ final class FactoryModel {
                 try Task.checkCancellation()
                 try await action(project)
                 guard generation == current else { return }
+                trainingActionActive = false
+                trainingRefreshSerial &+= 1
+                trainingRefreshOperation?.cancel()
+                trainingRefreshOperation = nil
                 do {
                     let value = try await project.snapshot()
                     guard generation == current else { return }
@@ -1718,8 +2176,12 @@ final class FactoryModel {
                 progress = Task.isCancelled ? nil : 1
             } catch {
                 guard generation == current else { return }
+                trainingActionActive = false
+                trainingRefreshSerial &+= 1
+                trainingRefreshOperation?.cancel()
+                trainingRefreshOperation = nil
                 if Task.isCancelled || error is CancellationError || error is TrainingSavedStop {
-                    if let stop = error as? TrainingSavedStop { completedMapRunID = stop.runID }
+                    if let stop = error as? TrainingSavedStop { onSavedStop?(stop.runID) }
                     let value = try? await project.snapshot()
                     guard generation == current else { return }
                     if let value { await adopt(value, restoreSettings: false) }
@@ -1761,7 +2223,7 @@ final class FactoryModel {
                 if self.events.count > 300 { self.events.removeFirst(self.events.count - 300) }
                 if self.primaryBusy, self.operation?.isCancelled != true, let latest = batch.last { self.activityTitle = latest.message }
                 if self.primaryBusy, let progress = measurements?.progress { self.progress = progress }
-                if self.isTraining, batch.contains(where: { $0.type == "source_prepared" || $0.type == "checkpoint" }) {
+                if self.trainingActionActive, batch.contains(where: { $0.type == "source_prepared" || $0.type == "checkpoint" }) {
                     self.refreshTrainingSnapshot()
                 }
             }
@@ -1775,18 +2237,25 @@ final class FactoryModel {
         let imagesChanged = snapshot?.images != value.images || snapshot?.sourceURL != value.sourceURL
         let oldIndex = browserIndex
         let existingExport = exportedPackage
+        let activeRunID = await project?.activeTrainingRunID
         let prepared = await Task.detached(priority: .userInitiated) {
             (imagesChanged ? FactoryBrowserIndex(snapshot: value) : oldIndex,
              FactorySnapshotFiles(snapshot: value, existingExport: existingExport),
-             DiffuseGeneratorRun.saved(in: value),
-             MissingMapsRun.saved(in: value))
+             DiffuseGeneratorVersion.saved(in: value, activeRunID: activeRunID),
+             MissingMapsVersion.saved(in: value, activeRunID: activeRunID))
         }.value
         guard generation == current, adoptionSerial == expectedAdoption else { return }
         let previousModels = Set(snapshot?.modelVersions.filter { $0.isActive }.map(\.id) ?? [])
         let currentModels = Set(value.modelVersions.filter { $0.isActive }.map(\.id))
         if snapshot != nil, previousModels != currentModels || snapshot?.modelCoverage != value.modelCoverage { invalidateExportedPackage() }
-        if generatorRuns != prepared.2 { generatorRuns = prepared.2 }
-        if missingMapsRuns != prepared.3 { missingMapsRuns = prepared.3 }
+        if generatorVersions != prepared.2 {
+            generatorVersions = prepared.2
+            generatorRuns = prepared.2.compactMap(\.run)
+        }
+        if missingMapsVersions != prepared.3 {
+            missingMapsVersions = prepared.3
+            missingMapsRuns = prepared.3.compactMap(\.run)
+        }
         comparisonImageRevisions = prepared.1.imageRevisions
         if previewRevisions != prepared.1.imageRevisions { previewRevisions = prepared.1.imageRevisions }
         if imagesChanged {

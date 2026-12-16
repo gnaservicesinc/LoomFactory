@@ -102,28 +102,39 @@ struct SourceResolutionBreakdownView: View {
     let itemPlural: String
     let footer: String
     let identifierPrefix: String
+    var showValidation = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("\(trainingCountLabel(sourceMaterialCount, singular: "source material folder", plural: "source material folders")) · \(trainingCountLabel(sourceImageCount, singular: "image file", plural: "image files"))")
                 .font(.callout.weight(.medium)).monospacedDigit()
                 .accessibilityIdentifier("\(identifierPrefix).sourceCounts")
-            Text("Will train \(trainingCountLabel(trainingCount, singular: itemSingular, plural: itemPlural)) from \(trainingCountLabel(trainingMaterialCount, singular: "folder", plural: "folders")); validate \(trainingCountLabel(validationCount, singular: itemSingular, plural: itemPlural)) from \(trainingCountLabel(validationMaterialCount, singular: "folder", plural: "folders")).")
-                .font(.caption).monospacedDigit().fixedSize(horizontal: false, vertical: true)
-                .accessibilityIdentifier("\(identifierPrefix).selectedCounts")
+            if showValidation {
+                Text("Will train \(trainingCountLabel(trainingCount, singular: itemSingular, plural: itemPlural)) from \(trainingCountLabel(trainingMaterialCount, singular: "folder", plural: "folders")); validate \(trainingCountLabel(validationCount, singular: itemSingular, plural: itemPlural)) from \(trainingCountLabel(validationMaterialCount, singular: "folder", plural: "folders")).")
+                    .font(.caption).monospacedDigit().fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("\(identifierPrefix).selectedCounts")
+            } else {
+                Text("Will train \(trainingCountLabel(trainingCount, singular: itemSingular, plural: itemPlural)) from \(trainingCountLabel(trainingMaterialCount, singular: "folder", plural: "folders")).")
+                    .font(.caption).monospacedDigit().fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("\(identifierPrefix).selectedCounts")
+            }
             Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 5) {
                 GridRow {
                     Text("Original resolution")
                     Text("Usable \(itemPlural)")
-                    Text("Train")
-                    Text("Validate")
+                    Text(showValidation ? "Train" : "Selected")
+                    if showValidation {
+                        Text("Validate")
+                    }
                 }.font(.caption.weight(.medium)).foregroundStyle(.secondary)
                 ForEach(resolutions) { resolution in
                     GridRow {
                         Text(resolution.displayName)
                         Text(resolution.eligiblePairCount.formatted())
                         Text(resolution.trainingPairCount.formatted())
-                        Text(resolution.validationPairCount.formatted())
+                        if showValidation {
+                            Text(resolution.validationPairCount.formatted())
+                        }
                     }.font(.caption).monospacedDigit()
                         .foregroundStyle(resolution.totalPairCount > 0 ? .primary : .secondary)
                         .accessibilityElement(children: .combine)
@@ -148,6 +159,7 @@ struct CompactModelArchitectureControls: View {
     @Binding var width: Int
     @State private var customArchitecture = false
     let identifierPrefix: String
+    var locked = false
     let parameterCountForWidth: (Int) -> Int
 
     private var presetBinding: Binding<CompactModelPreset> {
@@ -173,7 +185,7 @@ struct CompactModelArchitectureControls: View {
                         }
                     }.labelsHidden().accessibilityIdentifier("\(identifierPrefix).modelPreset")
                 }
-            }
+            }.disabled(locked)
             HStack(spacing: 8) {
                 Image(systemName: "number.square").foregroundStyle(FactoryStyle.accent)
                 Text("\(parameterCountForWidth(width).formatted()) trainable parameters")
@@ -187,7 +199,7 @@ struct CompactModelArchitectureControls: View {
                     TrainingIntRow(title: "Channel width", value: $width,
                                    detail: "8–256 channels. Custom sizes are supported.",
                                    identifier: "\(identifierPrefix).modelWidth")
-                }.padding(.top, 8)
+                }.padding(.top, 8).disabled(locked)
             }.font(.callout)
         }
     }
@@ -211,6 +223,8 @@ struct OptimizerAndBatchesControls: View {
     @Binding var emaDecay: Double
     @Binding var exportEMAWeights: Bool
     let identifierPrefix: String
+    var supportsValidation = true
+    var batchItemPlural = "images"
     @State private var optimizerTuning = false
 
     private var optimizerDescription: String {
@@ -220,6 +234,11 @@ struct OptimizerAndBatchesControls: View {
         case .sgd: "Momentum-based gradient descent."
         case .lion: "Sign-based updates with a smaller optimizer state."
         }
+    }
+
+    private var capitalizedBatchItems: String {
+        guard let first = batchItemPlural.first else { return "Images" }
+        return String(first).uppercased() + batchItemPlural.dropFirst()
     }
 
     var body: some View {
@@ -234,7 +253,7 @@ struct OptimizerAndBatchesControls: View {
                     detail: optimizer == .lion ? "For Lion, consider starting at 0.0001." : "The starting update size.",
                     identifier: "\(identifierPrefix).learningRate")
                 TrainingIntRow(title: "Batch size", value: $batchSize,
-                    detail: "Images processed together; raises memory use.",
+                    detail: "\(capitalizedBatchItems) processed together; raises memory use.",
                     identifier: "\(identifierPrefix).batchSize")
                 TrainingIntRow(title: "Gradient accumulation", value: $gradientAccumulationSteps,
                     detail: "Batches per update. Each batch runs a forward and backward pass.",
@@ -293,8 +312,12 @@ struct OptimizerAndBatchesControls: View {
                         TrainingDoubleRow(title: "EMA decay", value: $emaDecay,
                             detail: "Smoothing factor (0.5 to < 1.0), typically 0.995 or 0.999.",
                             identifier: "\(identifierPrefix).emaDecay")
-                        TrainingGridRow(title: "Export & validate EMA", detail: "Validate and export the smoothed EMA weights instead of raw weights.") {
-                            Toggle("Export & validate EMA weights", isOn: $exportEMAWeights)
+                        TrainingGridRow(
+                            title: supportsValidation ? "Export & validate EMA" : "Export EMA weights",
+                            detail: supportsValidation
+                                ? "Validate and export the smoothed EMA weights instead of raw weights."
+                                : "Export the smoothed EMA weights instead of raw weights.") {
+                            Toggle(supportsValidation ? "Export & validate EMA weights" : "Export EMA weights", isOn: $exportEMAWeights)
                                 .labelsHidden().toggleStyle(.checkbox)
                                 .accessibilityIdentifier("\(identifierPrefix).exportEMAWeights")
                         }
@@ -314,6 +337,11 @@ struct RunSettingsControls: View {
     @Binding var device: TrainingDevice
     @Binding var seed: Int
     let identifierPrefix: String
+    var seedTitle = "Random seed"
+    var seedDetail = "-1 chooses a new system seed on every start, with a fresh optimizer and image order. Set a fixed seed to resume compatible checkpoint optimizer state."
+    var onPrepareSources: (() -> Void)? = nil
+    var prepareSourcesDisabled = false
+    var prepareSourcesDetail = "Check and download missing Poly Haven originals, then refresh category counts."
 
     var body: some View {
         Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 11) {
@@ -334,6 +362,13 @@ struct RunSettingsControls: View {
                     Text("All local resolutions (1K–16K)").tag(0)
                 }.labelsHidden().accessibilityIdentifier("\(identifierPrefix).sourceResolutionLevels")
             }
+            if let onPrepareSources {
+                TrainingGridRow(title: "Prepare source images", detail: prepareSourcesDetail) {
+                    Button("Check & Download") { onPrepareSources() }
+                        .disabled(prepareSourcesDisabled)
+                        .accessibilityIdentifier("\(identifierPrefix).prepareSources")
+                }
+            }
             TrainingGridRow(title: "Keep decoded images in RAM", detail: "Loads images as training needs them while workers prepare upcoming images. Older entries are evicted at the limit.") {
                 Toggle("Keep decoded images in RAM", isOn: $cacheImagesInMemory)
                     .labelsHidden().toggleStyle(.checkbox)
@@ -353,8 +388,8 @@ struct RunSettingsControls: View {
                     if device == .cpu { Text("CPU (unavailable for native training)").tag(TrainingDevice.cpu) }
                 }.labelsHidden().accessibilityIdentifier("\(identifierPrefix).device")
             }
-            TrainingIntRow(title: "Random seed", value: $seed,
-                detail: "-1 chooses a new system seed on every start. Run details record the seed actually used.",
+            TrainingIntRow(title: seedTitle, value: $seed,
+                detail: seedDetail,
                 identifier: "\(identifierPrefix).seed")
         }
     }
@@ -378,11 +413,11 @@ struct CropsAndOrderControls: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Each epoch uses new random native crops from larger sources without scaling or rotation. Sources matching the training dimensions use the whole image once per epoch.")
+            Text("Each epoch uses new random native crops from larger sources without scaling or rotation. Sources matching Training dimensions use the whole image once per epoch.")
                 .font(.caption).foregroundStyle(.secondary)
             Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 11) {
                 TrainingIntRow(title: "Crops per larger image", value: $cropsPerHighResImage,
-                    detail: "1K sources run once per epoch; 2K–16K sources draw this many distinct random crops per epoch.",
+                    detail: "Sources matching Training dimensions run once per epoch; larger sources draw this many distinct random crops per epoch.",
                     identifier: "\(identifierPrefix).cropsPerHighResImage")
             }
             Toggle("Randomize image order each epoch", isOn: $shuffleEachEpoch)
@@ -443,6 +478,19 @@ struct LearningRateScheduleControls: View {
     }
 }
 
+struct CheckpointsOnlyControls: View {
+    @Binding var checkpointEveryEpochs: Int
+    let identifierPrefix: String
+
+    var body: some View {
+        Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 11) {
+            TrainingIntRow(title: "Checkpoint every", value: $checkpointEveryEpochs,
+                detail: "Save latest weights to disk every N epochs, after the first update, and at completion.",
+                identifier: "\(identifierPrefix).checkpointEveryEpochs")
+        }
+    }
+}
+
 struct ValidationAndCheckpointsControls: View {
     @Binding var validationFraction: Double
     @Binding var validationSeed: Int
@@ -461,7 +509,7 @@ struct ValidationAndCheckpointsControls: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 11) {
-                TrainingGridRow(title: "Validation holdout", detail: "Percent of material folders reserved for validation. 0 uses all \(itemPlural) for training.") {
+                TrainingGridRow(title: "Validation holdout", detail: "Percent of material folders reserved to evaluate missing-map accuracy on unseen materials. 0 uses all \(itemPlural) for training.") {
                     HStack(spacing: 4) {
                         TextField("Validation holdout percent", value: validationPercentBinding, format: .number)
                             .textFieldStyle(.roundedBorder)
@@ -471,7 +519,7 @@ struct ValidationAndCheckpointsControls: View {
                 }
                 if validationFraction > 0 {
                     TrainingIntRow(title: "Validation seed", value: $validationSeed,
-                        detail: "Keeps the same material folders in the holdout.",
+                        detail: "Keeps the same material folders and missing-map masks in the holdout.",
                         identifier: "\(identifierPrefix).validationSeed")
                     TrainingIntRow(title: "Validation crops", value: $validationCropsPerImage,
                         detail: "1 uses center crop; > 1 evaluates deterministic spread crops on larger validation images.",
@@ -485,7 +533,7 @@ struct ValidationAndCheckpointsControls: View {
                         identifier: "\(identifierPrefix).earlyStopping")
                 }
                 TrainingIntRow(title: "Checkpoint every", value: $checkpointEveryEpochs,
-                    detail: "Save weights every N epochs, and at the end.",
+                    detail: "Save latest weights to disk every N epochs and at completion.",
                     identifier: "\(identifierPrefix).checkpointEveryEpochs")
             }
             if validationFraction > 0 {
@@ -524,11 +572,14 @@ struct NextRunSummaryCard: View {
     let itemSingular: String
     let itemPlural: String
     let identifierPrefix: String
+    var showValidation = true
+    var batchItemSingular = "image"
+    var batchItemPlural = "images"
 
     private var effectiveBatchDescription: String {
         let (total, overflow) = batchSize.multipliedReportingOverflow(by: accumulation)
         guard batchSize > 0, accumulation > 0, !overflow else { return "Check batch and accumulation settings" }
-        return "batch \(batchSize) × \(accumulation) accumulation = up to \(trainingCountLabel(total, singular: "image", plural: "images")) per update"
+        return "batch \(batchSize) × \(accumulation) accumulation = up to \(trainingCountLabel(total, singular: batchItemSingular, plural: batchItemPlural)) per update"
     }
 
     var body: some View {
@@ -536,16 +587,28 @@ struct NextRunSummaryCard: View {
             Text("Next training run").font(.subheadline.weight(.semibold))
             Text("\(optimizer.displayName) · \(effectiveBatchDescription)")
                 .font(.callout).monospacedDigit()
-            Text("\(trainingCountLabel(trainingCount, singular: "training \(itemSingular)", plural: "training \(itemPlural)")) in \(trainingCountLabel(trainingMaterials, singular: "material", plural: "materials")) · \(trainingCountLabel(validationCount, singular: "validation \(itemSingular)", plural: "validation \(itemPlural)")) in \(trainingCountLabel(validationMaterials, singular: "material", plural: "materials"))")
-                .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+            if showValidation {
+                Text("\(trainingCountLabel(trainingCount, singular: "training \(itemSingular)", plural: "training \(itemPlural)")) in \(trainingCountLabel(trainingMaterials, singular: "material", plural: "materials")) · \(trainingCountLabel(validationCount, singular: "validation \(itemSingular)", plural: "validation \(itemPlural)")) in \(trainingCountLabel(validationMaterials, singular: "material", plural: "materials"))")
+                    .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+            } else {
+                Text("\(trainingCountLabel(trainingCount, singular: "training \(itemSingular)", plural: "training \(itemPlural)")) in \(trainingCountLabel(trainingMaterials, singular: "material", plural: "materials"))")
+                    .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+            }
             Text("Per epoch: \(trainingCountLabel(batchesPerEpoch, singular: "batch", plural: "batches")) · \(trainingCountLabel(optimizerStepsPerEpoch, singular: "optimizer update", plural: "optimizer updates"))")
                 .font(.caption).foregroundStyle(.secondary).monospacedDigit()
                 .accessibilityIdentifier("\(identifierPrefix).perEpochWork")
-            Text("Planned across \(epochs.formatted()) \(epochs == 1 ? "epoch" : "epochs"): \(trainingSampleVisits.formatted()) training uses · \(validationSampleVisits.formatted()) validation uses · \(totalBatches.formatted()) batches · \(totalOptimizerUpdates.formatted()) optimizer updates")
-                .font(.caption).foregroundStyle(.secondary).monospacedDigit()
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityIdentifier("\(identifierPrefix).plannedWork")
-            if validationFraction > 0 && validationCount == 0 {
+            if showValidation {
+                Text("Planned across \(epochs.formatted()) \(epochs == 1 ? "epoch" : "epochs"): \(trainingSampleVisits.formatted()) training uses · \(validationSampleVisits.formatted()) validation uses · \(totalBatches.formatted()) batches · \(totalOptimizerUpdates.formatted()) optimizer updates")
+                    .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("\(identifierPrefix).plannedWork")
+            } else {
+                Text("Planned across \(epochs.formatted()) \(epochs == 1 ? "epoch" : "epochs"): \(trainingSampleVisits.formatted()) training uses · \(totalBatches.formatted()) batches · \(totalOptimizerUpdates.formatted()) optimizer updates")
+                    .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("\(identifierPrefix).plannedWork")
+            }
+            if showValidation, validationFraction > 0 && validationCount == 0 {
                 Text("This scope needs at least two source materials for a validation holdout. All available items will train.")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -555,10 +618,421 @@ struct NextRunSummaryCard: View {
                 Text("Flips: \(augmentationRefresh.displayName.lowercased())")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            Text("Validation reserves whole material folders so their maps stay together.")
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if showValidation {
+                Text("Validation reserves whole material folders so their maps stay together.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
         }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
             .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 9))
             .accessibilityIdentifier("\(identifierPrefix).summary")
+    }
+}
+
+struct ExperimentalStartAndLabelControls: View {
+    @Binding var startMode: FactoryTrainingStartMode
+    @Binding var selectedVersionID: String
+    @Binding var runLabel: String
+    let continuableVersions: [(id: String, title: String)]
+    let emptyChoiceText: String
+    let namePrompt: String
+    let freshHelp: String
+    let identifierPrefix: String
+    let onRestoreSettings: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            Picker("Start this run", selection: $startMode) {
+                ForEach(FactoryTrainingStartMode.allCases) { Text($0.displayName).tag($0) }
+            }.accessibilityIdentifier("\(identifierPrefix).startMode")
+
+            if startMode != .fresh {
+                Picker("Saved version", selection: $selectedVersionID) {
+                    if continuableVersions.isEmpty { Text(emptyChoiceText).tag("") }
+                    ForEach(continuableVersions, id: \.id) { entry in
+                        Text(entry.title).tag(entry.id)
+                    }
+                }.accessibilityIdentifier("\(identifierPrefix).continueVersion")
+
+                Text(startMode == .exportedModel
+                     ? "Starts from the exported weights of this version with a fresh optimizer using the settings below."
+                     : "Restores saved weights and compatible optimizer state when fixed seed and settings match; unfinished checkpoints resume their saved epoch position.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+
+                HStack {
+                    Text("Saved settings are loaded. Edit crop size and training controls below; channel width must match the selected weights.")
+                    Spacer()
+                    Button("Restore saved settings", action: onRestoreSettings)
+                        .accessibilityIdentifier("\(identifierPrefix).restoreSavedSettings")
+                }
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text(freshHelp)
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Model / checkpoint name").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                TextField(namePrompt, text: $runLabel)
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityIdentifier("\(identifierPrefix).runLabel")
+            }
+        }
+    }
+}
+
+struct ExperimentalSavedRunSummary: Identifiable {
+    let id: String
+    let directory: URL
+    let label: String
+    let notes: String
+    let status: String
+    let createdAt: Date
+    let epochsCompleted: Int
+    let updatesCompleted: Int
+    let settingsSummary: String
+    let hasModel: Bool
+    let hasCheckpoint: Bool
+    let checkpointRevisions: [ExperimentalCheckpointRevision]
+    let history: [ExperimentalEpochMetric]
+    let lineage: TrainingLineage?
+    let showValidation: Bool
+
+    var title: String {
+        let clean = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = clean.isEmpty ? "Run \(id.prefix(8))" : clean
+        return "\(name) · \(id.prefix(8)) · \(updatesCompleted.formatted()) updates · \(createdAt.formatted(date: .abbreviated, time: .shortened))"
+    }
+}
+
+struct ExperimentalSavedRunsSection: View {
+    let runs: [ExperimentalSavedRunSummary]
+    @Binding var managedRunID: String
+    let reviewLocked: Bool
+    let busy: Bool
+    let identifierPrefix: String
+    let onSaveMetadata: (String, String, String) -> Void
+    let onLoadModel: (String) -> Void
+    let onLoadCheckpoint: (String) -> Void
+    let onSelectForInference: (String) -> Void
+    let onExportCheckpoint: (String, String?, Bool) -> Void
+    let onReveal: (URL) -> Void
+    let onDelete: (String) -> Void
+
+    private var managed: ExperimentalSavedRunSummary? {
+        runs.first { $0.id == managedRunID } ?? runs.first
+    }
+
+    var body: some View {
+        if !runs.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Saved checkpoints and models").font(.subheadline.weight(.semibold))
+                Text("Select a saved run to rename, add notes, use a checkpoint, load saved weights, or delete it.")
+                    .font(.caption).foregroundStyle(.secondary)
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 3) {
+                        ForEach(runs) { item in
+                            Button {
+                                managedRunID = item.id
+                            } label: {
+                                HStack {
+                                    Image(systemName: item.hasModel ? "cube" : "square.stack.3d.up")
+                                    Text(item.title).lineLimit(1)
+                                    Spacer()
+                                    Text(item.status.replacingOccurrences(of: "_", with: " ").capitalized)
+                                        .font(.caption).foregroundStyle(.secondary)
+                                    if managed?.id == item.id { Image(systemName: "checkmark") }
+                                }
+                                .padding(7)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(managed?.id == item.id ? FactoryStyle.accent.opacity(0.12) : Color.clear,
+                                            in: RoundedRectangle(cornerRadius: 6))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("\(identifierPrefix).checkpoint.select.\(item.id)")
+                        }
+                    }
+                }.frame(height: min(140, CGFloat(runs.count) * 34))
+
+                if let item = managed {
+                    ExperimentalSavedRunCard(
+                        item: item,
+                        reviewLocked: reviewLocked,
+                        busy: busy,
+                        identifierPrefix: identifierPrefix,
+                        onSaveMetadata: { name, notes in onSaveMetadata(item.id, name, notes) },
+                        onLoadModel: { onLoadModel(item.id) },
+                        onLoadCheckpoint: { onLoadCheckpoint(item.id) },
+                        onSelectForInference: { onSelectForInference(item.id) },
+                        onExportCheckpoint: { ckptID, best in onExportCheckpoint(item.id, ckptID, best) },
+                        onReveal: { onReveal(item.directory) },
+                        onDelete: { onDelete(item.id) }
+                    ).id(item.id)
+                }
+            }.padding(.vertical, 8)
+            Divider()
+        }
+    }
+}
+
+private struct ExperimentalSavedRunCard: View {
+    let item: ExperimentalSavedRunSummary
+    let reviewLocked: Bool
+    let busy: Bool
+    let identifierPrefix: String
+    let onSaveMetadata: (String, String) -> Void
+    let onLoadModel: () -> Void
+    let onLoadCheckpoint: () -> Void
+    let onSelectForInference: () -> Void
+    let onExportCheckpoint: (String?, Bool) -> Void
+    let onReveal: () -> Void
+    let onDelete: () -> Void
+
+    @State private var name: String
+    @State private var notes: String
+    @State private var selectedCheckpointID: String
+
+    init(item: ExperimentalSavedRunSummary, reviewLocked: Bool, busy: Bool, identifierPrefix: String,
+         onSaveMetadata: @escaping (String, String) -> Void,
+         onLoadModel: @escaping () -> Void,
+         onLoadCheckpoint: @escaping () -> Void,
+         onSelectForInference: @escaping () -> Void,
+         onExportCheckpoint: @escaping (String?, Bool) -> Void,
+         onReveal: @escaping () -> Void,
+         onDelete: @escaping () -> Void) {
+        self.item = item
+        self.reviewLocked = reviewLocked
+        self.busy = busy
+        self.identifierPrefix = identifierPrefix
+        self.onSaveMetadata = onSaveMetadata
+        self.onLoadModel = onLoadModel
+        self.onLoadCheckpoint = onLoadCheckpoint
+        self.onSelectForInference = onSelectForInference
+        self.onExportCheckpoint = onExportCheckpoint
+        self.onReveal = onReveal
+        self.onDelete = onDelete
+        _name = State(initialValue: item.label.isEmpty ? "Run \(item.id.prefix(8))" : item.label)
+        _notes = State(initialValue: item.notes)
+        _selectedCheckpointID = State(initialValue: item.checkpointRevisions.first?.revisionID ?? "")
+    }
+
+    private var metadataChanged: Bool {
+        let initialName = item.label.isEmpty ? "Run \(item.id.prefix(8))" : item.label
+        return name != initialName || notes != item.notes
+    }
+
+    private var selectedCheckpoint: ExperimentalCheckpointRevision? {
+        item.checkpointRevisions.first { ($0.revisionID ?? "") == selectedCheckpointID }
+            ?? item.checkpointRevisions.first
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Saved run").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                Text(item.title).font(.callout.weight(.semibold)).textSelection(.enabled)
+                Text("\(item.status.replacingOccurrences(of: "_", with: " ").capitalized) · \(item.epochsCompleted.formatted()) completed epochs · \(item.updatesCompleted.formatted()) updates")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
+            Text(item.settingsSummary).font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 12) {
+                    Text("Name").font(.caption).foregroundStyle(.secondary).frame(width: 40, alignment: .leading)
+                    TextField("Model / checkpoint name", text: $name)
+                        .textFieldStyle(.roundedBorder)
+                        .accessibilityIdentifier("\(identifierPrefix).version.name.\(item.id)")
+                    Button("Save name & notes") {
+                        onSaveMetadata(name, notes)
+                    }
+                    .disabled(reviewLocked || !metadataChanged || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityIdentifier("\(identifierPrefix).version.saveMetadata.\(item.id)")
+                }
+                HStack(alignment: .top, spacing: 12) {
+                    Text("Notes").font(.caption).foregroundStyle(.secondary).frame(width: 40, alignment: .leading).padding(.top, 5)
+                    TextField("Settings, observations, or what to try next", text: $notes, axis: .vertical)
+                        .lineLimit(1...4).textFieldStyle(.roundedBorder)
+                        .accessibilityIdentifier("\(identifierPrefix).version.notes.\(item.id)")
+                }
+            }
+            .onChange(of: item.label) { name = item.label.isEmpty ? "Run \(item.id.prefix(8))" : item.label }
+            .onChange(of: item.notes) { notes = item.notes }
+            .disabled(reviewLocked)
+
+            if let metric = item.history.last(where: { $0.loss != nil || $0.validationLoss != nil }) {
+                HStack(spacing: 14) {
+                    Text("Epoch \(metric.epoch)")
+                    if let loss = metric.loss { Text("Training loss \(ModelVersionPresentation.number(loss))") }
+                    if item.showValidation, let val = metric.validationLoss {
+                        Text("Validation loss \(ModelVersionPresentation.number(val))")
+                    }
+                }.font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                if let norm = metric.meanGradientNorm {
+                    Text("Mean global norm \(ModelVersionPresentation.number(norm))\(metric.peakGradientNorm.map { " · peak " + ModelVersionPresentation.number($0) } ?? "")")
+                        .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                }
+                if let clipped = metric.clippedUpdates {
+                    Text("Epoch \(metric.epoch): \(clipped)\(metric.optimizerUpdates.map { " of " + $0.formatted() } ?? "") updates clipped\(metric.gradientClipThreshold.map { " · applied cap " + ModelVersionPresentation.number($0) } ?? "")")
+                        .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                }
+            }
+
+            if let lineage = item.lineage {
+                Text("Continued \(lineage.source == .model ? "exported model" : "checkpoint") from run \(lineage.parentRunID.prefix(8))")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 9) {
+                if item.hasModel || item.hasCheckpoint {
+                    Button("Use for inference", action: onSelectForInference)
+                        .accessibilityIdentifier("\(identifierPrefix).version.selectInference.\(item.id)")
+                }
+                if item.hasModel {
+                    Button("Load exported model", action: onLoadModel).disabled(busy)
+                        .accessibilityIdentifier("\(identifierPrefix).version.continueModel.\(item.id)")
+                }
+                if item.hasCheckpoint {
+                    Button("Load checkpoint", action: onLoadCheckpoint).disabled(busy)
+                        .accessibilityIdentifier("\(identifierPrefix).version.continueCheckpoint.\(item.id)")
+                }
+                Spacer(minLength: 0)
+                Button("Show folder", action: onReveal)
+                    .accessibilityIdentifier("\(identifierPrefix).version.reveal.\(item.id)")
+                Button("Delete run…", role: .destructive, action: onDelete).disabled(busy)
+                    .accessibilityIdentifier("\(identifierPrefix).version.delete.\(item.id)")
+            }.controlSize(.small)
+
+            if !item.checkpointRevisions.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    if item.checkpointRevisions.count > 1 {
+                        Picker("Checkpoint revision", selection: $selectedCheckpointID) {
+                            ForEach(item.checkpointRevisions) { rev in
+                                Text("Epoch \(rev.totalEpochsCompleted) · Update \(rev.totalUpdatesCompleted) · \(rev.status.replacingOccurrences(of: "_", with: " "))")
+                                    .tag(rev.revisionID ?? "")
+                            }
+                        }
+                        .font(.caption)
+                        .accessibilityIdentifier("\(identifierPrefix).version.checkpointPicker.\(item.id)")
+                    }
+                    HStack(spacing: 9) {
+                        Button("Use checkpoint as model", systemImage: "checkmark.circle") {
+                            onExportCheckpoint(selectedCheckpoint?.revisionID, false)
+                        }
+                        .disabled(busy || (selectedCheckpoint?.totalUpdatesCompleted ?? 0) <= 0)
+                        .help("Exports this saved checkpoint as a standalone model, preserving the original run.")
+                        .accessibilityIdentifier("\(identifierPrefix).version.useCheckpoint.\(item.id)")
+
+                        if item.showValidation, selectedCheckpoint?.hasBestWeights == true {
+                            Button("Use best validation weights") {
+                                onExportCheckpoint(selectedCheckpoint?.revisionID, true)
+                            }
+                            .disabled(busy)
+                            .accessibilityIdentifier("\(identifierPrefix).version.useBestCheckpoint.\(item.id)")
+                        }
+                    }.controlSize(.small)
+                }
+            }
+
+            if !item.history.isEmpty {
+                DisclosureGroup("Epoch history") {
+                    Grid(alignment: .leading, horizontalSpacing: 20, verticalSpacing: 5) {
+                        GridRow {
+                            Text("Epoch")
+                            Text("Training loss")
+                            if item.showValidation { Text("Validation loss") }
+                            Text("Learning rate")
+                        }.foregroundStyle(.secondary)
+                        ForEach(Array(item.history.enumerated()), id: \.offset) { _, metric in
+                            GridRow {
+                                Text(metric.epoch.formatted())
+                                Text(metric.loss.map(ModelVersionPresentation.number) ?? "—")
+                                if item.showValidation {
+                                    Text(metric.validationLoss.map(ModelVersionPresentation.number) ?? "—")
+                                }
+                                Text(metric.learningRate.map(ModelVersionPresentation.number) ?? "—")
+                            }
+                        }
+                    }
+                    .font(.caption).monospacedDigit()
+                    .padding(.top, 7)
+                }.font(.caption)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 9))
+        .accessibilityIdentifier("\(identifierPrefix).version.\(item.id)")
+    }
+}
+
+struct ExperimentalRunDeletionControl: View {
+    let runCount: Int
+    let nounSingular: String
+    let nounPlural: String
+    let busy: Bool
+    let identifierPrefix: String
+    let onDeleteAll: () -> Void
+
+    var body: some View {
+        if runCount > 0 {
+            HStack {
+                Text("\(runCount.formatted()) saved \(runCount == 1 ? nounSingular : nounPlural) in this source folder")
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("Delete all runs…", role: .destructive, action: onDeleteAll)
+                    .disabled(busy)
+                    .accessibilityIdentifier("\(identifierPrefix).deleteAllRuns")
+            }.controlSize(.small)
+        }
+    }
+}
+
+struct ExperimentalWeightSourcePicker: View {
+    let hasModel: Bool
+    let checkpoints: [ExperimentalCheckpointRevision]
+    @Binding var weightSource: TrainingWeightSource?
+    @Binding var checkpointID: String?
+    let identifierPrefix: String
+
+    private var availableSources: [TrainingWeightSource] {
+        (hasModel ? [.model] : []) + (checkpoints.isEmpty ? [] : [.checkpoint])
+    }
+
+    private var effectiveSource: TrainingWeightSource? {
+        if let weightSource, availableSources.contains(weightSource) { return weightSource }
+        return availableSources.first
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if availableSources.count > 1 {
+                Picker("Weights", selection: Binding(
+                    get: { effectiveSource ?? .model },
+                    set: { weightSource = $0 }
+                )) {
+                    Text("Exported model").tag(TrainingWeightSource.model)
+                    Text("Saved checkpoint").tag(TrainingWeightSource.checkpoint)
+                }
+                .accessibilityIdentifier("\(identifierPrefix).weightSource")
+            } else if effectiveSource == .checkpoint {
+                Text("Using saved checkpoint (this run was stopped before final export).")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
+            if effectiveSource == .checkpoint && checkpoints.count > 1 {
+                Picker("Checkpoint", selection: Binding(
+                    get: { checkpointID ?? checkpoints.first?.revisionID ?? "" },
+                    set: { checkpointID = $0.isEmpty ? nil : $0 }
+                )) {
+                    ForEach(checkpoints) { rev in
+                        Text("Epoch \(rev.totalEpochsCompleted) · Update \(rev.totalUpdatesCompleted) · \(rev.status.replacingOccurrences(of: "_", with: " "))")
+                            .tag(rev.revisionID ?? "")
+                    }
+                }
+                .font(.caption)
+                .accessibilityIdentifier("\(identifierPrefix).checkpointRevision")
+            }
+        }
     }
 }

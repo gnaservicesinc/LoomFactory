@@ -12,12 +12,16 @@ struct MissingMapsWorkspace: View {
     @State private var normalURL: URL?
     @State private var roughnessURL: URL?
     @State private var depthURL: URL?
+    @State private var managedRunID = ""
 
-    private var runs: [MissingMapsRun] {
-        model.missingMapsRuns.filter { $0.datasetID == model.missingMapsCategory }
+    private var versions: [MissingMapsVersion] {
+        model.scopedMissingMapsVersions
     }
-    private var current: MissingMapsRun? {
-        runs.first { $0.id == model.missingMapsRunID } ?? runs.first
+    private var usableVersions: [MissingMapsVersion] {
+        versions.filter(\.canReplace)
+    }
+    private var current: MissingMapsVersion? {
+        usableVersions.first { $0.id == model.missingMapsRunID } ?? usableVersions.first
     }
     private var suppliedCount: Int {
         [diffuseURL, normalURL, roughnessURL, depthURL].compactMap { $0 }.count
@@ -26,10 +30,54 @@ struct MissingMapsWorkspace: View {
         snapshot.datasets.first(where: { $0.id == model.missingMapsCategory })?.name ?? "All categories"
     }
 
+    private var continuableTitles: [(id: String, title: String)] {
+        model.continuableMissingMapsVersions.map { version in
+            let clean = version.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            let base = clean.isEmpty ? "Run \(version.id.prefix(8))" : clean
+            return (version.id, "\(base) · \(version.totalUpdatesCompleted.formatted()) updates · \(version.createdAt.formatted(date: .abbreviated, time: .shortened))")
+        }
+    }
+
+    private var savedRunSummaries: [ExperimentalSavedRunSummary] {
+        versions.map { version in
+            let s = version.settings
+            let summary = "\(s.optimizer.displayName) · \(s.mode.displayName) · LR \(ModelVersionPresentation.number(s.learningRate)) · batch \(s.batchSize) × \(s.gradientAccumulationSteps) · \(s.imageSize) px · \(s.width) channels"
+            return ExperimentalSavedRunSummary(
+                id: version.id,
+                directory: version.directory,
+                label: version.label,
+                notes: version.notes,
+                status: version.status,
+                createdAt: version.createdAt,
+                epochsCompleted: version.totalEpochsCompleted,
+                updatesCompleted: version.totalUpdatesCompleted,
+                settingsSummary: summary,
+                hasModel: version.run != nil,
+                hasCheckpoint: version.checkpoint != nil,
+                checkpointRevisions: version.checkpointVersions,
+                history: version.history,
+                lineage: version.lineage,
+                showValidation: true
+            )
+        }
+    }
+
+    private var effectiveWeightSource: TrainingWeightSource? {
+        guard let current else { return nil }
+        let available: [TrainingWeightSource] = (current.run == nil ? [] : [.model]) + (current.checkpointVersions.isEmpty ? [] : [.checkpoint])
+        if let chosen = model.missingMapsWeightSource, available.contains(chosen) { return chosen }
+        return available.first
+    }
+
+    private var startButtonTitle: String {
+        if model.continuingMissingMaps { return "Continue Replacer Training" }
+        return versions.isEmpty ? "Train Replacer" : "Train Replacement Model"
+    }
+
     var body: some View {
         let plan = model.missingMapsPlan(for: model.missingMapsCategory)
-        let issue = optionsIssue(plan: plan)
-        let canTrain = !model.busy && !model.missingMapsCategoryIsClosed && issue == nil && plan.trainingCount > 0
+        let configured = model.effectiveMissingMapsSettings
+        let issue = model.missingMapsOptionsIssue(plan: plan)
 
         HStack(alignment: .top, spacing: FactoryStyle.spacing) {
             ScrollView {
@@ -48,9 +96,69 @@ struct MissingMapsWorkspace: View {
                             .font(.callout).foregroundStyle(.orange)
                     }
 
+                    ExperimentalSavedRunsSection(
+                        runs: savedRunSummaries,
+                        managedRunID: $managedRunID,
+                        reviewLocked: model.reviewLocked,
+                        busy: model.busy,
+                        identifierPrefix: "missingMaps",
+                        onSaveMetadata: { runID, name, notes in
+                            if let target = versions.first(where: { $0.id == runID }) {
+                                model.updateMissingMapsVersionMetadata(target, name: name, notes: notes)
+                            }
+                        },
+                        onLoadModel: { runID in
+                            if let target = versions.first(where: { $0.id == runID }) {
+                                model.continueMissingMapsVersion(target, source: .exportedModel)
+                            }
+                        },
+                        onLoadCheckpoint: { runID in
+                            if let target = versions.first(where: { $0.id == runID }) {
+                                model.continueMissingMapsVersion(target, source: .checkpoint)
+                            }
+                        },
+                        onSelectForInference: { runID in
+                            if let target = versions.first(where: { $0.id == runID }) {
+                                model.missingMapsRunID = target.id
+                                model.missingMapsWeightSource = target.run != nil ? .model : .checkpoint
+                            }
+                        },
+                        onExportCheckpoint: { runID, checkpointID, preferBest in
+                            if let target = versions.first(where: { $0.id == runID }) {
+                                model.useMissingMapsCheckpointAsModel(
+                                    target, checkpointID: checkpointID, preferBestValidation: preferBest
+                                )
+                            }
+                        },
+                        onReveal: { model.reveal($0) },
+                        onDelete: { runID in
+                            if let target = versions.first(where: { $0.id == runID }) {
+                                model.confirmDeleteMissingMapsRun(target)
+                            }
+                        }
+                    )
+
                     readinessCard(plan: plan)
 
                     TrainingFormSection(title: "Model", symbol: "cube", disabled: model.busy) {
+                        ExperimentalStartAndLabelControls(
+                            startMode: Binding(
+                                get: { model.missingMapsStartMode },
+                                set: { model.setMissingMapsStartMode($0) }
+                            ),
+                            selectedVersionID: Binding(
+                                get: { model.selectedMissingMapsContinueVersion?.id ?? "" },
+                                set: { model.selectedMissingMapsContinueID = $0 }
+                            ),
+                            runLabel: $model.missingMapsRunLabel,
+                            continuableVersions: continuableTitles,
+                            emptyChoiceText: "No saved replacer weights in this category",
+                            namePrompt: "Name this run, e.g. Bricks 4-map · 50 epochs",
+                            freshHelp: "Starts new weights and keeps every previous replacer run for this scope.",
+                            identifierPrefix: "missingMaps",
+                            onRestoreSettings: { model.restoreSelectedMissingMapsSettings() }
+                        )
+
                         Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 11) {
                             TrainingGridRow(title: "Training pattern", detail: "Chooses which combinations of missing maps are sampled at each training step.") {
                                 Picker("Training pattern", selection: $model.missingMapsSettings.mode) {
@@ -60,10 +168,15 @@ struct MissingMapsWorkspace: View {
                                 }.labelsHidden().accessibilityIdentifier("missingMaps.mode")
                             }
                         }
-                        CompactModelArchitectureControls(width: $model.missingMapsSettings.width,
+                        CompactModelArchitectureControls(
+                            width: Binding(
+                                get: { configured.width },
+                                set: { model.missingMapsSettings.width = $0 }
+                            ),
                             identifierPrefix: "missingMaps",
+                            locked: model.continuingMissingMaps,
                             parameterCountForWidth: { w in
-                                var copy = model.missingMapsSettings; copy.width = w
+                                var copy = configured; copy.width = w
                                 return copy.parameterCount()
                             })
                     }
@@ -86,7 +199,8 @@ struct MissingMapsWorkspace: View {
                             useEMA: $model.missingMapsSettings.useEMA,
                             emaDecay: $model.missingMapsSettings.emaDecay,
                             exportEMAWeights: $model.missingMapsSettings.exportEMAWeights,
-                            identifierPrefix: "missingMaps")
+                            identifierPrefix: "missingMaps",
+                            batchItemPlural: "4-map sets")
                     }
 
                     TrainingFormSection(title: "Run", symbol: "play.circle", disabled: model.busy) {
@@ -98,7 +212,13 @@ struct MissingMapsWorkspace: View {
                             epochs: $model.missingMapsSettings.epochs,
                             device: $model.missingMapsSettings.device,
                             seed: $model.missingMapsSettings.seed,
-                            identifierPrefix: "missingMaps")
+                            identifierPrefix: "missingMaps",
+                            seedDetail: "-1 chooses a new system seed on every start or resume, with a fresh optimizer and image order. Set a fixed seed to resume compatible checkpoint optimizer state.",
+                            onPrepareSources: { model.prepareMissingMapsSources() },
+                            prepareSourcesDisabled: model.missingMapsCategory.isEmpty || model.missingMapsCategoryIsClosed || model.busy || issue != nil,
+                            prepareSourcesDetail: model.missingMapsCategory.isEmpty
+                                ? "Choose a specific category above to check and download missing Poly Haven diffuse, normal, roughness and displacement maps."
+                                : "Check and download missing Poly Haven diffuse, normal, roughness and displacement maps for this category, then refresh counts.")
                     }
 
                     TrainingFormSection(title: "Crops and image order", symbol: "crop.rotate", disabled: model.busy) {
@@ -134,10 +254,10 @@ struct MissingMapsWorkspace: View {
                     }
 
                     NextRunSummaryCard(
-                        optimizer: model.missingMapsSettings.optimizer,
-                        batchSize: model.missingMapsSettings.batchSize,
-                        accumulation: model.missingMapsSettings.gradientAccumulationSteps,
-                        epochs: model.missingMapsSettings.epochs,
+                        optimizer: configured.optimizer,
+                        batchSize: configured.batchSize,
+                        accumulation: configured.gradientAccumulationSteps,
+                        epochs: configured.epochs,
                         trainingCount: plan.trainingCount,
                         trainingMaterials: plan.trainingMaterialCount,
                         validationCount: plan.validationCount,
@@ -148,13 +268,15 @@ struct MissingMapsWorkspace: View {
                         validationSampleVisits: plan.validationSampleVisits,
                         totalBatches: plan.totalBatches,
                         totalOptimizerUpdates: plan.totalOptimizerUpdates,
-                        validationFraction: model.missingMapsSettings.validationFraction,
-                        shuffleEachEpoch: model.missingMapsSettings.shuffleEachEpoch,
-                        flipCrops: model.missingMapsSettings.flipCrops,
-                        augmentationRefresh: model.missingMapsSettings.augmentationRefresh,
+                        validationFraction: configured.validationFraction,
+                        shuffleEachEpoch: configured.shuffleEachEpoch,
+                        flipCrops: configured.flipCrops,
+                        augmentationRefresh: configured.augmentationRefresh,
                         itemSingular: "aligned set",
                         itemPlural: "aligned sets",
-                        identifierPrefix: "missingMaps")
+                        identifierPrefix: "missingMaps",
+                        batchItemSingular: "4-map set",
+                        batchItemPlural: "4-map sets")
 
                     if let issue {
                         Label(issue, systemImage: "exclamationmark.triangle")
@@ -163,30 +285,51 @@ struct MissingMapsWorkspace: View {
                             .accessibilityIdentifier("missingMaps.optionsIssue")
                     }
 
-                    FactoryActionButton(title: "Train Replacer", symbol: "play.fill", prominent: true) {
+                    FactoryActionButton(title: startButtonTitle, symbol: "play.fill", prominent: true) {
                         model.trainMissingMaps()
                     }
-                    .disabled(!canTrain)
+                    .disabled(!model.canTrainMissingMaps(plan: plan))
                     .accessibilityIdentifier("missingMaps.train")
+
+                    ExperimentalRunDeletionControl(
+                        runCount: model.missingMapsRunCount,
+                        nounSingular: "missing-maps run",
+                        nounPlural: "missing-maps runs",
+                        busy: model.busy,
+                        identifierPrefix: "missingMaps",
+                        onDeleteAll: { model.confirmDeleteAllMissingMapsRuns() }
+                    )
                 }.frame(maxWidth: .infinity)
             }
 
             ScrollView {
                 VStack(alignment: .leading, spacing: FactoryStyle.spacing) {
-                    if model.primaryBusy || model.trainingProgress != nil || !model.events.isEmpty {
+                    if model.primaryBusy || model.trainingProgress != nil || !model.events.isEmpty
+                        || model.checkpointStatus != nil || model.lastCheckpointDirectory != nil {
                         RunPanel(model: model)
                     }
 
                     FactoryPanel("Replace missing maps", subtitle: "Supply any 1–3 aligned maps at native resolution to generate the missing ones.") {
-                        if let run = current {
-                            Picker("Model", selection: Binding(get: { run.id }, set: { model.missingMapsRunID = $0 })) {
-                                ForEach(runs) { choice in
-                                    Text("\(choice.category) · \(choice.settings.mode.displayName) · \(choice.id.prefix(6))").tag(choice.id)
+                        if let version = current, let source = effectiveWeightSource {
+                            Picker("Model", selection: Binding(get: { version.id }, set: { model.missingMapsRunID = $0 })) {
+                                ForEach(usableVersions) { choice in
+                                    let clean = choice.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    let name = clean.isEmpty ? choice.category : clean
+                                    Text("\(name) · \(choice.settings.mode.displayName) · \(choice.id.prefix(6))").tag(choice.id)
                                 }
                             }
-                            let seedText = run.requestedSeed == -1 ? "\(run.settings.seed) (from −1)" : String(run.settings.seed)
-                            Text("\(run.materialCount) materials · \(run.settings.imageSize.formatted()) px · width \(run.settings.width) · seed \(seedText)")
+                            let seedText = version.requestedSeed == -1 ? "\(version.settings.seed) (from −1)" : String(version.settings.seed)
+                            Text("\(version.materialCount) materials · \(version.settings.imageSize.formatted()) px · width \(version.settings.width) · seed \(seedText)")
                                 .font(.caption).textSelection(.enabled)
+
+                            ExperimentalWeightSourcePicker(
+                                hasModel: version.run != nil,
+                                checkpoints: version.checkpointVersions,
+                                weightSource: $model.missingMapsWeightSource,
+                                checkpointID: $model.missingMapsCheckpointID,
+                                identifierPrefix: "missingMaps"
+                            )
+
                             Divider()
                             slotRow(title: "Diffuse", url: $diffuseURL)
                             slotRow(title: "Normal (OpenGL)", url: $normalURL)
@@ -195,14 +338,27 @@ struct MissingMapsWorkspace: View {
                             Text("All supplied maps must have identical dimensions (at least 32 px, up to 16K, and multiples of 8). Leave at least one slot empty.")
                                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                             FactoryActionButton(title: "Generate Missing Maps", symbol: "wand.and.stars", prominent: true) {
-                                model.replaceMissingMaps(run: run, diffuse: diffuseURL, normal: normalURL,
-                                                         roughness: roughnessURL, depth: depthURL)
+                                model.replaceMissingMaps(
+                                    version: version, source: source,
+                                    checkpointID: model.missingMapsCheckpointID,
+                                    diffuse: diffuseURL, normal: normalURL,
+                                    roughness: roughnessURL, depth: depthURL
+                                )
                             }
                             .disabled(suppliedCount < 1 || suppliedCount >= 4)
                             .accessibilityIdentifier("missingMaps.generate")
 
+                            if model.isTesting {
+                                HStack(spacing: 8) {
+                                    ProgressView().controlSize(.small)
+                                    Text(model.testStatus).font(.caption).foregroundStyle(.secondary)
+                                    Spacer()
+                                    Button("Stop") { model.cancelTest() }
+                                }
+                            }
+
                             if let result = model.missingMapsResult,
-                               result.outputDirectory.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent == run.id {
+                               result.outputDirectory.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent == version.id {
                                 Divider()
                                 Text("Generated \(result.generatedFiles.count) map(s) · \(result.width) × \(result.height)")
                                     .font(.callout.weight(.medium))
@@ -220,13 +376,13 @@ struct MissingMapsWorkspace: View {
                                 Button("Show Output Folder in Finder") { model.reveal(result.outputDirectory) }
                             }
                             Button("Show Model Files") {
-                                model.reveal(snapshot.sourceURL.appendingPathComponent(".loom-factory/missing-map-replacers/" + run.id))
+                                model.reveal(version.directory)
                             }
                         } else {
                             ContentUnavailableView("No saved replacer model", systemImage: "square.stack.3d.down.right",
-                                description: Text("Choose a category (or All categories) with aligned 4-map materials and train its model."))
+                                description: Text("Choose a category (or All categories) with aligned 4-map materials and train its model, or save a checkpoint."))
                         }
-                    }.disabled(model.busy)
+                    }.disabled(model.testControlsLocked)
                 }
             }.frame(width: 410)
         }
@@ -264,13 +420,6 @@ struct MissingMapsWorkspace: View {
         .background(FactoryStyle.accent.opacity(0.06), in: RoundedRectangle(cornerRadius: 9))
     }
 
-    private func optionsIssue(plan: MissingMapsPlan) -> String? {
-        if let issue = model.missingMapsSettings.validationIssue { return issue }
-        if model.missingMapsSettings.earlyStoppingPatience > 0, plan.validationCount == 0 {
-            return "Early stopping needs held-out sets from another material folder. Disable early stopping or add another aligned material folder."
-        }
-        return nil
-    }
 
     @ViewBuilder
     private func slotRow(title: String, url: Binding<URL?>) -> some View {
