@@ -186,6 +186,7 @@ final class FactoryModel {
     var testControlsLocked: Bool { isTesting || (primaryBusy && !isTraining) }
     var reviewLocked: Bool { isSavingReview || (primaryBusy && !isTraining) }
     private(set) var testStatus = ""
+    private(set) var isStoppingTest = false
     private(set) var testProgress: Double?
     private(set) var activityTitle = ""
     private(set) var progress: Double?
@@ -1073,19 +1074,21 @@ final class FactoryModel {
         testSerial &+= 1
         let serial = testSerial
         let buffer = FactoryProgressBuffer()
+        isStoppingTest = false
         testStatus = isTraining && usesTrainingWorker ? "Waiting for the next training update…" : title
         testProgress = nil
         errorMessage = nil
         testOperation = Task { [self] in
             defer {
                 testOperation = nil
+                isStoppingTest = false
                 selectCompletedMapRunIfAvailable()
             }
             do {
                 try Task.checkCancellation()
                 try await action(project) { [weak self] event in
                     buffer.append(event) { [weak self] batch, measurements in
-                        guard let self, self.testSerial == serial, self.isTesting else { return }
+                        guard let self, self.testSerial == serial, self.isTesting, !self.isStoppingTest else { return }
                         self.testStatus = batch.last?.message ?? title
                         self.testProgress = measurements?.progress
                     }
@@ -1098,7 +1101,12 @@ final class FactoryModel {
         }
     }
 
-    func cancelTest() { testOperation?.cancel() }
+    func cancelTest() {
+        guard let testOperation else { return }
+        isStoppingTest = true
+        testStatus = "Stopping…"
+        testOperation.cancel()
+    }
 
     func compareModels() {
         guard canCompareModels, let first = firstComparisonVersion?.artifact, let second = secondComparisonVersion?.artifact,

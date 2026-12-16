@@ -43,7 +43,9 @@ struct ModelTestView: View {
                         ProgressView(value: model.testProgress).frame(width: 170)
                         Text(model.testStatus).font(.callout).foregroundStyle(.secondary)
                             .lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
-                        Button("Stop Test") { model.cancelTest() }.accessibilityIdentifier("modelTest.stop")
+                        Button("Stop Test") { model.cancelTest() }
+                            .disabled(model.isStoppingTest)
+                            .accessibilityIdentifier("modelTest.stop")
                     }
                 }
                 if let issue = model.modelTestIssue {

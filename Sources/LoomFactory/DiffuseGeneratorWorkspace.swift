@@ -291,6 +291,7 @@ struct DiffuseGeneratorWorkspace: View {
                                     Text("\(name) · \(choice.totalUpdatesCompleted) updates · \(choice.id.prefix(6))").tag(choice.id)
                                 }
                             }
+                            .disabled(model.testControlsLocked)
                             let seedText = version.requestedSeed == -1 ? "\(version.settings.seed) (from −1)" : String(version.settings.seed)
                             Text("\(version.materialCount) materials · \(version.settings.imageSize.formatted()) px · width \(version.settings.width) · seed \(seedText)")
                                 .font(.caption).textSelection(.enabled)
@@ -302,12 +303,14 @@ struct DiffuseGeneratorWorkspace: View {
                                 checkpointID: $model.generatorCheckpointID,
                                 identifierPrefix: "diffuse"
                             )
+                            .disabled(model.testControlsLocked)
 
                             Grid(alignment: .leading) {
                                 GridRow { Text("Size"); choices("Map size", [1024, 2048], $size) }
                                 GridRow { Text("Steps"); number("Steps", $steps) }
                                 GridRow { Text("Draw seed"); number("Draw seed", $seed) }
                             }
+                            .disabled(model.testControlsLocked)
                             Text("Choose 2–128 steps. Leave Draw seed at −1 to sample a different map each time.")
                                 .font(.caption).foregroundStyle(.secondary)
                             FactoryActionButton(title: "Generate Diffuse", symbol: "dice", prominent: true) {
@@ -316,7 +319,7 @@ struct DiffuseGeneratorWorkspace: View {
                                     checkpointID: model.generatorCheckpointID,
                                     seed: seed, size: size, steps: steps
                                 )
-                            }.disabled(seed < -1 || !(2...128).contains(steps)).accessibilityIdentifier("diffuse.generate")
+                            }.disabled(model.testControlsLocked || seed < -1 || !(2...128).contains(steps)).accessibilityIdentifier("diffuse.generate")
 
                             if model.isTesting {
                                 HStack(spacing: 8) {
@@ -324,6 +327,8 @@ struct DiffuseGeneratorWorkspace: View {
                                     Text(model.testStatus).font(.caption).foregroundStyle(.secondary)
                                     Spacer()
                                     Button("Stop") { model.cancelTest() }
+                                        .disabled(model.isStoppingTest)
+                                        .accessibilityIdentifier("diffuse.stop")
                                 }
                             }
 
@@ -343,7 +348,7 @@ struct DiffuseGeneratorWorkspace: View {
                             ContentUnavailableView("No saved generator", systemImage: "square.grid.3x3",
                                 description: Text("Choose a category and train its first model, or save a checkpoint."))
                         }
-                    }.disabled(model.testControlsLocked)
+                    }
                 }
             }.frame(width: 385)
         }

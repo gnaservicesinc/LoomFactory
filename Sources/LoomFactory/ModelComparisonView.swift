@@ -184,6 +184,7 @@ struct ModelComparisonView: View {
                             ProgressView().controlSize(.small)
                             Text(model.testStatus).font(.caption).foregroundStyle(.secondary)
                             Button("Stop Comparison") { model.cancelTest() }
+                                .disabled(model.isStoppingTest)
                         }
                     }
                     if let issue = model.comparisonIssue {

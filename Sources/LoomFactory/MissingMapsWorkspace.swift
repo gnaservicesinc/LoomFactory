@@ -318,6 +318,7 @@ struct MissingMapsWorkspace: View {
                                     Text("\(name) · \(choice.settings.mode.displayName) · \(choice.id.prefix(6))").tag(choice.id)
                                 }
                             }
+                            .disabled(model.testControlsLocked)
                             let seedText = version.requestedSeed == -1 ? "\(version.settings.seed) (from −1)" : String(version.settings.seed)
                             Text("\(version.materialCount) materials · \(version.settings.imageSize.formatted()) px · width \(version.settings.width) · seed \(seedText)")
                                 .font(.caption).textSelection(.enabled)
@@ -329,12 +330,16 @@ struct MissingMapsWorkspace: View {
                                 checkpointID: $model.missingMapsCheckpointID,
                                 identifierPrefix: "missingMaps"
                             )
+                            .disabled(model.testControlsLocked)
 
                             Divider()
-                            slotRow(title: "Diffuse", url: $diffuseURL)
-                            slotRow(title: "Normal (OpenGL)", url: $normalURL)
-                            slotRow(title: "Roughness", url: $roughnessURL)
-                            slotRow(title: "Height / Depth", url: $depthURL)
+                            Group {
+                                slotRow(title: "Diffuse", url: $diffuseURL)
+                                slotRow(title: "Normal (OpenGL)", url: $normalURL)
+                                slotRow(title: "Roughness", url: $roughnessURL)
+                                slotRow(title: "Height / Depth", url: $depthURL)
+                            }
+                            .disabled(model.testControlsLocked)
                             Text("All supplied maps must have identical dimensions (at least 32 px, up to 16K, and multiples of 8). Leave at least one slot empty.")
                                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                             FactoryActionButton(title: "Generate Missing Maps", symbol: "wand.and.stars", prominent: true) {
@@ -345,7 +350,7 @@ struct MissingMapsWorkspace: View {
                                     roughness: roughnessURL, depth: depthURL
                                 )
                             }
-                            .disabled(suppliedCount < 1 || suppliedCount >= 4)
+                            .disabled(model.testControlsLocked || suppliedCount < 1 || suppliedCount >= 4)
                             .accessibilityIdentifier("missingMaps.generate")
 
                             if model.isTesting {
@@ -354,6 +359,8 @@ struct MissingMapsWorkspace: View {
                                     Text(model.testStatus).font(.caption).foregroundStyle(.secondary)
                                     Spacer()
                                     Button("Stop") { model.cancelTest() }
+                                        .disabled(model.isStoppingTest)
+                                        .accessibilityIdentifier("missingMaps.stop")
                                 }
                             }
 
@@ -382,7 +389,7 @@ struct MissingMapsWorkspace: View {
                             ContentUnavailableView("No saved replacer model", systemImage: "square.stack.3d.down.right",
                                 description: Text("Choose a category (or All categories) with aligned 4-map materials and train its model, or save a checkpoint."))
                         }
-                    }.disabled(model.testControlsLocked)
+                    }
                 }
             }.frame(width: 410)
         }

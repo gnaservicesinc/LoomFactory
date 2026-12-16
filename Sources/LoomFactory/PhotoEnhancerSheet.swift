@@ -79,6 +79,7 @@ struct PhotoEnhancerSheet: View {
                     Text(model.testStatus).lineLimit(2)
                     Spacer()
                     Button("Stop Test") { model.cancelTest() }
+                        .disabled(model.isStoppingTest)
                 }
             }
             if model.primaryBusy {

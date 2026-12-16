@@ -232,6 +232,85 @@ struct LoomRoomTests {
     }
 
     @Test @MainActor
+    func diffuseAndMissingMapsStopButtonsStayEnabledAndCancelDuringGeneration() async throws {
+        let fixture = try Fixture(grouped: true, classifier: true, quadruple: true)
+        defer { fixture.remove() }
+        let model = FactoryModel(rememberSourceFolder: false)
+        try await load(model, fixture.source)
+
+        model.workspaceSection = .diffuseGenerator
+        model.generatorCategory = try #require(model.snapshot?.datasets.map(\.id).sorted().first)
+        model.generatorSettings.epochs = 1
+        model.generatorSettings.sourceResolutionLevels = 1
+        model.generatorSettings.cropsPerHighResImage = 1
+        model.generatorSettings.width = 16
+        model.generatorSettings.imageSize = 128
+        model.trainGenerator()
+        for _ in 0..<1500 {
+            if !model.busy { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(model.errorMessage == nil)
+        let diffuseRun = try #require(model.generatorRuns.first)
+
+        model.workspaceSection = .missingMaps
+        model.missingMapsSettings.epochs = 1
+        model.missingMapsSettings.sourceResolutionLevels = 1
+        model.missingMapsSettings.cropsPerHighResImage = 1
+        model.missingMapsSettings.width = 16
+        model.missingMapsSettings.imageSize = 128
+        model.trainMissingMaps()
+        for _ in 0..<1500 {
+            if !model.busy { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(model.errorMessage == nil)
+        #expect(!model.missingMapsRuns.isEmpty)
+
+        let snapshot = try #require(model.snapshot)
+        model.workspaceSection = .diffuseGenerator
+        model.generateDiffuse(run: diffuseRun, seed: 42, size: 1024, steps: 100)
+        defer { model.cancelTest() }
+        #expect(model.isTesting)
+        #expect(model.testControlsLocked)
+        #expect(!model.isStoppingTest)
+
+        let app = NSApplication.shared
+        let previousEnhancedUI = app.value(forKey: "accessibilityEnhancedUserInterface") ?? false
+        app.setValue(true, forKey: "accessibilityEnhancedUserInterface")
+        defer { app.setValue(previousEnhancedUI, forKey: "accessibilityEnhancedUserInterface") }
+
+        let diffuseHost = try await host(DiffuseGeneratorWorkspace(model: model, snapshot: snapshot), size: NSSize(width: 1120, height: 1100))
+        defer { diffuseHost.window.close() }
+        let diffuseStop = try #require(findControl(in: diffuseHost.view, identifier: "diffuse.stop"))
+        let diffuseGenerate = try #require(findControl(in: diffuseHost.view, identifier: "diffuse.generate"))
+        #expect(diffuseStop.isEnabled)
+        #expect(!diffuseGenerate.isEnabled)
+
+        let missingHost = try await host(MissingMapsWorkspace(model: model, snapshot: snapshot), size: NSSize(width: 1120, height: 1100))
+        defer { missingHost.window.close() }
+        let missingStop = try #require(findControl(in: missingHost.view, identifier: "missingMaps.stop"))
+        let missingGenerate = try #require(findControl(in: missingHost.view, identifier: "missingMaps.generate"))
+        #expect(missingStop.isEnabled)
+        #expect(!missingGenerate.isEnabled)
+
+        #expect(model.isTesting && !model.isStoppingTest)
+        #expect(diffuseStop.press())
+        #expect(model.isStoppingTest)
+        #expect(model.testStatus == "Stopping…")
+
+        for _ in 0..<1500 {
+            if !model.isTesting { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(!model.isTesting)
+        #expect(!model.isStoppingTest)
+        #expect(!model.testControlsLocked)
+        #expect(model.errorMessage == nil)
+        #expect(model.generatedDiffuse == nil)
+    }
+
+    @Test @MainActor
     func classifierWorkspaceKeepsMaterialTrainingIndependent() async throws {
         let fixture = try Fixture(grouped: true, classifier: true)
         defer { fixture.remove() }
@@ -530,6 +609,104 @@ struct LoomRoomTests {
             try png.write(to: directory.appendingPathComponent(name))
         }
         window.close()
+    }
+
+    private struct HostedControl {
+        let isEnabled: Bool
+        let press: () -> Bool
+    }
+
+    @MainActor private func host<V: View>(_ rootView: V, size: NSSize) async throws -> (window: NSWindow, view: NSHostingView<V>) {
+        _ = NSApplication.shared
+        let view = NSHostingView(rootView: rootView)
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        view.frame = NSRect(origin: .zero, size: size)
+        window.orderFrontRegardless()
+        try await Task.sleep(for: .milliseconds(200))
+        window.layoutIfNeeded()
+        view.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        if let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        return (window, view)
+    }
+
+    @MainActor private func findControl(in root: NSView, identifier: String) -> HostedControl? {
+        if let control = findNSControl(in: root, identifier: identifier) {
+            return HostedControl(isEnabled: control.isEnabled, press: {
+                control.performClick(nil)
+                return true
+            })
+        }
+        var visited = Set<ObjectIdentifier>()
+        if let element = findAccessibilityElement(in: root, identifier: identifier, visited: &visited) {
+            let enabled = accessibilityBool(element, #selector(NSAccessibilityProtocol.isAccessibilityEnabled)) ?? false
+            return HostedControl(isEnabled: enabled, press: {
+                accessibilityBool(element, #selector(NSAccessibilityProtocol.accessibilityPerformPress)) ?? false
+            })
+        }
+        return nil
+    }
+
+    @MainActor private func accessibilityObject(_ node: AnyObject, _ selector: Selector) -> AnyObject? {
+        guard let object = node as? NSObject, object.responds(to: selector) else { return nil }
+        let imp = object.method(for: selector)
+        typealias Getter = @convention(c) (AnyObject, Selector) -> Unmanaged<AnyObject>?
+        return unsafeBitCast(imp, to: Getter.self)(object, selector)?.takeUnretainedValue()
+    }
+
+    @MainActor private func accessibilityBool(_ node: AnyObject, _ selector: Selector) -> Bool? {
+        guard let object = node as? NSObject, object.responds(to: selector) else { return nil }
+        let imp = object.method(for: selector)
+        typealias Getter = @convention(c) (AnyObject, Selector) -> ObjCBool
+        return unsafeBitCast(imp, to: Getter.self)(object, selector).boolValue
+    }
+
+    @MainActor private func findNSControl(in view: NSView, identifier: String) -> NSControl? {
+        if view.accessibilityIdentifier() == identifier {
+            if let control = view as? NSControl { return control }
+            if let nested = firstNSControl(in: view) { return nested }
+        }
+        for subview in view.subviews {
+            if let found = findNSControl(in: subview, identifier: identifier) { return found }
+        }
+        return nil
+    }
+
+    @MainActor private func firstNSControl(in view: NSView) -> NSControl? {
+        if let control = view as? NSControl { return control }
+        for subview in view.subviews {
+            if let found = firstNSControl(in: subview) { return found }
+        }
+        return nil
+    }
+
+    @MainActor private func findAccessibilityElement(in node: AnyObject, identifier: String,
+                                                   visited: inout Set<ObjectIdentifier>) -> AnyObject? {
+        let id = ObjectIdentifier(node)
+        guard visited.insert(id).inserted else { return nil }
+        if let axID = accessibilityObject(node, #selector(NSAccessibilityProtocol.accessibilityIdentifier)) as? String,
+           axID == identifier {
+            return node
+        }
+        var children: [Any] = []
+        if let listed = accessibilityObject(node, #selector(NSAccessibilityProtocol.accessibilityChildren)) as? [Any] {
+            children.append(contentsOf: listed)
+        }
+        if let view = node as? NSView {
+            children.append(contentsOf: view.subviews)
+        }
+        for child in children {
+            let object = child as AnyObject
+            if let found = findAccessibilityElement(in: object, identifier: identifier, visited: &visited) {
+                return found
+            }
+        }
+        return nil
     }
 }
 
