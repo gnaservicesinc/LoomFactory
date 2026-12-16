@@ -159,3 +159,29 @@ block's mean for a given input feature vector. Later nonlinear layers can change
 the final predictions. The conversion records the source hash and run, carries
 no optimizer state, and requires its own quality review. Use the original
 constructor for exact checkpoint replay and keep adapters tied to their base.
+
+## Experimental Flow U-Net v2 material generators
+
+Experimental category generators add Float32 rectified-flow constructors backed
+by `NativeFlowNetwork` (`diffuse-flow-v2`, `diffuse-flow-refiner-v2`,
+`pbr-flow-v2`, and `pbr-flow-refiner-v2`) alongside the legacy
+`diffuse-flow-v1` product (`loom-factory-diffuse-flow-v1`):
+
+- **Single-step native flow (`diffuse-flow-v2`, `pbr-flow-v2`)**: Uses lossless
+  4×4 depth-to-space / space-to-depth (`DCR`) to enter and exit a native 256
+  grid at `1024×1024` (requiring spatial multiples of `64` and base width `W`
+  divisible by `8`).
+- **Cascaded flow (`diffuse-flow-refiner-v2`, `pbr-flow-refiner-v2`)**: Pairs a
+  `4×`-downsampled base generator (`loom-factory-diffuse-cascade-base-v2` /
+  `loom-factory-pbr-cascade-base-v2`) with a `1024×1024` detail refiner
+  conditioned on bilinearly upsampled Stage 1 output concatenated channelwise
+  (`loom-factory-diffuse-cascade-refiner-v2` /
+  `loom-factory-pbr-cascade-refiner-v2`).
+- **Architecture and objective contract**: Every Flow v2 constructor uses
+  32-frequency sinusoidal + SiLU MLP timestep embeddings (`4W`), GroupNorm(8)
+  with AdaGN scale/shift modulation, circular wrap-padded 3×3 convolutions, a
+  4-head bottleneck multi-head self-attention block, `flow-velocity-mse-v2`
+  scalar objective, and Spec v7 Core ML export parity. Single-step and refiner
+  targets are validated strictly per product (`4`-channel diffuse or
+  `8`-channel diffuse + OpenGL normal + roughness + height); map training and
+  checkpoints reject `flow-velocity-mse-v2` and all generator products.

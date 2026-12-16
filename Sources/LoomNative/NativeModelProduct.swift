@@ -4,31 +4,52 @@ import Foundation
 public enum NativeModelProduct: String, Codable, CaseIterable, Sendable {
     case depth, roughness, normal
     case diffuseGenerator = "diffuse-flow-v1"
+    case diffuseFlowV2 = "diffuse-flow-v2"
+    case diffuseCascadeRefinerV2 = "diffuse-flow-refiner-v2"
+    case pbrFlowV2 = "pbr-flow-v2"
+    case pbrCascadeRefinerV2 = "pbr-flow-refiner-v2"
     case missingMapsReplacer = "missing-maps-v1"
     case photoRepair = "photo-repair-v1"
     case photoLighting = "photo-lighting-v1"
     public var isPhoto: Bool { self == .photoRepair || self == .photoLighting }
+    public var isFlowV2Generator: Bool {
+        self == .diffuseFlowV2 || self == .diffuseCascadeRefinerV2
+            || self == .pbrFlowV2 || self == .pbrCascadeRefinerV2
+    }
+    public var isGenerator: Bool { self == .diffuseGenerator || isFlowV2Generator }
+    public var isPBRGenerator: Bool { self == .pbrFlowV2 || self == .pbrCascadeRefinerV2 }
+    public var isCascadeRefiner: Bool { self == .diffuseCascadeRefinerV2 || self == .pbrCascadeRefinerV2 }
+    public var dataChannels: Int { isPBRGenerator ? 8 : 3 }
+    public var conditioningChannels: Int { isCascadeRefiner ? dataChannels : 0 }
     public var channels: Int {
         if self == .missingMapsReplacer { return 8 }
-        return isPhoto || self == .normal || self == .diffuseGenerator ? 3 : 1
+        if isPBRGenerator { return 8 }
+        return isPhoto || self == .normal || isGenerator ? 3 : 1
     }
     public var inputChannels: Int {
         switch self {
-        case .diffuseGenerator: 4
+        case .diffuseGenerator, .diffuseFlowV2: 4
+        case .diffuseCascadeRefinerV2: 7
+        case .pbrFlowV2: 9
+        case .pbrCascadeRefinerV2: 17
         case .missingMapsReplacer: 12
         default: 3
         }
     }
     public var inputName: String {
         switch self {
-        case .diffuseGenerator: "noisy_rgb_time"
+        case .diffuseGenerator, .diffuseFlowV2: "noisy_rgb_time"
+        case .diffuseCascadeRefinerV2: "noisy_cond_rgb_time"
+        case .pbrFlowV2: "noisy_pbr_time"
+        case .pbrCascadeRefinerV2: "noisy_cond_pbr_time"
         case .missingMapsReplacer: "material_maps_and_mask"
         default: "rgb"
         }
     }
     public var outputName: String {
         switch self {
-        case .diffuseGenerator: "velocity"
+        case .diffuseGenerator, .diffuseFlowV2, .diffuseCascadeRefinerV2, .pbrFlowV2, .pbrCascadeRefinerV2:
+            "velocity"
         case .missingMapsReplacer: "completed_maps"
         case .photoRepair, .photoLighting: "enhanced_rgb"
         case .depth, .roughness, .normal: "material_map"
@@ -37,6 +58,10 @@ public enum NativeModelProduct: String, Codable, CaseIterable, Sendable {
     public var title: String {
         switch self {
         case .diffuseGenerator: "Category diffuse generator"
+        case .diffuseFlowV2: "Category diffuse generator (Flow v2)"
+        case .diffuseCascadeRefinerV2: "Category diffuse refiner (Flow v2)"
+        case .pbrFlowV2: "Category PBR generator (Flow v2)"
+        case .pbrCascadeRefinerV2: "Category PBR refiner (Flow v2)"
         case .missingMapsReplacer: "Missing maps replacer"
         case .depth: "Depth"
         case .normal: "Normal"
@@ -46,9 +71,24 @@ public enum NativeModelProduct: String, Codable, CaseIterable, Sendable {
         }
     }
     public var constructors: [String] {
-        if self == .diffuseGenerator { return NativeArchitectureConstructor.all.filter(\.generator).map(\.id) }
-        if self == .missingMapsReplacer { return NativeArchitectureConstructor.all.filter(\.missingMaps).map(\.id) }
-        return NativeArchitectureConstructor.all.filter { $0.photo == isPhoto && !$0.generator && !$0.missingMaps }.map(\.id)
+        switch self {
+        case .diffuseGenerator:
+            [NativeArchitecture.diffuseFlowIdentifier]
+        case .diffuseFlowV2:
+            [NativeArchitecture.diffuseFlowUNetV2Identifier, NativeArchitecture.diffuseCascadeBaseV2Identifier]
+        case .diffuseCascadeRefinerV2:
+            [NativeArchitecture.diffuseCascadeRefinerV2Identifier]
+        case .pbrFlowV2:
+            [NativeArchitecture.pbrFlowUNetV2Identifier, NativeArchitecture.pbrCascadeBaseV2Identifier]
+        case .pbrCascadeRefinerV2:
+            [NativeArchitecture.pbrCascadeRefinerV2Identifier]
+        case .missingMapsReplacer:
+            [NativeArchitecture.missingMapsCompactIdentifier]
+        case .photoRepair, .photoLighting:
+            [NativeArchitecture.photoCompactIdentifier]
+        case .depth, .roughness, .normal:
+            NativeArchitectureConstructor.all.filter { !$0.photo && !$0.generator && !$0.missingMaps }.map(\.id)
+        }
     }
 }
 
@@ -60,6 +100,12 @@ public struct NativeArchitectureConstructor: Sendable {
     public private(set) var missingMaps = false
     public static let all: [Self] = [
         .init(id: NativeArchitecture.diffuseFlowIdentifier, photo: false, generator: true),
+        .init(id: NativeArchitecture.diffuseFlowUNetV2Identifier, photo: false, generator: true),
+        .init(id: NativeArchitecture.diffuseCascadeBaseV2Identifier, photo: false, generator: true),
+        .init(id: NativeArchitecture.diffuseCascadeRefinerV2Identifier, photo: false, generator: true),
+        .init(id: NativeArchitecture.pbrFlowUNetV2Identifier, photo: false, generator: true),
+        .init(id: NativeArchitecture.pbrCascadeBaseV2Identifier, photo: false, generator: true),
+        .init(id: NativeArchitecture.pbrCascadeRefinerV2Identifier, photo: false, generator: true),
         .init(id: NativeArchitecture.missingMapsCompactIdentifier, photo: false, missingMaps: true),
         .init(id: NativeArchitecture.identifier, photo: false),
         .init(id: NativeArchitecture.residualV2Identifier, photo: false),

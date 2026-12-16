@@ -27,6 +27,7 @@ public struct ExperimentalCheckpointRevision: Identifiable, Sendable, Equatable 
     public let bestWeightsSHA256: String?
     public let optimizerPath: String?
     public let optimizerSHA256: String?
+    public let stage: String?
 
     public var totalEpochsCompleted: Int { saturatingAdd(epochsCompleted, priorEpochsCompleted) }
     public var totalUpdatesCompleted: Int { saturatingAdd(updatesCompleted, priorUpdatesCompleted) }
@@ -40,7 +41,8 @@ public struct ExperimentalCheckpointRevision: Identifiable, Sendable, Equatable 
                 weightsPath: String, weightsSHA256: String,
                 emaWeightsPath: String?, emaWeightsSHA256: String?,
                 bestWeightsPath: String?, bestWeightsSHA256: String?,
-                optimizerPath: String?, optimizerSHA256: String?) {
+                optimizerPath: String?, optimizerSHA256: String?,
+                stage: String? = nil) {
         self.revisionID = revisionID
         self.runID = runID
         self.directory = directory
@@ -64,6 +66,7 @@ public struct ExperimentalCheckpointRevision: Identifiable, Sendable, Equatable 
         self.bestWeightsSHA256 = bestWeightsSHA256
         self.optimizerPath = optimizerPath
         self.optimizerSHA256 = optimizerSHA256
+        self.stage = stage
     }
 
     private func saturatingAdd(_ a: Int, _ b: Int) -> Int {
@@ -148,6 +151,7 @@ struct ExperimentalCheckpointCursor: Codable, Sendable {
     var bestEpoch: Int? = nil
     var staleEpochs: Int = 0
     var stoppedEarly: Bool? = nil
+    var stage: String? = nil
 }
 
 struct SendableContinuationSnapshot: Sendable {
@@ -235,13 +239,18 @@ enum ExperimentalRunFiles {
 
     static func loadRunMetadata<Settings: Codable & Sendable>(_ type: Settings.Type, in directory: URL,
                                                               projectID: String, expectedProduct: String) -> ExperimentalRunMetadataFile<Settings>? {
+        loadRunMetadata(type, in: directory, projectID: projectID, expectedProducts: [expectedProduct])
+    }
+
+    static func loadRunMetadata<Settings: Codable & Sendable>(_ type: Settings.Type, in directory: URL,
+                                                              projectID: String, expectedProducts: Set<String>) -> ExperimentalRunMetadataFile<Settings>? {
         let file = directory.appendingPathComponent("run-version.json")
         guard (try? TrainingRunFiles.containedFile("run-version.json", directory: directory)) != nil,
               let metadata = try? JSONDecoder().decode(ExperimentalRunMetadataFile<Settings>.self, from: Data(contentsOf: file)),
               metadata.schema == "loom-factory-experimental-run-version-v1",
               metadata.runID == directory.lastPathComponent,
               metadata.projectID == projectID,
-              metadata.product == expectedProduct else { return nil }
+              expectedProducts.contains(metadata.product) else { return nil }
         return metadata
     }
 
@@ -278,13 +287,21 @@ enum ExperimentalRunFiles {
 
     static func checkpointDescriptor(in directory: URL, projectID: String, expectedProduct: String,
                                      expectedArchitecture: String, checkpointID: String? = nil) throws -> [String: Any] {
+        try checkpointDescriptor(in: directory, projectID: projectID,
+                                 expectedProducts: [expectedProduct],
+                                 expectedArchitectures: [expectedArchitecture],
+                                 checkpointID: checkpointID)
+    }
+
+    static func checkpointDescriptor(in directory: URL, projectID: String, expectedProducts: Set<String>,
+                                     expectedArchitectures: Set<String>, checkpointID: String? = nil) throws -> [String: Any] {
         let filename = try checkpointID.map(CheckpointArchive.filename) ?? "checkpoint.json"
         let file = try TrainingRunFiles.containedFile(filename, directory: directory)
         guard let value = TrainingRunFiles.optionalJSON(file),
               value["schema"] as? String == "loom-factory-checkpoint-v1",
               value["project_id"] as? String == projectID,
-              value["product"] as? String == expectedProduct,
-              value["architecture"] as? String == expectedArchitecture,
+              let product = value["product"] as? String, expectedProducts.contains(product),
+              let architecture = value["architecture"] as? String, expectedArchitectures.contains(architecture),
               checkpointID == nil || value["checkpoint_id"] as? String == checkpointID else {
             throw LoomError("This saved checkpoint is incomplete or uses an unsupported format.")
         }
@@ -293,6 +310,13 @@ enum ExperimentalRunFiles {
 
     static func loadCheckpointRevisions(in directory: URL, projectID: String,
                                         expectedProduct: String, expectedArchitecture: String) -> [ExperimentalCheckpointRevision] {
+        loadCheckpointRevisions(in: directory, projectID: projectID,
+                                expectedProducts: [expectedProduct],
+                                expectedArchitectures: [expectedArchitecture])
+    }
+
+    static func loadCheckpointRevisions(in directory: URL, projectID: String,
+                                        expectedProducts: Set<String>, expectedArchitectures: Set<String>) -> [ExperimentalCheckpointRevision] {
         guard let files = try? CheckpointArchive.descriptors(in: directory) else { return [] }
         let runID = directory.lastPathComponent
         let iso = ISO8601DateFormatter()
@@ -301,7 +325,7 @@ enum ExperimentalRunFiles {
             let filename = path.lastPathComponent
             let revisionIDFromName: String? = filename == "checkpoint.json" ? nil : String(filename.dropFirst("checkpoint-".count).dropLast(".json".count))
             guard let descriptor = try? checkpointDescriptor(in: directory, projectID: projectID,
-                    expectedProduct: expectedProduct, expectedArchitecture: expectedArchitecture,
+                    expectedProducts: expectedProducts, expectedArchitectures: expectedArchitectures,
                     checkpointID: revisionIDFromName) else { return nil }
             if filename != "checkpoint.json" {
                 guard let id = descriptor["checkpoint_id"] as? String,
@@ -362,7 +386,8 @@ enum ExperimentalRunFiles {
                 bestWeightsPath: validBest ? bestPath : nil,
                 bestWeightsSHA256: validBest ? bestSHA : nil,
                 optimizerPath: validOpt ? optPath : nil,
-                optimizerSHA256: validOpt ? optSHA : nil
+                optimizerSHA256: validOpt ? optSHA : nil,
+                stage: descriptor["stage"] as? String
             )
         }.sorted {
             if $0.totalUpdatesCompleted != $1.totalUpdatesCompleted {
@@ -421,9 +446,9 @@ enum ExperimentalRunFiles {
     static func settingsCompatible(_ saved: [String: Any], current: [String: Any], keys: [String]? = nil) -> Bool {
         let executionOnly: Set<String> = [
             "checkpointEveryEpochs", "requestedSeed", "cacheImagesInMemory", "imageCacheLimitMB",
-            "exportEMAWeights", "validationCropsPerImage",
+            "exportEMAWeights", "validationCropsPerImage", "exportLinearEXR",
             "checkpoint_every_epochs", "requested_seed", "cache_images_in_memory",
-            "image_cache_limit_mb", "export_ema_weights", "validation_crops_per_image"
+            "image_cache_limit_mb", "export_ema_weights", "validation_crops_per_image", "export_linear_exr"
         ]
         let selected = keys ?? current.keys.filter { !executionOnly.contains($0) }
         let lhs = Dictionary(uniqueKeysWithValues: selected.compactMap { key in saved[key].map { (key, $0) } })
@@ -466,6 +491,17 @@ enum ExperimentalRunFiles {
                            subdirectory: String, expectedProduct: String, completedFilename: String,
                            operationActive: Bool, hasActiveTraining: Bool, processRunning: Bool,
                            moveToTrash: @Sendable (URL) throws -> URL?) throws -> TrainingRunDeletion {
+        try deleteRuns(runIDs: runIDs, projectFolder: projectFolder, projectID: projectID,
+                       subdirectory: subdirectory, expectedProducts: [expectedProduct],
+                       completedFilename: completedFilename, operationActive: operationActive,
+                       hasActiveTraining: hasActiveTraining, processRunning: processRunning,
+                       moveToTrash: moveToTrash)
+    }
+
+    static func deleteRuns(runIDs: [String], projectFolder: URL, projectID: String,
+                           subdirectory: String, expectedProducts: Set<String>, completedFilename: String,
+                           operationActive: Bool, hasActiveTraining: Bool, processRunning: Bool,
+                           moveToTrash: @Sendable (URL) throws -> URL?) throws -> TrainingRunDeletion {
         guard !operationActive, !hasActiveTraining, !processRunning else {
             throw LoomError("Finish or stop the current project operation before deleting saved runs.")
         }
@@ -481,7 +517,7 @@ enum ExperimentalRunFiles {
         let folders = try ids.map { id -> URL in
             let folder = try runDirectory(id, projectFolder: projectFolder, subdirectory: subdirectory)
             try validateRunForDeletion(folder, projectFolder: projectFolder, subdirectory: subdirectory,
-                                       projectID: projectID, expectedProduct: expectedProduct,
+                                       projectID: projectID, expectedProducts: expectedProducts,
                                        completedFilename: completedFilename)
             return folder
         }
@@ -491,7 +527,7 @@ enum ExperimentalRunFiles {
         for folder in folders {
             do {
                 try validateRunForDeletion(folder, projectFolder: projectFolder, subdirectory: subdirectory,
-                                           projectID: projectID, expectedProduct: expectedProduct,
+                                           projectID: projectID, expectedProducts: expectedProducts,
                                            completedFilename: completedFilename)
                 if let destination = try moveToTrash(folder) { trash.append(destination) }
                 removed.append(folder.lastPathComponent)
@@ -516,7 +552,7 @@ enum ExperimentalRunFiles {
     }
 
     private static func validateRunForDeletion(_ folder: URL, projectFolder: URL, subdirectory: String,
-                                               projectID: String, expectedProduct: String,
+                                               projectID: String, expectedProducts: Set<String>,
                                                completedFilename: String) throws {
         _ = try ownedRun(folder, projectFolder: projectFolder, subdirectory: subdirectory)
         var verifiedOwner = false
@@ -527,7 +563,7 @@ enum ExperimentalRunFiles {
             _ = try TrainingRunFiles.containedFile("run-version.json", directory: folder)
             guard let raw = try JSONSerialization.jsonObject(with: Data(contentsOf: runVersionURL)) as? [String: Any],
                   raw["projectID"] as? String == projectID,
-                  raw["product"] as? String == expectedProduct,
+                  let product = raw["product"] as? String, expectedProducts.contains(product),
                   raw["runID"] as? String == folder.lastPathComponent else {
                 throw LoomError("This run belongs to another source project or product.")
             }
@@ -550,7 +586,7 @@ enum ExperimentalRunFiles {
                 verifiedOwner = true
             }
             if let product = descriptor["product"] as? String {
-                guard product == expectedProduct else {
+                guard expectedProducts.contains(product) else {
                     throw LoomError("Only runs for this tool can be deleted here.")
                 }
                 verifiedProduct = true

@@ -1,0 +1,364 @@
+import Foundation
+import MetalPerformanceShadersGraph
+
+/// Dedicated Float32 Flow U-Net v2 with sinusoidal time embeddings, AdaGN,
+/// bottleneck multi-head self-attention, circular wrap padding, and lossless
+/// DCR space-to-depth / depth-to-space stems.
+public enum NativeFlowNetwork {
+    public struct Spec: Sendable, Equatable {
+        public let dataChannels: Int
+        public let conditioningChannels: Int
+        public let patchSize: Int
+        public let channelMultipliers: [Int]
+        public let useBottleneckAttention: Bool
+        public let groups: Int = 8
+        public let attentionHeads: Int = 4
+        public let timeFreqCount: Int = 32
+        public var spatialInputChannels: Int { dataChannels + conditioningChannels }
+        public var timeInputDim: Int { timeFreqCount * 2 }
+        public var downsampleCount: Int { max(0, channelMultipliers.count - 1) }
+        public var gridMultiple: Int { patchSize * (1 << downsampleCount) }
+        public var minimumGridSize: Int { max(32, gridMultiple) }
+    }
+
+    public static func spec(for identifier: String) -> Spec? {
+        switch identifier {
+        case NativeArchitecture.diffuseFlowUNetV2Identifier:
+            Spec(dataChannels: 3, conditioningChannels: 0, patchSize: 4,
+                 channelMultipliers: [1, 2, 3, 4, 4], useBottleneckAttention: true)
+        case NativeArchitecture.diffuseCascadeBaseV2Identifier:
+            Spec(dataChannels: 3, conditioningChannels: 0, patchSize: 1,
+                 channelMultipliers: [1, 2, 3, 4, 4], useBottleneckAttention: true)
+        case NativeArchitecture.diffuseCascadeRefinerV2Identifier:
+            Spec(dataChannels: 3, conditioningChannels: 3, patchSize: 2,
+                 channelMultipliers: [1, 2, 3, 4], useBottleneckAttention: false)
+        case NativeArchitecture.pbrFlowUNetV2Identifier:
+            Spec(dataChannels: 8, conditioningChannels: 0, patchSize: 4,
+                 channelMultipliers: [1, 2, 3, 4, 4], useBottleneckAttention: true)
+        case NativeArchitecture.pbrCascadeBaseV2Identifier:
+            Spec(dataChannels: 8, conditioningChannels: 0, patchSize: 1,
+                 channelMultipliers: [1, 2, 3, 4, 4], useBottleneckAttention: true)
+        case NativeArchitecture.pbrCascadeRefinerV2Identifier:
+            Spec(dataChannels: 8, conditioningChannels: 8, patchSize: 2,
+                 channelMultipliers: [1, 2, 3, 4], useBottleneckAttention: false)
+        default:
+            nil
+        }
+    }
+
+    static let sinusoidalFrequencies: [Float] = (0..<32).map { k in
+        Float(exp(-log(10_000.0) * Double(k) / 32.0) * 1000.0)
+    }
+
+    public static func parameterShapes(width: Int, spec: Spec) -> [String: [Int]] {
+        var shapes: [String: [Int]] = [:]
+        let tDim = width * 4
+        let patchArea = spec.patchSize * spec.patchSize
+
+        func convolution(_ name: String, _ incoming: Int, _ outgoing: Int, kernel: Int = 1) {
+            shapes[name + ".weight"] = [outgoing, incoming, kernel, kernel]
+            shapes[name + ".bias"] = [1, outgoing, 1, 1]
+        }
+        func norm(_ name: String, _ channels: Int) {
+            shapes[name + ".weight"] = [1, channels, 1, 1]
+            shapes[name + ".bias"] = [1, channels, 1, 1]
+        }
+        func resBlock(_ name: String, _ inC: Int, _ outC: Int) {
+            norm(name + ".norm1", inC)
+            convolution(name + ".conv1", inC, outC, kernel: 3)
+            convolution(name + ".time", tDim, outC * 2, kernel: 1)
+            norm(name + ".norm2", outC)
+            convolution(name + ".conv2", outC, outC, kernel: 3)
+            if inC != outC {
+                convolution(name + ".skip", inC, outC, kernel: 1)
+            }
+        }
+
+        convolution("time.fc1", spec.timeInputDim, tDim, kernel: 1)
+        convolution("time.fc2", tDim, tDim, kernel: 1)
+        convolution("input", spec.spatialInputChannels * patchArea, width, kernel: 3)
+
+        var currentC = width
+        let levelCount = spec.channelMultipliers.count
+        for level in 0..<levelCount {
+            let outC = width * spec.channelMultipliers[level]
+            resBlock("encoder.\(level)", currentC, outC)
+            currentC = outC
+            if level < levelCount - 1 {
+                convolution("down.\(level)", outC, outC, kernel: 2)
+            }
+        }
+
+        let midC = currentC
+        resBlock("middle.0", midC, midC)
+        if spec.useBottleneckAttention {
+            norm("middle.attn.norm", midC)
+            convolution("middle.attn.qkv", midC, midC * 3, kernel: 1)
+            convolution("middle.attn.proj", midC, midC, kernel: 1)
+        }
+        resBlock("middle.1", midC, midC)
+
+        for level in (0..<levelCount).reversed() {
+            let levelC = width * spec.channelMultipliers[level]
+            if level < levelCount - 1 {
+                let prevC = width * spec.channelMultipliers[level + 1]
+                convolution("up.\(level)", prevC, levelC, kernel: 3)
+            }
+            resBlock("decoder.\(level)", 2 * levelC, levelC)
+        }
+
+        norm("output.norm", width)
+        convolution("output", width, spec.dataChannels * patchArea, kernel: 3)
+        return shapes
+    }
+
+    public static func convolutionNames(spec: Spec) -> [String] {
+        var names: [String] = ["time.fc1", "time.fc2", "input"]
+        func appendResBlock(_ prefix: String, hasSkip: Bool) {
+            names.append(prefix + ".conv1")
+            names.append(prefix + ".time")
+            names.append(prefix + ".conv2")
+            if hasSkip { names.append(prefix + ".skip") }
+        }
+        let levelCount = spec.channelMultipliers.count
+        var currentMult = 1
+        for level in 0..<levelCount {
+            let outMult = spec.channelMultipliers[level]
+            appendResBlock("encoder.\(level)", hasSkip: currentMult != outMult)
+            currentMult = outMult
+            if level < levelCount - 1 {
+                names.append("down.\(level)")
+            }
+        }
+        appendResBlock("middle.0", hasSkip: false)
+        if spec.useBottleneckAttention {
+            names.append("middle.attn.qkv")
+            names.append("middle.attn.proj")
+        }
+        appendResBlock("middle.1", hasSkip: false)
+        for level in (0..<levelCount).reversed() {
+            if level < levelCount - 1 {
+                names.append("up.\(level)")
+            }
+            appendResBlock("decoder.\(level)", hasSkip: true)
+        }
+        names.append("output")
+        return names
+    }
+
+    static func initialWeights(architecture: NativeArchitecture, seed: UInt64) -> [String: NativeTensor] {
+        var random = NativeRandom(state: seed)
+        var result: [String: NativeTensor] = [:]
+        let shapes = architecture.parameterShapes
+        for name in shapes.keys.sorted() {
+            let shape = shapes[name]!
+            result[name] = NativeTensor(shape: shape,
+                                        values: initialValues(name: name, shape: shape, random: &random, architecture: architecture))
+        }
+        return result
+    }
+
+    static func initialValues(name: String, shape: [Int], random: inout NativeRandom,
+                              architecture: NativeArchitecture) -> [Float] {
+        let count = shape.reduce(1, *)
+        if name.contains(".norm"), name.hasSuffix(".weight") { return Array(repeating: 1, count: count) }
+        if name.contains(".norm"), name.hasSuffix(".bias") { return Array(repeating: 0, count: count) }
+        if name.hasSuffix(".conv2.bias")
+            || name.hasSuffix(".proj.weight") || name.hasSuffix(".proj.bias")
+            || name.hasSuffix(".time.bias")
+            || name == "output.weight" || name == "output.bias" {
+            return Array(repeating: 0, count: count)
+        }
+        if name.hasSuffix(".bias") { return Array(repeating: 0, count: count) }
+        let incoming = shape[1] * shape[2] * shape[3]
+        let outgoing = shape[0] * shape[2] * shape[3]
+        let scale: Float = name.hasSuffix(".conv2.weight") ? 0.1 : 1.0
+        let limit = sqrt(Float(6) / Float(incoming + outgoing)) * scale
+        return (0..<count).map { _ in
+            let unit = Float(random.next() >> 40) / Float(1 << 24)
+            return (unit * 2 - 1) * limit
+        }
+    }
+}
+
+extension MPSGraph {
+    /// Dedicated NCHW Float32 Flow U-Net v2 forward graph.
+    func flowUNetNetwork(input: MPSGraphTensor, architecture: NativeArchitecture,
+                         parameters: [String: MPSGraphTensor]) -> MPSGraphTensor {
+        let spec = architecture.flowSpec!
+        let width = architecture.width
+        let inputShape = input.shape!.map(\.intValue)
+        let batch = inputShape[0]
+        let height = inputShape[2]
+        let gridWidth = inputShape[3]
+        let spatialChannels = spec.spatialInputChannels
+
+        func silu(_ x: MPSGraphTensor) -> MPSGraphTensor {
+            multiplication(x, sigmoid(with: x, name: nil), name: nil)
+        }
+
+        func conv(_ x: MPSGraphTensor, _ name: String, stride: Int = 1) -> MPSGraphTensor {
+            let desc = MPSGraphConvolution2DOpDescriptor(
+                strideInX: stride, strideInY: stride,
+                dilationRateInX: 1, dilationRateInY: 1, groups: 1,
+                paddingLeft: 0, paddingRight: 0, paddingTop: 0, paddingBottom: 0,
+                paddingStyle: .explicit, dataLayout: .NCHW, weightsLayout: .OIHW
+            )!
+            let c = convolution2D(x, weights: parameters[name + ".weight"]!, descriptor: desc, name: nil)
+            return addition(c, parameters[name + ".bias"]!, name: nil)
+        }
+
+        func circularPad1(_ x: MPSGraphTensor) -> MPSGraphTensor {
+            let shape = x.shape!.map(\.intValue)
+            let b = shape[0], c = shape[1], h = shape[2], w = shape[3]
+            let top = sliceTensor(x, starts: [0, 0, NSNumber(value: h - 1), 0],
+                                  ends: [NSNumber(value: b), NSNumber(value: c), NSNumber(value: h), NSNumber(value: w)],
+                                  strides: [1, 1, 1, 1], name: nil)
+            let bottom = sliceTensor(x, starts: [0, 0, 0, 0],
+                                     ends: [NSNumber(value: b), NSNumber(value: c), 1, NSNumber(value: w)],
+                                     strides: [1, 1, 1, 1], name: nil)
+            let paddedH = concatTensors([top, x, bottom], dimension: 2, name: nil)
+            let h2 = h + 2
+            let left = sliceTensor(paddedH, starts: [0, 0, 0, NSNumber(value: w - 1)],
+                                   ends: [NSNumber(value: b), NSNumber(value: c), NSNumber(value: h2), NSNumber(value: w)],
+                                   strides: [1, 1, 1, 1], name: nil)
+            let right = sliceTensor(paddedH, starts: [0, 0, 0, 0],
+                                    ends: [NSNumber(value: b), NSNumber(value: c), NSNumber(value: h2), 1],
+                                    strides: [1, 1, 1, 1], name: nil)
+            return concatTensors([left, paddedH, right], dimension: 3, name: nil)
+        }
+
+        func circularConv3x3(_ x: MPSGraphTensor, _ name: String) -> MPSGraphTensor {
+            conv(circularPad1(x), name, stride: 1)
+        }
+
+        func groupNorm(_ x: MPSGraphTensor, _ name: String) -> MPSGraphTensor {
+            let shape = x.shape!.map(\.intValue)
+            let b = shape[0], c = shape[1], h = shape[2], w = shape[3]
+            let g = spec.groups
+            let grouped = reshape(x, shape: [b * g, c / g, h, w].map(NSNumber.init(value:)), name: nil)
+            let meanVal = mean(of: grouped, axes: [1, 2, 3], name: nil)
+            let centered = subtraction(grouped, meanVal, name: nil)
+            let variance = mean(of: square(with: centered, name: nil), axes: [1, 2, 3], name: nil)
+            let invStd = reciprocalSquareRoot(addition(variance, scalar(1e-5), name: nil), name: nil)
+            let normed = reshape(multiplication(centered, invStd, name: nil),
+                                 shape: [b, c, h, w].map(NSNumber.init(value:)), name: nil)
+            return addition(multiplication(normed, parameters[name + ".weight"]!, name: nil),
+                            parameters[name + ".bias"]!, name: nil)
+        }
+
+        func spaceToDepth(_ x: MPSGraphTensor, blockSize p: Int) -> MPSGraphTensor {
+            guard p > 1 else { return x }
+            let shape = x.shape!.map(\.intValue)
+            let b = shape[0], c = shape[1], h = shape[2], w = shape[3]
+            let hp = h / p, wp = w / p
+            let unstacked = reshape(x, shape: [b, c, hp, p, wp, p].map(NSNumber.init(value:)), name: nil)
+            let permuted = transpose(unstacked, permutation: [0, 3, 5, 1, 2, 4], name: nil)
+            return reshape(permuted, shape: [b, p * p * c, hp, wp].map(NSNumber.init(value:)), name: nil)
+        }
+
+        func depthToSpace(_ x: MPSGraphTensor, blockSize p: Int) -> MPSGraphTensor {
+            guard p > 1 else { return x }
+            let shape = x.shape!.map(\.intValue)
+            let b = shape[0], c = shape[1] / (p * p), hp = shape[2], wp = shape[3]
+            let unstacked = reshape(x, shape: [b, p, p, c, hp, wp].map(NSNumber.init(value:)), name: nil)
+            let permuted = transpose(unstacked, permutation: [0, 3, 4, 1, 5, 2], name: nil)
+            return reshape(permuted, shape: [b, c, hp * p, wp * p].map(NSNumber.init(value:)), name: nil)
+        }
+
+        func nearestRepeat2x(_ x: MPSGraphTensor) -> MPSGraphTensor {
+            let shape = x.shape!.map(\.intValue)
+            return resize(x, size: [NSNumber(value: shape[2] * 2), NSNumber(value: shape[3] * 2)],
+                          mode: .nearest, centerResult: true, alignCorners: false, layout: .NCHW, name: nil)
+        }
+
+        func resBlock(_ x: MPSGraphTensor, timeEmbed: MPSGraphTensor, _ name: String, inC: Int, outC: Int) -> MPSGraphTensor {
+            var h = circularConv3x3(silu(groupNorm(x, name + ".norm1")), name + ".conv1")
+            let mod = conv(timeEmbed, name + ".time")
+            let parts = split(mod, numSplits: 2, axis: 1, name: nil)
+            let scale = addition(scalar(1), parts[0], name: nil)
+            let shift = parts[1]
+            h = addition(multiplication(groupNorm(h, name + ".norm2"), scale, name: nil), shift, name: nil)
+            h = circularConv3x3(silu(h), name + ".conv2")
+            let skip = (inC == outC) ? x : conv(x, name + ".skip")
+            return addition(skip, h, name: nil)
+        }
+
+        func selfAttention(_ x: MPSGraphTensor, _ name: String) -> MPSGraphTensor {
+            let shape = x.shape!.map(\.intValue)
+            let b = shape[0], c = shape[1], hb = shape[2], wb = shape[3]
+            let heads = spec.attentionHeads
+            let headDim = c / heads
+            let tokens = hb * wb
+            let h = groupNorm(x, name + ".norm")
+            let qkv = conv(h, name + ".qkv")
+            let parts = split(qkv, numSplits: 3, axis: 1, name: nil)
+            let q = reshape(parts[0], shape: [b, heads, headDim, tokens].map(NSNumber.init(value:)), name: nil)
+            let k = reshape(parts[1], shape: [b, heads, headDim, tokens].map(NSNumber.init(value:)), name: nil)
+            let v = reshape(parts[2], shape: [b, heads, headDim, tokens].map(NSNumber.init(value:)), name: nil)
+            let qT = transposeTensor(q, dimension: 2, withDimension: 3, name: nil)
+            let attnScale = 1.0 / sqrt(Double(headDim))
+            let scores = scaled(matrixMultiplication(primary: qT, secondary: k, name: nil), attnScale)
+            let attn = softMax(with: scores, axis: -1, name: nil)
+            let attnT = transposeTensor(attn, dimension: 2, withDimension: 3, name: nil)
+            let attended = matrixMultiplication(primary: v, secondary: attnT, name: nil)
+            let restored = reshape(attended, shape: [b, c, hb, wb].map(NSNumber.init(value:)), name: nil)
+            return addition(x, conv(restored, name + ".proj"), name: nil)
+        }
+
+        // Split spatial planes from scalar time plane
+        let spatial = sliceTensor(input, starts: [0, 0, 0, 0],
+                                  ends: [batch, spatialChannels, height, gridWidth].map(NSNumber.init(value:)),
+                                  strides: [1, 1, 1, 1], name: nil)
+        let timePlane = sliceTensor(input, starts: [0, NSNumber(value: spatialChannels), 0, 0],
+                                    ends: [batch, spatialChannels + 1, height, gridWidth].map(NSNumber.init(value:)),
+                                    strides: [1, 1, 1, 1], name: nil)
+        let tScalar = mean(of: timePlane, axes: [2, 3], name: nil)
+
+        // Sinusoidal time embedding + 2-layer SiLU MLP
+        let freqBytes = NativeFlowNetwork.sinusoidalFrequencies.withUnsafeBytes { Data($0) }
+        let freqs = constant(freqBytes, shape: [1, 32, 1, 1], dataType: .float32)
+        let angles = multiplication(tScalar, freqs, name: nil)
+        let sinCos = concatTensors([sin(with: angles, name: nil), cos(with: angles, name: nil)], dimension: 1, name: nil)
+        let timeEmbed = silu(conv(silu(conv(sinCos, "time.fc1")), "time.fc2"))
+
+        // Stem
+        let patched = spaceToDepth(spatial, blockSize: spec.patchSize)
+        var h = circularConv3x3(patched, "input")
+        var currentC = width
+        var skips: [MPSGraphTensor] = []
+        let levelCount = spec.channelMultipliers.count
+
+        // Encoder
+        for level in 0..<levelCount {
+            let outC = width * spec.channelMultipliers[level]
+            h = resBlock(h, timeEmbed: timeEmbed, "encoder.\(level)", inC: currentC, outC: outC)
+            currentC = outC
+            skips.append(h)
+            if level < levelCount - 1 {
+                h = conv(h, "down.\(level)", stride: 2)
+            }
+        }
+
+        // Bottleneck
+        h = resBlock(h, timeEmbed: timeEmbed, "middle.0", inC: currentC, outC: currentC)
+        if spec.useBottleneckAttention {
+            h = selfAttention(h, "middle.attn")
+        }
+        h = resBlock(h, timeEmbed: timeEmbed, "middle.1", inC: currentC, outC: currentC)
+
+        // Decoder
+        for level in (0..<levelCount).reversed() {
+            let levelC = width * spec.channelMultipliers[level]
+            if level < levelCount - 1 {
+                h = circularConv3x3(nearestRepeat2x(h), "up.\(level)")
+            }
+            h = concatTensors([h, skips[level]], dimension: 1, name: nil)
+            h = resBlock(h, timeEmbed: timeEmbed, "decoder.\(level)", inC: 2 * levelC, outC: levelC)
+        }
+
+        // Output head
+        h = circularConv3x3(silu(groupNorm(h, "output.norm")), "output")
+        return depthToSpace(h, blockSize: spec.patchSize)
+    }
+}

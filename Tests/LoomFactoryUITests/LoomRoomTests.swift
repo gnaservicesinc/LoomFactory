@@ -80,6 +80,77 @@ struct LoomRoomTests {
     }
 
     @Test @MainActor
+    func diffuseGeneratorArchitectureTargetsAndEXRControlsInUI() async throws {
+        let fixture = try Fixture(grouped: true, classifier: false, quadruple: true)
+        defer { fixture.remove() }
+        let model = FactoryModel(rememberSourceFolder: false)
+        try await load(model, fixture.source)
+        let snapshot = try #require(model.snapshot)
+        model.workspaceSection = .diffuseGenerator
+        model.generatorCategory = try #require(snapshot.datasets.map(\.id).sorted().first)
+
+        let app = NSApplication.shared
+        let previousEnhancedUI = app.value(forKey: "accessibilityEnhancedUserInterface") ?? false
+        app.setValue(true, forKey: "accessibilityEnhancedUserInterface")
+        defer { app.setValue(previousEnhancedUI, forKey: "accessibilityEnhancedUserInterface") }
+
+        let hostResult = try await host(DiffuseGeneratorWorkspace(model: model, snapshot: snapshot), size: NSSize(width: 1120, height: 1100))
+        defer { hostResult.window.close() }
+        #expect(findControl(in: hostResult.view, identifier: "diffuse.architectureMode") != nil)
+        #expect(findControl(in: hostResult.view, identifier: "diffuse.targetMode") != nil)
+
+        model.generatorSettings.architectureMode = .cascaded
+        model.generatorSettings.targetMode = .jointPBR
+        model.generatorSettings.imageSize = 128
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(findControl(in: hostResult.view, identifier: "diffuse.refinerWidth") != nil)
+        let pbrPlan = model.generatorPlan(for: model.generatorCategory)
+        #expect(!pbrPlan.samples.isEmpty)
+        #expect(pbrPlan.samples.allSatisfy { $0.normalFile != nil && $0.roughnessFile != nil && $0.depthFile != nil })
+
+        model.generatorSettings.architectureMode = .singleStep
+        model.generatorSettings.sourceResolutionLevels = 1
+        model.generatorSettings.cropsPerHighResImage = 1
+        model.generatorSettings.width = 8
+        model.generatorSettings.gradientAccumulationSteps = 1
+        model.generatorSettings.epochs = 1
+        model.trainGenerator()
+        for _ in 0..<1500 {
+            if !model.busy { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(model.errorMessage == nil)
+        let run = try #require(model.generatorRuns.first)
+        #expect(run.resolvedTargetMode == .jointPBR)
+        #expect(run.product == "pbr-flow-v2")
+
+        let postTrainHost = try await host(DiffuseGeneratorWorkspace(model: model, snapshot: snapshot), size: NSSize(width: 1120, height: 1100))
+        defer { postTrainHost.window.close() }
+        #expect(findControl(in: postTrainHost.view, identifier: "diffuse.exportLinearEXR") != nil)
+
+        model.setGeneratorStartMode(.exportedModel)
+        model.generatorSettings.architectureMode = .cascaded
+        model.generatorSettings.targetMode = .diffuseOnly
+        model.generatorSettings.width = 32
+        #expect(model.effectiveGeneratorSettings.architectureMode == .singleStep)
+        #expect(model.effectiveGeneratorSettings.targetMode == .jointPBR)
+        #expect(model.effectiveGeneratorSettings.width == 8)
+
+        model.generateDiffuse(run: run, seed: 19, size: 1024, steps: 2, exportLinearEXR: true)
+        for _ in 0..<1500 {
+            if !model.busy { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(model.errorMessage == nil)
+        let result = try #require(model.generatedMaterialResult)
+        #expect(result.diffuseLinearEXR != nil)
+        #expect(result.normalEXR != nil)
+        #expect(result.roughnessEXR != nil)
+        #expect(result.heightEXR != nil)
+        try await render(model: model, size: NSSize(width: 1120, height: 1100), name: "diffuse-generator-joint-pbr.png")
+    }
+
+    @Test @MainActor
     func missingMapsTabTrainsAndReplacesWithoutChangingOtherTabs() async throws {
         let fixture = try Fixture(grouped: true, classifier: false, quadruple: true)
         defer { fixture.remove() }

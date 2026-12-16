@@ -605,6 +605,7 @@ enum TrainingRunFiles {
         if converted["device"] as? String == "metal" { converted["device"] = TrainingDevice.metal.rawValue }
         guard let data = try? JSONSerialization.data(withJSONObject: converted),
               let settings = try? JSONDecoder().decode(TrainingSettings.self, from: data),
+              !settings.scalarLoss.isFlowV2Objective,
               !isCompactIdentifier(identity)
                 || (blocks == 1 && size % 8 == 0 && settings.scalarLoss.isCompactObjective) else { return nil }
         return settings

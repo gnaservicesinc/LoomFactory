@@ -76,6 +76,9 @@ extension MPSGraph {
     func trainingObjective(input: MPSGraphTensor, logits: MPSGraphTensor, prediction: MPSGraphTensor, target: MPSGraphTensor,
                            architecture: NativeArchitecture, scalarLoss: NativeScalarLoss,
                            tile: NativeTileLoss? = nil) -> MPSGraphTensor {
+        if architecture.isFlowV2 {
+            return flowVelocityMSELoss(prediction: prediction, target: target)
+        }
         if architecture.isGenerator {
             return squaredStructureLoss(prediction: prediction, target: target)
         }
@@ -294,11 +297,23 @@ public final class NativeTrainingSession {
         guard let metal = MTLCreateSystemDefaultDevice(), let queue = metal.makeCommandQueue(), MPSSupportsMTLDevice(metal) else {
             throw NativeTrainingError.unavailable("No Apple GPU supporting native MPSGraph training is available.")
         }
-        guard architecture.isCompact == options.scalarLoss.isCompactObjective else {
-            throw NativeTrainingError.invalid("Compact NAF requires its recorded linear detail objective; residual models retain their own objective.")
-        }
-        if architecture.isCompact, channelsLast == true {
-            throw NativeTrainingError.invalid("Compact NAF currently uses its verified NCHW layout.")
+        if architecture.isFlowV2 {
+            guard options.scalarLoss == .flowVelocityMSEV2 else {
+                throw NativeTrainingError.invalid("Flow U-Net v2 requires its rectified-flow velocity MSE objective.")
+            }
+            if channelsLast == true {
+                throw NativeTrainingError.invalid("Flow U-Net v2 uses its verified NCHW layout.")
+            }
+        } else {
+            guard !options.scalarLoss.isFlowV2Objective else {
+                throw NativeTrainingError.invalid("The rectified-flow velocity MSE objective belongs to Flow U-Net v2.")
+            }
+            guard architecture.isCompact == options.scalarLoss.isCompactObjective else {
+                throw NativeTrainingError.invalid("Compact NAF requires its recorded linear detail objective; residual models retain their own objective.")
+            }
+            if architecture.isCompact, channelsLast == true {
+                throw NativeTrainingError.invalid("Compact NAF currently uses its verified NCHW layout.")
+            }
         }
         guard initialUpdateCount >= 0 else { throw NativeTrainingError.invalid("Optimizer step count cannot be negative.") }
         if (architecture.isGenerator || architecture.isMissingMaps) && adapter != nil {
@@ -312,7 +327,7 @@ public final class NativeTrainingSession {
         // Layout performance varies with width and GPU. Large residual batches
         // calibrate both unchanged Float32 graphs before the first real update.
         // Explicit diagnostic choices, Compact NAF and Pyramid keep their layout.
-        self.channelsLast = channelsLast ?? (!architecture.isPyramid && !architecture.isCompact)
+        self.channelsLast = channelsLast ?? (!architecture.isPyramid && !architecture.isCompact && !architecture.isFlowV2)
         automaticallySelectLayout = channelsLast == nil && architecture.isFullResolutionResidual
         deviceName = metal.name; updateCount = initialUpdateCount
         var allShapes = architecture.parameterShapes
@@ -338,6 +353,9 @@ public final class NativeTrainingSession {
             let supplied = weights?[name] ?? adapterWeights?[name]
             let values: [Float]
             if let supplied { values = supplied.values }
+            else if architecture.isFlowV2, architecture.parameterShapes[name] != nil {
+                values = NativeFlowNetwork.initialValues(name: name, shape: shape, random: &random, architecture: architecture)
+            }
             else if architecture.isCompact, architecture.parameterShapes[name] != nil {
                 values = NativeCompactNetwork.initialValues(name: name, shape: shape, random: &random, architecture: architecture)
             }
@@ -869,6 +887,9 @@ public final class NativeTrainingSession {
             throw NativeTrainingError.invalid("Invalid native batch dimensions.")
         }
         if !architecture.supportsGrid(height: height, width: width) {
+            if let spec = architecture.flowSpec {
+                throw NativeTrainingError.invalid("Flow U-Net v2 requires native dimensions of at least \(spec.minimumGridSize) pixels and multiples of \(spec.gridMultiple).")
+            }
             throw NativeTrainingError.invalid("Compact NAF needs native dimensions of at least 32 pixels and multiples of 8. Choose a matching native crop; originals are unchanged.")
         }
         let pixels = batchSize * height * width

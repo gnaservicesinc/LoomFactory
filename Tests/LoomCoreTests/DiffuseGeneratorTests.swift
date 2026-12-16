@@ -20,10 +20,12 @@ final class DiffuseGeneratorTests: XCTestCase {
         let original = try NativeFileHash.sha256(source)
         let project = try LoomProject(sourceFolder: root)
         var settings = DiffuseGeneratorSettings()
+        settings.architectureMode = .legacyCompact
         settings.width = 16
         settings.imageSize = 128
         settings.sourceResolutionLevels = 1
         settings.cropsPerHighResImage = 2
+        settings.gradientAccumulationSteps = 1
         settings.epochs = 1
         let id = ImageMetadataStore.categoryID("Brick")
         let sawProgress = OSAllocatedUnfairLock(initialState: false)
@@ -60,7 +62,9 @@ final class DiffuseGeneratorTests: XCTestCase {
     }
 
     func testNativeCoreMLVelocityParityAndSeparateProduct() throws {
-        let architecture = try DiffuseGeneratorSettings().architecture
+        var settings = DiffuseGeneratorSettings()
+        settings.architectureMode = .legacyCompact
+        let architecture = try settings.architecture
         XCTAssertEqual(architecture.product.inputChannels, 4)
         XCTAssertEqual(architecture.outputChannels, 3)
         XCTAssertTrue(architecture.isCompactV2)
@@ -90,13 +94,33 @@ final class DiffuseGeneratorTests: XCTestCase {
 
     func testDefaultsMultiResolutionLevelsDistinctCropsAndLegacyDecoding() async throws {
         let defaults = DiffuseGeneratorSettings()
+        XCTAssertEqual(defaults.architectureMode, .singleStep)
+        XCTAssertEqual(defaults.targetMode, .diffuseOnly)
         XCTAssertEqual(defaults.imageSize, 1024)
         XCTAssertEqual(defaults.sourceResolutionLevels, 0)
         XCTAssertEqual(defaults.cropsPerHighResImage, 1)
         XCTAssertEqual(defaults.batchSize, 1)
-        XCTAssertEqual(defaults.gradientAccumulationSteps, 1)
+        XCTAssertEqual(defaults.gradientAccumulationSteps, 16)
+        XCTAssertEqual(defaults.width, 48)
+        XCTAssertEqual(defaults.refinerWidth, 32)
+        XCTAssertEqual(defaults.refinerEpochs, 50)
+        XCTAssertEqual(defaults.learningRate, 0.0002, accuracy: 1e-8)
+        XCTAssertEqual(defaults.learningRateSchedule, .cosine)
+        XCTAssertEqual(defaults.warmupUpdates, 100)
+        XCTAssertEqual(defaults.gradientClipPolicy, .fixed)
+        XCTAssertEqual(defaults.gradientClipNorm, 1.0, accuracy: 1e-8)
+        XCTAssertTrue(defaults.useEMA)
+        XCTAssertTrue(defaults.circularRoll)
+        XCTAssertTrue(defaults.exportLinearEXR)
         XCTAssertTrue(defaults.flipCrops)
         XCTAssertTrue(defaults.cacheImagesInMemory)
+
+        let seeded = DiffuseGeneratorSettings.seeded(from: TrainingSettings())
+        XCTAssertEqual(seeded.architectureMode, .singleStep)
+        XCTAssertEqual(seeded.targetMode, .diffuseOnly)
+        XCTAssertEqual(seeded.gradientAccumulationSteps, 16)
+        XCTAssertTrue(seeded.useEMA)
+        XCTAssertEqual(seeded.learningRateSchedule, .cosine)
 
         let legacyJSON = """
         {"cropSize": 256, "samplesPerMaterial": 4, "flipHorizontal": true, "validationFraction": 0.2, "earlyStoppingPatience": 3, "epochs": 10, "width": 32, "learningRate": 0.0002, "seed": 42}
@@ -135,6 +159,8 @@ final class DiffuseGeneratorTests: XCTestCase {
         multiSettings.width = 16
         multiSettings.epochs = 1
         multiSettings.sourceResolutionLevels = 2
+        multiSettings.cropsPerHighResImage = 4
+        multiSettings.gradientAccumulationSteps = 1
         multiSettings.flipCrops = true
         multiSettings.seed = 42
         let multiPlan = DiffuseGeneratorPlan.plan(images: snap.images, datasetID: datasetID, settings: multiSettings)
@@ -259,7 +285,9 @@ final class DiffuseGeneratorTests: XCTestCase {
         XCTAssertEqual(trainingPlan.totalOptimizerUpdates, 62)
 
         var defaultGenSettings = DiffuseGeneratorSettings()
+        defaultGenSettings.architectureMode = .legacyCompact
         defaultGenSettings.imageSize = 32
+        defaultGenSettings.gradientAccumulationSteps = 1
         defaultGenSettings.epochs = 1
         let defaultGenPlan = DiffuseGeneratorPlan.plan(images: snap.images, datasetID: bricksID, settings: defaultGenSettings)
         XCTAssertEqual(defaultGenPlan.sourceMaterialCount, 15)
@@ -311,11 +339,13 @@ final class DiffuseGeneratorTests: XCTestCase {
         let project = try LoomProject(sourceFolder: root)
         let datasetID = ImageMetadataStore.categoryID("Bricks")
         var settings = DiffuseGeneratorSettings()
+        settings.architectureMode = .legacyCompact
         settings.imageSize = 64
         settings.sourceResolutionLevels = 1
         settings.cropsPerHighResImage = 2 // 4 images * 2 crops = 8 updates/epoch
         settings.epochs = 2               // 16 total updates
         settings.width = 8
+        settings.gradientAccumulationSteps = 1
         settings.seed = 42
         settings.useEMA = true
         settings.exportEMAWeights = true
@@ -462,5 +492,229 @@ final class DiffuseGeneratorTests: XCTestCase {
         for (url, expectedHash) in originalHashes {
             XCTAssertEqual(try NativeFileHash.sha256(url), expectedHash)
         }
+    }
+
+    func testFlowV2SingleStepDiffuseAndLinearEXRExport() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("flowv2-diffuse-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent("BrickWall")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let source = folder.appendingPathComponent("brick_wall_diff.png")
+        let rgb = (0..<(3 * 128 * 128)).map { Float(($0 * 13) % 97) / 97 }
+        try ModelTestImage.writePNG(rgb, channels: 3, width: 128, height: 128, to: source)
+        try ImageMetadataStore.write(.init(pairingKey: "brick_wall", role: .diffuse, category: "Bricks"), to: source)
+        let originalHash = try NativeFileHash.sha256(source)
+
+        let project = try LoomProject(sourceFolder: root)
+        let datasetID = ImageMetadataStore.categoryID("Bricks")
+        var settings = DiffuseGeneratorSettings()
+        settings.architectureMode = .singleStep
+        settings.targetMode = .diffuseOnly
+        settings.imageSize = 128
+        settings.sourceResolutionLevels = 1
+        settings.cropsPerHighResImage = 1
+        settings.width = 8
+        settings.gradientAccumulationSteps = 1
+        settings.epochs = 1
+        settings.seed = 21
+        settings.exportLinearEXR = true
+
+        let run = try await project.trainDiffuseGenerator(datasetID: datasetID, settings: settings) { _ in }
+        XCTAssertEqual(run.resolvedArchitectureMode, .singleStep)
+        XCTAssertEqual(run.resolvedTargetMode, .diffuseOnly)
+        XCTAssertEqual(run.product, NativeModelProduct.diffuseFlowV2.rawValue)
+        XCTAssertEqual(run.architecture, NativeArchitecture.diffuseFlowUNetV2Identifier)
+        XCTAssertEqual(run.updates, 1)
+
+        let withEXR = try await project.generateMaterial(
+            runID: run.id, source: .model, seed: 77, size: 1024, steps: 3, exportLinearEXR: true
+        ) { _ in }
+        XCTAssertFalse(withEXR.isBaseStagePreview)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: withEXR.diffusePNG.path))
+        let exrURL = try XCTUnwrap(withEXR.diffuseLinearEXR)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: exrURL.path))
+        XCTAssertNil(withEXR.normalEXR)
+
+        let pngData = try NativeImages.readRGB(from: withEXR.diffusePNG)
+        let exrData = try NativeImages.readRGB(from: exrURL)
+        XCTAssertEqual(pngData.width, 1024)
+        XCTAssertEqual(pngData.height, 1024)
+        XCTAssertEqual(exrData.width, 1024)
+        XCTAssertEqual(exrData.height, 1024)
+        // NativeImages.readRGB converts linear EXR to sRGB [0,1] on read; verify exact round-trip parity.
+        let maxDiff = zip(pngData.values, exrData.values).map { abs($0 - $1) }.max() ?? 1
+        XCTAssertLessThan(maxDiff, 1e-3)
+
+        let noEXR = try await project.generateMaterial(
+            runID: run.id, source: .model, seed: 77, size: 1024, steps: 3, exportLinearEXR: false
+        ) { _ in }
+        XCTAssertNil(noEXR.diffuseLinearEXR)
+        XCTAssertEqual(try NativeFileHash.sha256(source), originalHash)
+    }
+
+    func testFlowV2JointPBRPlanTrainingAndOutputs() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("flowv2-pbr-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var originalHashes: [URL: String] = [:]
+
+        let pbrDir = root.appendingPathComponent("Cobble_01")
+        try FileManager.default.createDirectory(at: pbrDir, withIntermediateDirectories: true)
+        let maps: [(MapRole, String, Int, (Int) -> Float)] = [
+            (.diffuse, "cobble_diff.png", 3, { Float(($0 * 7) % 53) / 53 }),
+            (.normal, "cobble_nor_gl.png", 3, { i in i % 3 == 2 ? 0.9 : 0.5 }),
+            (.roughness, "cobble_rough.png", 1, { Float(($0 * 3) % 41) / 41 * 0.8 + 0.1 }),
+            (.depth, "cobble_disp.png", 1, { Float(($0 * 5) % 47) / 47 }),
+        ]
+        for (role, filename, channels, gen) in maps {
+            let url = pbrDir.appendingPathComponent(filename)
+            let values = (0..<(channels * 128 * 128)).map(gen)
+            try ModelTestImage.writePNG(values, channels: channels, width: 128, height: 128, to: url)
+            try ImageMetadataStore.write(.init(pairingKey: "cobble_01", role: role, category: "Bricks"), to: url)
+            originalHashes[url] = try NativeFileHash.sha256(url)
+        }
+        // Extra diffuse-only material without normal/roughness/depth must be ignored by Joint PBR plan.
+        let incompleteDir = root.appendingPathComponent("Cobble_Incomplete")
+        try FileManager.default.createDirectory(at: incompleteDir, withIntermediateDirectories: true)
+        let incompleteURL = incompleteDir.appendingPathComponent("incomplete_diff.png")
+        try ModelTestImage.writePNG([Float](repeating: 0.4, count: 3 * 128 * 128), channels: 3, width: 128, height: 128, to: incompleteURL)
+        try ImageMetadataStore.write(.init(pairingKey: "cobble_incomplete", role: .diffuse, category: "Bricks"), to: incompleteURL)
+        originalHashes[incompleteURL] = try NativeFileHash.sha256(incompleteURL)
+
+        let project = try LoomProject(sourceFolder: root)
+        let datasetID = ImageMetadataStore.categoryID("Bricks")
+        let snapshot = try await project.snapshot()
+
+        var settings = DiffuseGeneratorSettings()
+        settings.architectureMode = .singleStep
+        settings.targetMode = .jointPBR
+        settings.imageSize = 128
+        settings.sourceResolutionLevels = 1
+        settings.cropsPerHighResImage = 1
+        settings.width = 8
+        settings.gradientAccumulationSteps = 1
+        settings.epochs = 1
+        settings.seed = 9
+
+        let plan = DiffuseGeneratorPlan.plan(images: snapshot.images, datasetID: datasetID, settings: settings)
+        XCTAssertTrue(plan.samples.first?.normalFile != nil)
+        XCTAssertEqual(plan.sourceMaterialCount, 2)
+        XCTAssertEqual(plan.trainingMaterialCount, 1)
+        XCTAssertEqual(plan.trainingCount, 1)
+        XCTAssertEqual(plan.unavailableMaterialCount, 1)
+
+        let run = try await project.trainDiffuseGenerator(datasetID: datasetID, settings: settings) { _ in }
+        XCTAssertEqual(run.resolvedTargetMode, .jointPBR)
+        XCTAssertEqual(run.product, NativeModelProduct.pbrFlowV2.rawValue)
+        XCTAssertEqual(run.architecture, NativeArchitecture.pbrFlowUNetV2Identifier)
+
+        let result = try await project.generateMaterial(
+            runID: run.id, source: .model, seed: 55, size: 1024, steps: 2, exportLinearEXR: true
+        ) { _ in }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: result.diffusePNG.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: try XCTUnwrap(result.diffuseLinearEXR).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: try XCTUnwrap(result.normalEXR).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: try XCTUnwrap(result.normalPreviewPNG).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: try XCTUnwrap(result.roughnessEXR).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: try XCTUnwrap(result.roughnessPreviewPNG).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: try XCTUnwrap(result.heightEXR).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: try XCTUnwrap(result.heightPreviewPNG).path))
+
+        let normalPreview = try NativeImages.readRGB(from: try XCTUnwrap(result.normalPreviewPNG))
+        XCTAssertEqual(normalPreview.width, 1024)
+        XCTAssertEqual(normalPreview.height, 1024)
+        for (url, expectedHash) in originalHashes {
+            XCTAssertEqual(try NativeFileHash.sha256(url), expectedHash)
+        }
+    }
+
+    func testFlowV2CascadedTwoStageTrainingPreviewAndExactResume() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("flowv2-cascade-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for i in 0..<2 {
+            let folder = root.appendingPathComponent("Stone_\(i)")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let url = folder.appendingPathComponent("stone\(i)_diff.png")
+            let rgb = (0..<(3 * 256 * 256)).map { Float(($0 + i * 23) % 59) / 59 }
+            try ModelTestImage.writePNG(rgb, channels: 3, width: 256, height: 256, to: url)
+            try ImageMetadataStore.write(.init(pairingKey: "stone_\(i)", role: .diffuse, category: "Stone"), to: url)
+        }
+
+        let project = try LoomProject(sourceFolder: root)
+        let datasetID = ImageMetadataStore.categoryID("Stone")
+        var settings = DiffuseGeneratorSettings()
+        settings.architectureMode = .cascaded
+        settings.targetMode = .diffuseOnly
+        settings.imageSize = 256
+        settings.sourceResolutionLevels = 1
+        settings.cropsPerHighResImage = 1
+        settings.width = 8
+        settings.refinerWidth = 8
+        settings.epochs = 2        // 4 base updates (2 images * 2 epochs)
+        settings.refinerEpochs = 1 // 2 refiner updates (2 images * 1 epoch)
+        settings.gradientAccumulationSteps = 1
+        settings.seed = 42
+
+        // Save & Stop during Stage 1 (base) -> Stage 1 preview generation -> exact resume through Stage 2
+        let queuedStop = OSAllocatedUnfairLock(initialState: false)
+        let stopTask = OSAllocatedUnfairLock<Task<TrainingCheckpointReceipt, Error>?>(initialState: nil)
+        var partialID: String?
+        do {
+            _ = try await project.trainDiffuseGenerator(datasetID: datasetID, settings: settings, start: .fresh) { event in
+                if event.type == "progress", (event.update ?? 0) >= 1 {
+                    let trigger = queuedStop.withLock { state -> Bool in
+                        guard !state else { return false }
+                        state = true
+                        return true
+                    }
+                    if trigger {
+                        stopTask.withLock {
+                            $0 = Task { @MainActor in try await project.saveTrainingCheckpoint(stopAfterSaving: true) }
+                        }
+                    }
+                }
+            }
+            XCTFail("Expected TrainingSavedStop during Stage 1")
+        } catch let stop as TrainingSavedStop {
+            partialID = stop.runID
+        }
+        let stoppedID = try XCTUnwrap(partialID)
+        let stopReceipt = try await XCTUnwrap(stopTask.withLock { $0 }).value
+        XCTAssertTrue(stopReceipt.stopped)
+
+        let partialDir = project.projectFolder.appendingPathComponent("diffuse-generators/\(stoppedID)")
+        let stoppedDescriptor = try ExperimentalRunFiles.checkpointDescriptor(
+            in: partialDir, projectID: await project.document.id,
+            expectedProducts: DiffuseGeneratorRun.validProducts,
+            expectedArchitectures: DiffuseGeneratorRun.validArchitectures
+        )
+        XCTAssertEqual(stoppedDescriptor["stage"] as? String, "base")
+
+        let stage1Preview = try await project.generateMaterial(
+            runID: stoppedID, source: .checkpoint, seed: 11, size: 1024, steps: 2, exportLinearEXR: false
+        ) { _ in }
+        XCTAssertTrue(stage1Preview.isBaseStagePreview)
+        XCTAssertEqual(stage1Preview.width, 256)
+        XCTAssertEqual(stage1Preview.height, 256)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: stage1Preview.diffusePNG.path))
+
+        let resumed = try await project.trainDiffuseGenerator(
+            datasetID: datasetID, settings: settings, start: .checkpoint(runID: stoppedID), runLabel: "Cascaded Complete"
+        ) { _ in }
+        XCTAssertEqual(resumed.resolvedArchitectureMode, .cascaded)
+        XCTAssertEqual(resumed.product, NativeModelProduct.diffuseCascadeRefinerV2.rawValue)
+        XCTAssertEqual(resumed.architecture, NativeArchitecture.diffuseCascadeRefinerV2Identifier)
+        XCTAssertEqual(resumed.baseArchitecture, NativeArchitecture.diffuseCascadeBaseV2Identifier)
+        XCTAssertNotNil(resumed.baseWeightsSHA256)
+        XCTAssertNotNil(resumed.baseCoreMLSHA256)
+        XCTAssertGreaterThan(resumed.updates, stopReceipt.completedUpdates)
+
+        let fullSample = try await project.generateMaterial(
+            runID: resumed.id, source: .model, seed: 11, size: 1024, steps: 2, exportLinearEXR: true
+        ) { _ in }
+        XCTAssertFalse(fullSample.isBaseStagePreview)
+        XCTAssertEqual(fullSample.width, 1024)
+        XCTAssertEqual(fullSample.height, 1024)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fullSample.diffusePNG.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: try XCTUnwrap(fullSample.diffuseLinearEXR).path))
     }
 }

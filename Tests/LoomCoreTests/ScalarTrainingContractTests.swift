@@ -24,7 +24,7 @@ final class ScalarTrainingContractTests: XCTestCase {
     func testSavedObjectiveIDsRoundTripAndUnknownIDsAreRejected() throws {
         let architecture = try NativeArchitecture(mapKind: "roughness", width: 8, blocks: 1)
         let descriptor: [String: Any] = ["architecture": architecture.identifier, "architecture_config": architecture.descriptor]
-        for objective in NativeScalarLoss.allCases where objective != .linearDetailV1 {
+        for objective in NativeScalarLoss.allCases where objective != .linearDetailV1 && !objective.isFlowV2Objective {
             let settings = TrainingSettings(imageSize: 32, modelWidth: 8, modelBlocks: 1,
                 modelArchitecture: architecture.identifier, scalarLoss: objective)
             let record = NativeFactoryTraining.settingsJSON(settings)
@@ -34,6 +34,11 @@ final class ScalarTrainingContractTests: XCTestCase {
             modelArchitecture: architecture.identifier))
         unsupported["scalar_loss"] = "unknown-objective"
         XCTAssertNil(TrainingRunFiles.settings(from: unsupported, descriptor: descriptor))
+
+        var flowObjective = NativeFactoryTraining.settingsJSON(TrainingSettings(imageSize: 32, modelWidth: 8, modelBlocks: 1,
+            modelArchitecture: architecture.identifier))
+        flowObjective["scalar_loss"] = NativeScalarLoss.flowVelocityMSEV2.rawValue
+        XCTAssertNil(TrainingRunFiles.settings(from: flowObjective, descriptor: descriptor))
     }
 
 }

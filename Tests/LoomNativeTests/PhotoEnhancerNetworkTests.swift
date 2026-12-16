@@ -6,7 +6,7 @@ import XCTest
 
 final class PhotoEnhancerNetworkTests: XCTestCase {
     func testProductAndConstructorContractsCannotCrossWireMaterialAndRGB() throws {
-        for product in NativeModelProduct.allCases where product != .diffuseGenerator && product != .missingMapsReplacer {
+        for product in NativeModelProduct.allCases where !product.isGenerator && product != .missingMapsReplacer {
             let identifier = product.isPhoto ? NativeArchitecture.photoCompactIdentifier : NativeArchitecture.compactIdentifier
             let architecture = try NativeArchitecture(mapKind: product.rawValue, width: 32, blocks: 1, identifier: identifier)
             XCTAssertEqual(architecture.outputChannels, product.channels)

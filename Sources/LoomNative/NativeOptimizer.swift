@@ -10,9 +10,14 @@ public enum NativeScalarLoss: String, Codable, CaseIterable, Sendable {
     case linearDetailV1 = "linear-detail-v1"
     case squaredStructureV1 = "squared-structure-v1"
     case sharpDetailV2 = "sharp-detail-v2"
+    case flowVelocityMSEV2 = "flow-velocity-mse-v2"
 
     public var isCompactObjective: Bool {
         self == .linearDetailV1 || self == .squaredStructureV1 || self == .sharpDetailV2
+    }
+
+    public var isFlowV2Objective: Bool {
+        self == .flowVelocityMSEV2
     }
 
     public var displayName: String {
@@ -23,6 +28,7 @@ public enum NativeScalarLoss: String, Codable, CaseIterable, Sendable {
         case .linearDetailV1: "Linear L1 + Detail"
         case .squaredStructureV1: "Squared Structure (experimental)"
         case .sharpDetailV2: "Multi-Scale & Diagonal L1 (experimental)"
+        case .flowVelocityMSEV2: "Rectified-Flow Velocity MSE"
         }
     }
 }

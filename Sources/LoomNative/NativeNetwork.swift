@@ -14,6 +14,12 @@ public enum NativeTrainingError: Error, LocalizedError {
 /// learned convolution kernels use OIHW, including pyramid-v1's lower scales.
 public struct NativeArchitecture: Sendable, Equatable {
     public static let diffuseFlowIdentifier = "loom-factory-diffuse-flow-v1"
+    public static let diffuseFlowUNetV2Identifier = "loom-factory-diffuse-flow-unet-v2"
+    public static let diffuseCascadeBaseV2Identifier = "loom-factory-diffuse-cascade-base-v2"
+    public static let diffuseCascadeRefinerV2Identifier = "loom-factory-diffuse-cascade-refiner-v2"
+    public static let pbrFlowUNetV2Identifier = "loom-factory-pbr-flow-unet-v2"
+    public static let pbrCascadeBaseV2Identifier = "loom-factory-pbr-cascade-base-v2"
+    public static let pbrCascadeRefinerV2Identifier = "loom-factory-pbr-cascade-refiner-v2"
     public static let missingMapsCompactIdentifier = "loom-factory-missing-maps-compact-v1"
     public static let identifier = "loom-factory-material-residual-v1"
     /// A distinct inference identity: negative hidden features retain a 0.1
@@ -32,16 +38,24 @@ public struct NativeArchitecture: Sendable, Equatable {
     public let width: Int
     public let blocks: Int
     public var product: NativeModelProduct { NativeModelProduct(rawValue: mapKind)! }
-    public var isGenerator: Bool { product == .diffuseGenerator }
+    public var isGenerator: Bool { product.isGenerator }
+    public var isFlowV2: Bool { product.isFlowV2Generator }
+    public var isLegacyCompactGenerator: Bool { identifier == Self.diffuseFlowIdentifier }
     public var isMissingMaps: Bool { product == .missingMapsReplacer }
     public var isPhoto: Bool { product.isPhoto }
     public var outputChannels: Int { product.channels }
     public var outputName: String { product.outputName }
+    public var flowSpec: NativeFlowNetwork.Spec? { NativeFlowNetwork.spec(for: identifier) }
     public init(mapKind: String, width: Int, blocks: Int, identifier: String = Self.identifier) throws {
         guard let product = NativeModelProduct(rawValue: mapKind), product.constructors.contains(identifier), (1...512).contains(width), (1...64).contains(blocks),
               ![Self.compactIdentifier, Self.compactV2Identifier, Self.compactV2SharedIdentifier, Self.photoCompactIdentifier,
                 Self.diffuseFlowIdentifier, Self.missingMapsCompactIdentifier].contains(identifier) || blocks == 1 else {
             throw NativeTrainingError.invalid("Unsupported native architecture identity, map kind, or dimensions.")
+        }
+        if product.isFlowV2Generator {
+            guard blocks == 1, (8...256).contains(width), width.isMultiple(of: 8) else {
+                throw NativeTrainingError.invalid("Flow U-Net v2 requires blocks == 1 and channel width 8–256 as a multiple of 8.")
+            }
         }
         self.identifier = identifier; self.mapKind = mapKind; self.width = width; self.blocks = blocks
     }
@@ -59,6 +73,7 @@ public struct NativeArchitecture: Sendable, Equatable {
     public var isFullResolutionResidual: Bool { identifier == Self.identifier || isResidualV2 }
     public var residualNegativeSlope: Double { isResidualV2 ? 0.1 : 0 }
     public var parameterShapes: [String: [Int]] {
+        if let flowSpec { return NativeFlowNetwork.parameterShapes(width: width, spec: flowSpec) }
         if isCompactV2 {
             return NativeCompactNetwork.v2ParameterShapes(width: width, inputChannels: product.inputChannels,
                 outputChannels: outputChannels, sharedUpsampling: usesSharedUpsampling)
@@ -85,6 +100,7 @@ public struct NativeArchitecture: Sendable, Equatable {
         return shapes
     }
     public var convolutionNames: [String] {
+        if let flowSpec { return NativeFlowNetwork.convolutionNames(spec: flowSpec) }
         if isCompactV2 { return NativeCompactNetwork.v2ConvolutionNames }
         if isCompact { return NativeCompactNetwork.convolutionNames }
         return ["input"] + (isPyramid ? ["encoder.half", "encoder.quarter"] : [])
@@ -115,11 +131,15 @@ public struct NativeArchitecture: Sendable, Equatable {
     public var adaptableConvolutionNames: [String] {
         (isGenerator || isMissingMaps) ? [] : isCompact ? convolutionNames.filter { !$0.hasSuffix(".depthwise") } : convolutionNames
     }
-    public var usesLinearOutput: Bool { isCompact }
+    public var usesLinearOutput: Bool { isCompact || isFlowV2 }
     /// Compact's three unpadded stride-two levels require exact multiples of
-    /// eight. Unsupported grids fail rather than resizing or padding images.
+    /// eight; Flow v2 requires exact multiples of its patch/downsample grid.
     public func supportsGrid(height: Int, width: Int) -> Bool {
-        !isCompact || (height >= 32 && width >= 32 && height % 8 == 0 && width % 8 == 0)
+        if let flowSpec {
+            return height >= flowSpec.minimumGridSize && width >= flowSpec.minimumGridSize
+                && height.isMultiple(of: flowSpec.gridMultiple) && width.isMultiple(of: flowSpec.gridMultiple)
+        }
+        return !isCompact || (height >= 32 && width >= 32 && height % 8 == 0 && width % 8 == 0)
     }
     public var parameterCount: Int { parameterShapes.values.reduce(0) { $0 + $1.reduce(1, *) } }
     public var descriptor: [String: Any] {
@@ -156,6 +176,36 @@ public struct NativeArchitecture: Sendable, Equatable {
             result["minimum_grid_size"] = 32
             result["normal_output_transform"] = "none"
             result["lora_scope"] = (isGenerator || isMissingMaps) ? "unsupported-v1" : "dense-convolutions-only"
+        } else if let flowSpec {
+            result["output"] = "float32 NCHW rectified-flow velocity"
+            result["head_activation"] = "linear"
+            result["padding"] = "circular-wrap-v1"
+            result["patch_size"] = flowSpec.patchSize
+            result["scale_channels"] = flowSpec.channelMultipliers.map { width * $0 }
+            result["groups"] = flowSpec.groups
+            result["bottleneck_attention_heads"] = flowSpec.useBottleneckAttention ? flowSpec.attentionHeads : 0
+            result["time_embedding"] = "sinusoidal-64-silu-adagn-v1"
+            result["grid_multiple"] = flowSpec.gridMultiple
+            result["minimum_grid_size"] = flowSpec.minimumGridSize
+            result["lora_scope"] = "unsupported-v1"
+            result["product"] = mapKind
+            result["sampler"] = "rectified-flow-heun-v2"
+            if product.isPBRGenerator {
+                result["input"] = product.isCascadeRefiner
+                    ? "NCHW float32 [noisy_pbr(8), cond_pbr(8), time(1)]"
+                    : "NCHW float32 [noisy_pbr(8), time(1)]"
+                result["channels_layout"] = [
+                    "diffuse": [0, 1, 2],
+                    "normal": [3, 4, 5],
+                    "roughness": [6],
+                    "depth": [7]
+                ]
+                result["normal_convention"] = "OpenGL"
+            } else {
+                result["input"] = product.isCascadeRefiner
+                    ? "NCHW float32 [noisy_srgb(3), cond_srgb(3), time(1)]"
+                    : "NCHW float32 [noisy_srgb(3), time(1)]"
+            }
         } else if isCompact {
             result["output"] = "float32 NCHW raw linear values"
             result["head_activation"] = "linear"
@@ -261,6 +311,9 @@ extension MPSGraph {
     func materialLogits(input: MPSGraphTensor, architecture: NativeArchitecture,
                         parameters: [String: MPSGraphTensor], adapter: NativeAdapterConfiguration?,
                         channelsLast: Bool = false) -> MPSGraphTensor {
+        if architecture.isFlowV2 {
+            return flowUNetNetwork(input: input, architecture: architecture, parameters: parameters)
+        }
         if architecture.isCompact {
             let residual = compactMaterialNetwork(input: input, architecture: architecture, parameters: parameters,
                 adapter: adapter, channelsLast: channelsLast)

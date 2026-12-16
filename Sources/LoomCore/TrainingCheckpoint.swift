@@ -86,6 +86,7 @@ extension LoomProject {
                   let size = savedSettings["image_size"] as? Int, (32...8192).contains(size),
                   let native = try? TrainingRunFiles.nativeArchitecture(from: descriptor, map: map),
                   native.identifier == architectureID, native.width == width, native.blocks == blocks,
+                  !scalarLoss.isFlowV2Objective,
                   !native.isCompact || (scalarLoss.isCompactObjective && size % 8 == 0) else { return nil }
             if requiresWeights {
                 guard let weights = try? TrainingRunFiles.containedFile(descriptor["weights_path"] as? String ?? "checkpoint.safetensors", directory: directory),

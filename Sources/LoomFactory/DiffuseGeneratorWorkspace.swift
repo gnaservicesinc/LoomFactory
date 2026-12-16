@@ -10,6 +10,105 @@ struct DiffuseGeneratorWorkspace: View {
     @State private var size = 1024
     @State private var steps = 32
     @State private var managedRunID = ""
+    @State private var customWidth = false
+    @State private var exportLinearEXR = true
+
+    private static let flowWidthPresets = [16, 24, 32, 48, 64]
+
+    @ViewBuilder
+    private func flowV2ArchitectureControls(configured: DiffuseGeneratorSettings) -> some View {
+        let locked = model.continuingGenerator
+        let widthBinding = Binding(
+            get: { configured.width },
+            set: { model.generatorSettings.width = max(8, ($0 / 8) * 8) }
+        )
+        let isPreset = Self.flowWidthPresets.contains(configured.width)
+        VStack(alignment: .leading, spacing: 8) {
+            Picker("Base channels", selection: Binding(
+                get: { isPreset && !customWidth ? configured.width : -1 },
+                set: { choice in
+                    if choice == -1 {
+                        customWidth = true
+                    } else {
+                        customWidth = false
+                        widthBinding.wrappedValue = choice
+                    }
+                }
+            )) {
+                ForEach(Self.flowWidthPresets, id: \.self) { value in
+                    Text("\(value)").tag(value)
+                }
+                Text("Custom").tag(-1)
+            }
+            .disabled(locked)
+            .accessibilityIdentifier("diffuse.width")
+
+            if !isPreset || customWidth {
+                Stepper(
+                    "Custom channels: \(configured.width)",
+                    value: widthBinding,
+                    in: 8...128,
+                    step: 8
+                )
+                .disabled(locked)
+            }
+
+            if configured.architectureMode == .cascaded {
+                Picker("Refiner channels", selection: Binding(
+                    get: { configured.refinerWidth },
+                    set: { model.generatorSettings.refinerWidth = $0 }
+                )) {
+                    ForEach(Self.flowWidthPresets, id: \.self) { value in
+                        Text("\(value)").tag(value)
+                    }
+                }
+                .disabled(locked)
+                .accessibilityIdentifier("diffuse.refinerWidth")
+
+                Stepper(
+                    "Refiner epochs: \(configured.refinerEpochs)",
+                    value: $model.generatorSettings.refinerEpochs,
+                    in: 0...2000,
+                    step: 10
+                )
+                .accessibilityIdentifier("diffuse.refinerEpochs")
+
+                Text("Epochs train the \(configured.baseSize)×\(configured.baseSize) base model; Refiner epochs train the \(configured.imageSize)×\(configured.imageSize) detail refiner.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text("Base \(configured.baseParameterCount().formatted()) + Refiner \(configured.refinerParameterCount().formatted()) = \(configured.parameterCount().formatted()) parameters")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("\(configured.parameterCount().formatted()) parameters · 4×4 DCR native Flow U-Net v2")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func previewTile(title: String, url: URL?) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+            if let url, let image = NSImage(contentsOf: url) {
+                Image(nsImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(maxHeight: 160)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                Text(url.lastPathComponent)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            } else {
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(.quaternary)
+                    .frame(height: 120)
+            }
+        }
+    }
 
     private var versions: [DiffuseGeneratorVersion] { model.scopedGeneratorVersions }
     private var usableVersions: [DiffuseGeneratorVersion] { versions.filter(\.canGenerate) }
@@ -29,7 +128,10 @@ struct DiffuseGeneratorWorkspace: View {
     private var savedRunSummaries: [ExperimentalSavedRunSummary] {
         versions.map { version in
             let s = version.settings
-            let summary = "\(s.optimizer.displayName) · LR \(ModelVersionPresentation.number(s.learningRate)) · batch \(s.batchSize) × \(s.gradientAccumulationSteps) · \(s.imageSize) px · \(s.width) channels"
+            let stageText = s.architectureMode == .cascaded
+                ? "\(s.width)/\(s.refinerWidth) ch"
+                : "\(s.width) ch"
+            let summary = "\(s.architectureMode.shortName) · \(s.targetMode.shortName) · \(s.optimizer.displayName) · LR \(ModelVersionPresentation.number(s.learningRate)) · batch \(s.batchSize) × \(s.gradientAccumulationSteps) · \(s.imageSize) px · \(stageText)"
             return ExperimentalSavedRunSummary(
                 id: version.id,
                 directory: version.directory,
@@ -69,7 +171,7 @@ struct DiffuseGeneratorWorkspace: View {
 
         HStack(alignment: .top, spacing: FactoryStyle.spacing) {
             ScrollView {
-                FactoryPanel("Category diffuse generator", subtitle: "Experimental · Compact NAF v2.1 flow matching on one material category.") {
+                FactoryPanel("Category material generator", subtitle: "Experimental · Flow matching generator for diffuse or aligned 4-map PBR materials on one category.") {
                     VStack(alignment: .leading, spacing: 7) {
                         Text("Category").font(.caption.weight(.medium)).foregroundStyle(.secondary)
                         Picker("Category", selection: $model.generatorCategory) {
@@ -145,17 +247,52 @@ struct DiffuseGeneratorWorkspace: View {
                             onRestoreSettings: { model.restoreSelectedGeneratorSettings() }
                         )
 
-                        CompactModelArchitectureControls(
-                            width: Binding(
-                                get: { configured.width },
-                                set: { model.generatorSettings.width = $0 }
-                            ),
-                            identifierPrefix: "diffuse",
-                            locked: model.continuingGenerator,
-                            parameterCountForWidth: { w in
-                                var copy = configured; copy.width = w
-                                return copy.parameterCount()
-                            })
+                        let architectureChoices = configured.architectureMode == .legacyCompact
+                            ? DiffuseGeneratorArchitectureMode.allCases
+                            : DiffuseGeneratorArchitectureMode.selectableCases
+                        Picker("Architecture", selection: Binding(
+                            get: { configured.architectureMode },
+                            set: { model.generatorSettings.architectureMode = $0 }
+                        )) {
+                            ForEach(architectureChoices, id: \.self) { mode in
+                                Text(mode.displayName).tag(mode)
+                            }
+                        }
+                        .disabled(model.continuingGenerator)
+                        .accessibilityIdentifier("diffuse.architectureMode")
+
+                        Picker("Targets", selection: Binding(
+                            get: { configured.targetMode },
+                            set: { model.generatorSettings.targetMode = $0 }
+                        )) {
+                            ForEach(DiffuseGeneratorTargetMode.allCases, id: \.self) { target in
+                                Text(target.displayName).tag(target)
+                            }
+                        }
+                        .disabled(model.continuingGenerator)
+                        .accessibilityIdentifier("diffuse.targetMode")
+
+                        Text(configured.targetMode == .jointPBR
+                             ? "Generates aligned diffuse, OpenGL normal, roughness, and height maps in one 8-channel model."
+                             : "Generates diffuse RGB and optionally exports a 32-bit linear Float32 EXR to pass to normal, roughness, and height models.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        if configured.architectureMode == .legacyCompact {
+                            CompactModelArchitectureControls(
+                                width: Binding(
+                                    get: { configured.width },
+                                    set: { model.generatorSettings.width = $0 }
+                                ),
+                                identifierPrefix: "diffuse",
+                                locked: model.continuingGenerator,
+                                parameterCountForWidth: { w in
+                                    var copy = configured; copy.width = w
+                                    return copy.parameterCount()
+                                })
+                        } else {
+                            flowV2ArchitectureControls(configured: configured)
+                        }
                     }
 
                     TrainingFormSection(title: "Optimizer and batches", symbol: "slider.horizontal.3", disabled: model.busy) {
@@ -178,7 +315,7 @@ struct DiffuseGeneratorWorkspace: View {
                             exportEMAWeights: $model.generatorSettings.exportEMAWeights,
                             identifierPrefix: "diffuse",
                             supportsValidation: false,
-                            batchItemPlural: "diffuse maps")
+                            batchItemPlural: configured.targetMode == .jointPBR ? "aligned PBR sets" : "diffuse maps")
                     }
 
                     TrainingFormSection(title: "Run", symbol: "play.circle", disabled: model.busy) {
@@ -195,7 +332,9 @@ struct DiffuseGeneratorWorkspace: View {
                             seedDetail: "-1 chooses a new system seed on every start or resume, with a fresh optimizer and image order. Set a fixed seed to resume compatible checkpoint optimizer state. Separate from Draw seed.",
                             onPrepareSources: { model.prepareGeneratorSources() },
                             prepareSourcesDisabled: model.generatorCategory.isEmpty || model.generatorCategoryIsClosed || model.busy || issue != nil,
-                            prepareSourcesDetail: "Check and download missing Poly Haven diffuse maps for this category, then refresh counts.")
+                            prepareSourcesDetail: configured.targetMode == .jointPBR
+                                ? "Check and download missing Poly Haven diffuse, normal, roughness, and height maps for this category, then refresh counts."
+                                : "Check and download missing Poly Haven diffuse maps for this category, then refresh counts.")
                     }
 
                     TrainingFormSection(title: "Crops and image order", symbol: "crop.rotate", disabled: model.busy) {
@@ -206,6 +345,13 @@ struct DiffuseGeneratorWorkspace: View {
                             augmentationRefresh: $model.generatorSettings.augmentationRefresh,
                             flipNote: "Random flips choose horizontal and vertical directions per sample.",
                             identifierPrefix: "diffuse")
+                        if configured.architectureMode != .legacyCompact {
+                            Toggle("Seamless circular roll", isOn: $model.generatorSettings.circularRoll)
+                                .accessibilityIdentifier("diffuse.circularRoll")
+                            Text("Toroidally wraps tileable textures along axes matching the training crop size during training.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
 
                     TrainingFormSection(title: "Learning-rate schedule", symbol: "chart.xyaxis.line", disabled: model.busy) {
@@ -228,7 +374,7 @@ struct DiffuseGeneratorWorkspace: View {
                             optimizer: configured.optimizer,
                             batchSize: configured.batchSize,
                             accumulation: configured.gradientAccumulationSteps,
-                            epochs: configured.epochs,
+                            epochs: configured.totalPlannedEpochs,
                             trainingCount: plan.trainingCount,
                             trainingMaterials: plan.trainingMaterialCount,
                             validationCount: 0,
@@ -243,12 +389,12 @@ struct DiffuseGeneratorWorkspace: View {
                             shuffleEachEpoch: configured.shuffleEachEpoch,
                             flipCrops: configured.flipCrops,
                             augmentationRefresh: configured.augmentationRefresh,
-                            itemSingular: "diffuse map",
-                            itemPlural: "diffuse maps",
+                            itemSingular: configured.targetMode == .jointPBR ? "aligned PBR set" : "diffuse map",
+                            itemPlural: configured.targetMode == .jointPBR ? "aligned PBR sets" : "diffuse maps",
                             identifierPrefix: "diffuse",
                             showValidation: false,
-                            batchItemSingular: "diffuse map",
-                            batchItemPlural: "diffuse maps")
+                            batchItemSingular: configured.targetMode == .jointPBR ? "aligned PBR set" : "diffuse map",
+                            batchItemPlural: configured.targetMode == .jointPBR ? "aligned PBR sets" : "diffuse maps")
                     }
 
                     if let issue {
@@ -282,7 +428,12 @@ struct DiffuseGeneratorWorkspace: View {
                         RunPanel(model: model)
                     }
 
-                    FactoryPanel("Generate a diffuse map", subtitle: "Start with noise and integrate with Heun sampling. Saves a 16-bit PNG.") {
+                    FactoryPanel(
+                        current?.settings.targetMode == .jointPBR ? "Generate PBR material" : "Generate a diffuse map",
+                        subtitle: current?.settings.targetMode == .jointPBR
+                            ? "Integrate with Heun sampling. Saves 16-bit PNG previews plus 32-bit linear Float32 EXR maps."
+                            : "Start with noise and integrate with Heun sampling. Saves a 16-bit sRGB PNG and optional 32-bit linear EXR."
+                    ) {
                         if let version = current, let source = effectiveWeightSource {
                             Picker("Model", selection: Binding(get: { version.id }, set: { model.generatorRunID = $0 })) {
                                 ForEach(usableVersions) { choice in
@@ -292,8 +443,10 @@ struct DiffuseGeneratorWorkspace: View {
                                 }
                             }
                             .disabled(model.testControlsLocked)
-                            let seedText = version.requestedSeed == -1 ? "\(version.settings.seed) (from −1)" : String(version.settings.seed)
-                            Text("\(version.materialCount) materials · \(version.settings.imageSize.formatted()) px · width \(version.settings.width) · seed \(seedText)")
+                            let s = version.settings
+                            let seedText = version.requestedSeed == -1 ? "\(s.seed) (from −1)" : String(s.seed)
+                            let archDetail = s.architectureMode == .cascaded ? "\(s.width)/\(s.refinerWidth) ch" : "width \(s.width)"
+                            Text("\(version.materialCount) materials · \(s.architectureMode.shortName) · \(s.targetMode.shortName) · \(s.imageSize.formatted()) px · \(archDetail) · seed \(seedText)")
                                 .font(.caption).textSelection(.enabled)
 
                             ExperimentalWeightSourcePicker(
@@ -311,13 +464,26 @@ struct DiffuseGeneratorWorkspace: View {
                                 GridRow { Text("Draw seed"); number("Draw seed", $seed) }
                             }
                             .disabled(model.testControlsLocked)
+                            Toggle("Also export 32-bit linear EXR", isOn: $exportLinearEXR)
+                                .accessibilityIdentifier("diffuse.exportLinearEXR")
+                                .onAppear {
+                                    exportLinearEXR = model.generatorSettings.exportLinearEXR
+                                }
+                                .onChange(of: exportLinearEXR) { _, newValue in
+                                    model.generatorSettings.exportLinearEXR = newValue
+                                }
                             Text("Choose 2–128 steps. Leave Draw seed at −1 to sample a different map each time.")
                                 .font(.caption).foregroundStyle(.secondary)
-                            FactoryActionButton(title: "Generate Diffuse", symbol: "dice", prominent: true) {
+                            FactoryActionButton(
+                                title: version.settings.targetMode == .jointPBR ? "Generate PBR Material" : "Generate Diffuse",
+                                symbol: "dice",
+                                prominent: true
+                            ) {
                                 model.generateDiffuse(
                                     version: version, source: source,
                                     checkpointID: model.generatorCheckpointID,
-                                    seed: seed, size: size, steps: steps
+                                    seed: seed, size: size, steps: steps,
+                                    exportLinearEXR: exportLinearEXR
                                 )
                             }.disabled(model.testControlsLocked || seed < -1 || !(2...128).contains(steps)).accessibilityIdentifier("diffuse.generate")
 
@@ -332,9 +498,40 @@ struct DiffuseGeneratorWorkspace: View {
                                 }
                             }
 
-                            if let file = model.generatedDiffuse,
-                               file.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent == version.id,
-                               let image = NSImage(contentsOf: file) {
+                            if let result = model.generatedMaterialResult,
+                               result.runID == version.id {
+                                if result.isBaseStagePreview {
+                                    Text("Stage 1 base preview (refiner not trained yet; generated at \(result.width)×\(result.height)).")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                if result.normalPreviewPNG != nil || result.roughnessPreviewPNG != nil || result.heightPreviewPNG != nil {
+                                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                                        previewTile(title: "Diffuse", url: result.diffusePNG)
+                                        previewTile(title: "Normal (OpenGL)", url: result.normalPreviewPNG)
+                                        previewTile(title: "Roughness", url: result.roughnessPreviewPNG)
+                                        previewTile(title: "Height", url: result.heightPreviewPNG)
+                                    }
+                                    HStack(spacing: 12) {
+                                        Button("Show Output Folder in Finder") { model.reveal(result.outputDirectory) }
+                                        Button("Show Diffuse PNG in Finder") { model.reveal(result.diffusePNG) }
+                                        if let exr = result.diffuseLinearEXR {
+                                            Button("Show 32-bit EXR in Finder") { model.reveal(exr) }
+                                        }
+                                    }
+                                } else if let image = NSImage(contentsOf: result.diffusePNG) {
+                                    Image(nsImage: image).resizable().aspectRatio(contentMode: .fit).frame(maxHeight: 320)
+                                    Text(result.diffusePNG.lastPathComponent).font(.caption).textSelection(.enabled)
+                                    HStack(spacing: 12) {
+                                        Button("Show PNG in Finder") { model.reveal(result.diffusePNG) }
+                                        if let exr = result.diffuseLinearEXR {
+                                            Button("Show 32-bit EXR in Finder") { model.reveal(exr) }
+                                        }
+                                    }
+                                }
+                            } else if let file = model.generatedDiffuse,
+                                      file.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent == version.id,
+                                      let image = NSImage(contentsOf: file) {
                                 Image(nsImage: image).resizable().aspectRatio(contentMode: .fit).frame(maxHeight: 320)
                                 Text(file.lastPathComponent).font(.caption).textSelection(.enabled)
                                 Button("Show PNG in Finder") { model.reveal(file) }
@@ -357,17 +554,23 @@ struct DiffuseGeneratorWorkspace: View {
     }
 
     private func readinessCard(plan: DiffuseGeneratorPlan?) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
+        let targetMode = model.effectiveGeneratorSettings.targetMode
+        return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 9) {
                 Image(systemName: "square.stack.3d.up").foregroundStyle(FactoryStyle.accent)
                 if let dataset = selectedDataset, let plan {
-                    Text("\(plan.totalSampleCount.formatted()) diffuse \(plan.totalSampleCount == 1 ? "map" : "maps") ready in \(dataset.name)")
+                    let noun = targetMode == .jointPBR
+                        ? (plan.totalSampleCount == 1 ? "aligned PBR set" : "aligned PBR sets")
+                        : (plan.totalSampleCount == 1 ? "diffuse map" : "diffuse maps")
+                    Text("\(plan.totalSampleCount.formatted()) \(noun) ready in \(dataset.name)")
                         .font(.callout.weight(.medium))
                 } else {
                     Text("Choose the category to train.").font(.callout).foregroundStyle(.secondary)
                 }
             }
-            Text("Uses current non-ignored diffuse files tagged for this category at matching or larger native dimensions; originals are preserved.")
+            Text(targetMode == .jointPBR
+                 ? "Uses current non-ignored aligned diffuse, normal, roughness, and height sets tagged for this category at matching or larger native dimensions; originals are preserved."
+                 : "Uses current non-ignored diffuse files tagged for this category at matching or larger native dimensions; originals are preserved.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if let plan {
                 Divider().padding(.vertical, 4)
@@ -381,9 +584,11 @@ struct DiffuseGeneratorWorkspace: View {
                     excludedCount: plan.excludedCount,
                     unavailableMaterialCount: plan.unavailableMaterialCount,
                     resolutions: plan.resolutions,
-                    itemSingular: "diffuse map",
-                    itemPlural: "diffuse maps",
-                    footer: "Image files include all non-ignored and ignored maps in this category. Usable diffuse maps meet the training crop dimensions.",
+                    itemSingular: targetMode == .jointPBR ? "aligned PBR set" : "diffuse map",
+                    itemPlural: targetMode == .jointPBR ? "aligned PBR sets" : "diffuse maps",
+                    footer: targetMode == .jointPBR
+                        ? "Image files include all non-ignored and ignored maps in this category. Usable aligned PBR sets meet the training crop dimensions across all 4 map roles."
+                        : "Image files include all non-ignored and ignored maps in this category. Usable diffuse maps meet the training crop dimensions.",
                     identifierPrefix: "diffuse",
                     showValidation: false)
             }

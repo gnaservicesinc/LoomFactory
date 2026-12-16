@@ -1,6 +1,13 @@
 import MetalPerformanceShadersGraph
 
 extension MPSGraph {
+    /// Pure rectified-flow velocity MSE loss without finite-difference terms
+    /// that amplify i.i.d. Gaussian noise variance.
+    func flowVelocityMSELoss(prediction: MPSGraphTensor, target: MPSGraphTensor) -> MPSGraphTensor {
+        let residual = subtraction(prediction, target, name: nil)
+        return mean(of: multiplication(residual, residual, name: nil), axes: [0, 1, 2, 3], name: nil)
+    }
+
     /// Opt-in squared error for original pixels and signed differences across
     /// short and broad native offsets. No target resampling, normalization or
     /// variance/sharpness reward. Legacy linear-detail-v1 is unchanged.

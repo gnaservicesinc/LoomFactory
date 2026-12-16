@@ -262,7 +262,8 @@ extension LoomProject {
         if let issue = settings.validationIssue { throw LoomError(issue) }
         operationActive = true
         defer { operationActive = false }
-        return try await recoverSources(datasetID: datasetID, roles: [.diffuse],
+        let roles: [MapRole] = settings.targetMode == .jointPBR ? [.diffuse, .normal, .roughness, .depth] : [.diffuse]
+        return try await recoverSources(datasetID: datasetID, roles: roles,
             imageSize: settings.imageSize, sourceResolutionLevels: settings.sourceResolutionLevels, progress: progress)
     }
 

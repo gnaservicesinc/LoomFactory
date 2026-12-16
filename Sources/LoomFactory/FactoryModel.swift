@@ -61,6 +61,7 @@ final class FactoryModel {
     private(set) var generatorVersions = [DiffuseGeneratorVersion]()
     private(set) var generatorRuns = [DiffuseGeneratorRun]()
     private(set) var generatedDiffuse: URL?
+    private(set) var generatedMaterialResult: DiffuseGenerationResult?
     @ObservationIgnored private var cachedGeneratorPlan: (revision: Int, datasetID: String, settings: DiffuseGeneratorSettings, plan: DiffuseGeneratorPlan)?
     var missingMapsSettings: MissingMapsSettings {
         get { settings.missingMaps }
@@ -561,6 +562,7 @@ final class FactoryModel {
         generatorVersions = []
         generatorRuns = []
         generatedDiffuse = nil
+        generatedMaterialResult = nil
         cachedGeneratorPlan = nil
         missingMapsCategory = ""
         missingMapsRunID = ""
@@ -1397,7 +1399,7 @@ final class FactoryModel {
 
     func generatorPlan(for datasetID: String) -> DiffuseGeneratorPlan {
         let images = snapshot?.images ?? []
-        let config = generatorSettings
+        let config = effectiveGeneratorSettings
         if let cached = cachedGeneratorPlan,
            cached.revision == presentationRevision,
            cached.datasetID == datasetID,
@@ -1448,7 +1450,10 @@ final class FactoryModel {
     var effectiveGeneratorSettings: DiffuseGeneratorSettings {
         var resolved = generatorSettings
         if continuingGenerator, let saved = selectedGeneratorContinueVersion?.settings {
+            resolved.architectureMode = saved.architectureMode
+            resolved.targetMode = saved.targetMode
             resolved.width = saved.width
+            resolved.refinerWidth = saved.refinerWidth
             resolved.blocks = saved.blocks
         }
         return resolved
@@ -1622,7 +1627,8 @@ final class FactoryModel {
         guard !generatorCategory.isEmpty, !generatorCategoryIsClosed else { return }
         let dataset = generatorCategory, configured = effectiveGeneratorSettings, value = settings
         let onProgress = progressHandler()
-        perform("Preparing diffuse sources", clearEvents: true) { project in
+        let title = configured.targetMode == .jointPBR ? "Preparing PBR sources" : "Preparing diffuse sources"
+        perform(title, clearEvents: true) { project in
             try await project.updateSettings(value)
             _ = try await project.prepareDiffuseGeneratorSources(datasetID: dataset, settings: configured, progress: onProgress)
         }
@@ -1799,27 +1805,34 @@ final class FactoryModel {
         }
     }
 
-    func generateDiffuse(run: DiffuseGeneratorRun, seed: Int, size: Int, steps: Int) {
+    func generateDiffuse(run: DiffuseGeneratorRun, seed: Int, size: Int, steps: Int, exportLinearEXR: Bool? = nil) {
         let current = generation
-        performTest("Generating diffuse", usesTrainingWorker: true) { [weak self] project, onProgress in
-            let file = try await project.generateDiffuse(runID: run.id, source: .model,
-                                                         seed: seed, size: size, steps: steps, progress: onProgress)
+        let exportEXR = exportLinearEXR ?? generatorSettings.exportLinearEXR
+        performTest("Generating material", usesTrainingWorker: true) { [weak self] project, onProgress in
+            let result = try await project.generateMaterial(
+                runID: run.id, source: .model,
+                seed: seed, size: size, steps: steps, exportLinearEXR: exportEXR, progress: onProgress
+            )
             guard let self, current == self.generation else { return }
-            self.generatedDiffuse = file
+            self.generatedMaterialResult = result
+            self.generatedDiffuse = result.diffusePNG
         }
     }
 
     func generateDiffuse(version: DiffuseGeneratorVersion, source: TrainingWeightSource,
-                         checkpointID: String?, seed: Int, size: Int, steps: Int) {
+                         checkpointID: String?, seed: Int, size: Int, steps: Int, exportLinearEXR: Bool? = nil) {
         let current = generation
         let resolvedCheckpointID = source == .checkpoint ? checkpointID : nil
-        performTest("Generating diffuse", usesTrainingWorker: true) { [weak self] project, onProgress in
-            let file = try await project.generateDiffuse(
+        let exportEXR = exportLinearEXR ?? generatorSettings.exportLinearEXR
+        let title = version.settings.targetMode == .jointPBR ? "Generating PBR maps" : "Generating diffuse"
+        performTest(title, usesTrainingWorker: true) { [weak self] project, onProgress in
+            let result = try await project.generateMaterial(
                 runID: version.id, source: source, checkpointID: resolvedCheckpointID,
-                seed: seed, size: size, steps: steps, progress: onProgress
+                seed: seed, size: size, steps: steps, exportLinearEXR: exportEXR, progress: onProgress
             )
             guard let self, current == self.generation else { return }
-            self.generatedDiffuse = file
+            self.generatedMaterialResult = result
+            self.generatedDiffuse = result.diffusePNG
         }
     }
 

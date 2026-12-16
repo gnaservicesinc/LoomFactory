@@ -42,6 +42,14 @@ public enum NativeCoreML {
             }
             try NativeWeights.validate(tensor, name: name)
         }
+        if architecture.isFlowV2 {
+            guard let spec = architecture.flowSpec,
+                  imageSize >= spec.minimumGridSize,
+                  imageSize.isMultiple(of: spec.gridMultiple) else {
+                throw NativeIOError.invalid("Flow U-Net v2 Core ML export requires dimensions at least \(architecture.flowSpec?.minimumGridSize ?? 32) and divisible by \(architecture.flowSpec?.gridMultiple ?? 16).")
+            }
+            return flowV2ModelData(weights: weights, architecture: architecture, imageSize: imageSize)
+        }
         if architecture.isCompact {
             guard imageSize.isMultiple(of: 8) else {
                 throw NativeIOError.invalid("Compact Core ML export requires dimensions divisible by eight without resizing or padding.")
@@ -484,13 +492,243 @@ public enum NativeCoreML {
         return model.data
     }
 
-    private static func feature(name: String, channels: Int, size: Int, flexible: Bool) -> CoreMLWire {
+    /// Flow U-Net v2 Core ML export: sinusoidal time embeddings, AdaGN,
+    /// circular wrap padding, lossless DCR space-to-depth/depth-to-space stems,
+    /// and bottleneck multi-head self-attention.
+    private static func flowV2ModelData(weights: [String: NativeTensor], architecture: NativeArchitecture,
+                                        imageSize: Int) -> Data {
+        let spec = architecture.flowSpec!
+        var network = CoreMLWire()
+        network.integer(5, 1) // EXACT_ARRAY_MAPPING
+        network.integer(6, 1) // RANK4_IMAGE_MAPPING
+        func layer(_ name: String, _ inputs: [String], _ outputs: [String], _ field: Int, _ params: CoreMLWire,
+                   inputRanks: [Int]? = nil, outputRank: Int = 4) {
+            var node = CoreMLWire()
+            node.string(1, name)
+            for input in inputs { node.string(2, input) }
+            for output in outputs { node.string(3, output) }
+            for (index, _) in inputs.enumerated() {
+                var tensor = CoreMLWire(); tensor.integer(1, inputRanks?[index] ?? 4); node.message(4, tensor)
+            }
+            for _ in outputs {
+                var tensor = CoreMLWire(); tensor.integer(1, outputRank); node.message(5, tensor)
+            }
+            node.message(field, params); network.message(1, node)
+        }
+        func operation(_ name: String, _ inputs: [String], _ field: Int, _ params: CoreMLWire = CoreMLWire()) -> String {
+            layer(name, inputs, [name], field, params); return name
+        }
+        func constant(_ name: String, _ values: [Float], shape: [Int]) -> String {
+            var params = CoreMLWire(); params.integers(1, shape)
+            var data = CoreMLWire(); data.floats(1, values); params.message(2, data)
+            return operation(name, [], 1070, params)
+        }
+        func parameter(_ name: String) -> String {
+            let tensor = weights[name]!
+            return constant(name, tensor.values, shape: tensor.shape)
+        }
+        let epsilon = constant("normalization_epsilon", [1e-5], shape: [1, 1, 1, 1])
+        let oneScalar = constant("adagn_one", [1.0], shape: [1, 1, 1, 1])
+        let timeFreqs = constant("time.freqs", NativeFlowNetwork.sinusoidalFrequencies, shape: [1, 32, 1, 1])
+
+        func mean(_ name: String, _ input: String, axes: [Int]) -> String {
+            var params = CoreMLWire(); params.integers(1, axes); params.integer(2, 1)
+            return operation(name, [input], 1280, params)
+        }
+        func concat(_ name: String, _ inputs: [String], axis: Int) -> String {
+            var params = CoreMLWire(); params.integer(1, axis); params.integer(2, 0)
+            return operation(name, inputs, 980, params)
+        }
+        func sliceStatic(_ name: String, _ input: String, beginIds: [Int], beginMasks: [Int],
+                         endIds: [Int], endMasks: [Int]) -> String {
+            var params = CoreMLWire()
+            params.integers(1, beginIds)
+            params.integers(2, beginMasks)
+            params.integers(3, endIds)
+            params.integers(4, endMasks)
+            params.integers(5, [1, 1, 1, 1])
+            params.integers(6, [0, 0, 0, 0])
+            return operation(name, [input], 995, params)
+        }
+        func circularPad1(_ name: String, _ input: String) -> String {
+            let top = sliceStatic(name + ".top", input,
+                                  beginIds: [0, 0, -1, 0], beginMasks: [1, 1, 0, 1],
+                                  endIds: [0, 0, 0, 0], endMasks: [1, 1, 1, 1])
+            let bottom = sliceStatic(name + ".bottom", input,
+                                     beginIds: [0, 0, 0, 0], beginMasks: [1, 1, 0, 1],
+                                     endIds: [0, 0, 1, 0], endMasks: [1, 1, 0, 1])
+            let paddedH = concat(name + ".pad_h", [top, input, bottom], axis: 2)
+            let left = sliceStatic(name + ".left", paddedH,
+                                   beginIds: [0, 0, 0, -1], beginMasks: [1, 1, 1, 0],
+                                   endIds: [0, 0, 0, 0], endMasks: [1, 1, 1, 1])
+            let right = sliceStatic(name + ".right", paddedH,
+                                    beginIds: [0, 0, 0, 0], beginMasks: [1, 1, 1, 0],
+                                    endIds: [0, 0, 0, 1], endMasks: [1, 1, 1, 0])
+            return concat(name + ".pad_hw", [left, paddedH, right], axis: 3)
+        }
+        func conv(_ name: String, _ input: String, stride: Int = 1, circularPad: Bool = false) -> String {
+            let weight = weights[name + ".weight"]!, bias = weights[name + ".bias"]!
+            let kernel = weight.shape[2]
+            let source = circularPad ? circularPad1(name + ".circ", input) : input
+            var params = CoreMLWire()
+            params.integer(1, weight.shape[0]); params.integer(2, weight.shape[1]); params.integer(10, 1)
+            params.integers(20, [kernel, kernel]); params.integers(30, [stride, stride]); params.integers(40, [1, 1])
+            params.message(50, CoreMLWire()) // VALID
+            params.integer(70, 1)
+            var values = CoreMLWire(); values.floats(1, weight.values); params.message(90, values)
+            var offsets = CoreMLWire(); offsets.floats(1, bias.values); params.message(91, offsets)
+            return operation(name, [source], 100, params)
+        }
+        func silu(_ name: String, _ input: String) -> String {
+            var act = CoreMLWire(); act.message(40, CoreMLWire())
+            let sig = operation(name + ".sigmoid", [input], 130, act)
+            return operation(name, [input, sig], 900)
+        }
+        func reshapeRank4(_ name: String, _ input: String, shape: [Int]) -> String {
+            var params = CoreMLWire(); params.integers(1, shape)
+            return operation(name, [input], 1150, params)
+        }
+        func groupNorm(_ name: String, _ input: String, channels: Int) -> String {
+            let grouped = reshapeRank4(name + ".group", input, shape: [spec.groups, channels / spec.groups, 0, 0])
+            let average = mean(name + ".mean", grouped, axes: [1, 2, 3])
+            let centered = operation(name + ".centered", [grouped, average], 905)
+            let squares = operation(name + ".squares", [centered, centered], 900)
+            let variance = mean(name + ".variance", squares, axes: [1, 2, 3])
+            let adjusted = operation(name + ".adjusted_variance", [variance, epsilon], 880)
+            var squareRoot = CoreMLWire(); squareRoot.integer(1, 0)
+            let denominator = operation(name + ".denominator", [adjusted], 220, squareRoot)
+            let normedGrouped = operation(name + ".normed_grouped", [centered, denominator], 890)
+            let normed = reshapeRank4(name + ".ungroup", normedGrouped, shape: [1, channels, 0, 0])
+            let gain = parameter(name + ".weight"), bias = parameter(name + ".bias")
+            let scaled = operation(name + ".scaled", [normed, gain], 900)
+            return operation(name + ".output", [scaled, bias], 880)
+        }
+        func reorganize(_ name: String, _ input: String, mode: Int, blockSize: Int) -> String {
+            guard blockSize > 1 else { return input }
+            var params = CoreMLWire()
+            params.integer(1, mode) // 0 = SPACE_TO_DEPTH, 1 = DEPTH_TO_SPACE
+            params.integer(2, blockSize)
+            return operation(name, [input], 345, params)
+        }
+        func resBlock(_ name: String, _ input: String, timeEmbed: String, inC: Int, outC: Int) -> String {
+            var h = silu(name + ".act1", groupNorm(name + ".norm1", input, channels: inC))
+            h = conv(name + ".conv1", h, circularPad: true)
+            let mod = conv(name + ".time", timeEmbed)
+            var split = CoreMLWire(); split.integer(1, 1); split.integer(2, 2)
+            let rawScale = name + ".raw_scale", shift = name + ".shift"
+            layer(name + ".time_split", [mod], [rawScale, shift], 975, split)
+            let scale = operation(name + ".scale", [oneScalar, rawScale], 880)
+            let norm2 = groupNorm(name + ".norm2", h, channels: outC)
+            let modulated = operation(name + ".modulated", [norm2, scale], 900)
+            let shifted = operation(name + ".shifted", [modulated, shift], 880)
+            h = conv(name + ".conv2", silu(name + ".act2", shifted), circularPad: true)
+            let skip = (inC == outC) ? input : conv(name + ".skip", input)
+            return operation(name + ".residual", [skip, h], 880)
+        }
+        func selfAttention(_ name: String, _ input: String, channels: Int) -> String {
+            let heads = spec.attentionHeads
+            let headDim = channels / heads
+            let h = groupNorm(name + ".norm", input, channels: channels)
+            let qkv = conv(name + ".qkv", h)
+            var split = CoreMLWire(); split.integer(1, 1); split.integer(2, 3)
+            let qFlat = name + ".q_flat", kFlat = name + ".k_flat", vFlat = name + ".v_flat"
+            layer(name + ".qkv_split", [qkv], [qFlat, kFlat, vFlat], 975, split)
+            let q = reshapeRank4(name + ".q", qFlat, shape: [1, heads, headDim, -1])
+            let k = reshapeRank4(name + ".k", kFlat, shape: [1, heads, headDim, -1])
+            let v = reshapeRank4(name + ".v", vFlat, shape: [1, heads, headDim, -1])
+            var qTk = CoreMLWire(); qTk.integer(1, 1); qTk.integer(2, 0)
+            let rawScores = operation(name + ".scores", [q, k], 1045, qTk)
+            let attnScale = constant(name + ".attn_scale", [1.0 / sqrt(Float(headDim))], shape: [1, 1, 1, 1])
+            let scaledScores = operation(name + ".scaled_scores", [rawScores, attnScale], 900)
+            var sm = CoreMLWire(); sm.integer(1, -1)
+            let attn = operation(name + ".softmax", [scaledScores], 950, sm)
+            var vAttnT = CoreMLWire(); vAttnT.integer(1, 0); vAttnT.integer(2, 1)
+            let attended = operation(name + ".attended", [v, attn], 1045, vAttnT)
+            let restored = operation(name + ".restored", [attended, input], 1135)
+            let proj = conv(name + ".proj", restored)
+            return operation(name + ".output", [input, proj], 880)
+        }
+
+        let inputName = architecture.product.inputName
+        let spatialChannels = spec.spatialInputChannels
+        let spatial = sliceStatic("input.spatial", inputName,
+                                  beginIds: [0, 0, 0, 0], beginMasks: [1, 0, 1, 1],
+                                  endIds: [0, spatialChannels, 0, 0], endMasks: [1, 0, 1, 1])
+        let timePlane = sliceStatic("input.time", inputName,
+                                    beginIds: [0, spatialChannels, 0, 0], beginMasks: [1, 0, 1, 1],
+                                    endIds: [0, spatialChannels + 1, 0, 0], endMasks: [1, 0, 1, 1])
+        let tScalar = mean("time.scalar", timePlane, axes: [2, 3])
+        let angles = operation("time.angles", [tScalar, timeFreqs], 900)
+        let sinVal = operation("time.sin", [angles], 710)
+        let cosVal = operation("time.cos", [angles], 715)
+        let sinCos = concat("time.sincos", [sinVal, cosVal], axis: 1)
+        let timeEmbed = silu("time.fc2.act", conv("time.fc2", silu("time.fc1.act", conv("time.fc1", sinCos))))
+
+        let patched = reorganize("stem.s2d", spatial, mode: 0, blockSize: spec.patchSize)
+        var h = conv("input", patched, circularPad: true)
+        var currentC = architecture.width
+        var skips: [String] = []
+        let levelCount = spec.channelMultipliers.count
+
+        for level in 0..<levelCount {
+            let outC = architecture.width * spec.channelMultipliers[level]
+            h = resBlock("encoder.\(level)", h, timeEmbed: timeEmbed, inC: currentC, outC: outC)
+            currentC = outC
+            skips.append(h)
+            if level < levelCount - 1 {
+                h = conv("down.\(level)", h, stride: 2)
+            }
+        }
+
+        h = resBlock("middle.0", h, timeEmbed: timeEmbed, inC: currentC, outC: currentC)
+        if spec.useBottleneckAttention {
+            h = selfAttention("middle.attn", h, channels: currentC)
+        }
+        h = resBlock("middle.1", h, timeEmbed: timeEmbed, inC: currentC, outC: currentC)
+
+        for level in (0..<levelCount).reversed() {
+            let levelC = architecture.width * spec.channelMultipliers[level]
+            if level < levelCount - 1 {
+                var upsample = CoreMLWire(); upsample.integers(1, [2, 2]); upsample.integer(5, 0)
+                let up = operation("up.\(level).nearest", [h], 210, upsample)
+                h = conv("up.\(level)", up, circularPad: true)
+            }
+            h = concat("decoder.\(level).concat", [h, skips[level]], axis: 1)
+            h = resBlock("decoder.\(level)", h, timeEmbed: timeEmbed, inC: 2 * levelC, outC: levelC)
+        }
+
+        h = silu("output.act", groupNorm("output.norm", h, channels: architecture.width))
+        h = conv("output", h, circularPad: true)
+        h = reorganize("output.d2s", h, mode: 1, blockSize: spec.patchSize)
+        var outputShape = CoreMLWire(); outputShape.integers(1, [1, architecture.outputChannels, 0, 0])
+        layer("output_nchw", [h], [architecture.outputName], 1150, outputShape)
+
+        var description = CoreMLWire()
+        description.message(1, feature(name: inputName, channels: architecture.product.inputChannels,
+                                       size: imageSize, flexible: true, minSize: spec.minimumGridSize))
+        description.message(10, feature(name: architecture.outputName, channels: architecture.outputChannels,
+                                        size: imageSize, flexible: true, minSize: spec.minimumGridSize))
+        var metadata = CoreMLWire(); metadata.string(1, "Texture Loom model trained natively in Loom Factory")
+        let attributes = [
+            "loom.schema": "loom-factory-model-v1",
+            "loom.architecture": architecture.identifier,
+            "loom.product": architecture.mapKind
+        ]
+        for (key, value) in attributes {
+            var pair = CoreMLWire(); pair.string(1, key); pair.string(2, value); metadata.message(100, pair)
+        }
+        description.message(100, metadata)
+        var model = CoreMLWire(); model.integer(1, 7); model.message(2, description); model.message(500, network)
+        return model.data
+    }
+
+    private static func feature(name: String, channels: Int, size: Int, flexible: Bool, minSize: Int = 32) -> CoreMLWire {
         var array = CoreMLWire()
         array.integers(1, [1, channels, size, size])
         array.integer(2, 65568) // FLOAT32
         if flexible {
             var ranges = CoreMLWire()
-            for limits in [(1, 1), (channels, channels), (32, 8192), (32, 8192)] {
+            for limits in [(1, 1), (channels, channels), (minSize, 8192), (minSize, 8192)] {
                 var range = CoreMLWire(); range.integer(1, limits.0); range.integer(2, limits.1)
                 ranges.message(1, range)
             }

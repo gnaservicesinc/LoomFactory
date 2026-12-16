@@ -250,6 +250,9 @@ public struct TrainingSettings: Codable, Sendable, Equatable {
         if !learningRate.isFinite || !(0 < learningRate && learningRate <= 1) { return "Learning rate must be greater than zero and at most one." }
         if !(8...256).contains(modelWidth) || !(1...12).contains(modelBlocks) { return "Model width must be 8–256 and residual blocks must be 1–12." }
         if TrainingNetwork(rawValue: modelArchitecture) == nil { return "This model uses an unsupported network architecture. Choose a supported network." }
+        if scalarLoss.isFlowV2Objective {
+            return "The rectified-flow velocity MSE objective belongs to Flow v2 generators."
+        }
         if isCompactArchitecture {
             if modelBlocks != 1 { return "Compact NAF has one block in each of seven stages." }
             if imageSize % 8 != 0 { return "Compact NAF needs a native crop size that is a multiple of 8." }
