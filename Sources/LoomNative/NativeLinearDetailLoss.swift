@@ -122,4 +122,71 @@ extension MPSGraph {
         }
         return total
     }
+
+    /// Mask-aware multi-map objective for missing-maps replacement.
+    /// Input [B, 12, H, W] holds [diffuse(3), normal(3), roughness(1), depth(1), mask(4)].
+    /// Prediction/Target [B, 8, H, W] hold the full material map stack.
+    /// Missing channels receive weight 1.0; supplied channels receive 0.05 to
+    /// preserve consistency without dominating the gradient.
+    func missingMapsLoss(input: MPSGraphTensor, prediction: MPSGraphTensor, target: MPSGraphTensor) -> MPSGraphTensor {
+        let axes: [NSNumber] = [0, 1, 2, 3]
+        let shape = prediction.shape!.map(\.intValue)
+        let b = NSNumber(value: shape[0]), h = NSNumber(value: shape[2]), w = NSNumber(value: shape[3])
+        func maskPlane(_ channel: Int) -> MPSGraphTensor {
+            sliceTensor(input, starts: [0, NSNumber(value: channel), 0, 0],
+                        ends: [b, NSNumber(value: channel + 1), h, w],
+                        strides: [1, 1, 1, 1], name: nil)
+        }
+        let hasDiff = maskPlane(8)
+        let hasNorm = maskPlane(9)
+        let hasRough = maskPlane(10)
+        let hasDepth = maskPlane(11)
+        let presentMask = concatTensors([hasDiff, hasDiff, hasDiff, hasNorm, hasNorm, hasNorm, hasRough, hasDepth],
+                                        dimension: 1, name: nil)
+        let missingMask = subtraction(scalar(1), presentMask, name: nil)
+        let weightMask = addition(missingMask, scaled(presentMask, 0.05), name: nil)
+        let weightDenom = maximum(mean(of: weightMask, axes: axes, name: nil), scalar(1e-4), name: nil)
+
+        let residual = subtraction(prediction, target, name: nil)
+        let pixelTerm = division(mean(of: multiplication(absolute(with: residual, name: nil), weightMask, name: nil),
+                                      axes: axes, name: nil), weightDenom, name: nil)
+
+        var detailAccum: MPSGraphTensor?
+        var detailWeightSum = 0.0
+        for offset in [1, 2, 4, 8] {
+            let weight = 1.0 / Double(offset)
+            for axis in [2, 3] where shape[axis] > offset {
+                var starts = [0, 0, 0, 0], ends = shape
+                starts[axis] = offset
+                let right = sliceTensor(residual, starts: starts.map(NSNumber.init(value:)),
+                    ends: shape.map(NSNumber.init(value:)), strides: [1, 1, 1, 1], name: nil)
+                ends[axis] -= offset
+                let endNums = ends.map(NSNumber.init(value:))
+                let left = sliceTensor(residual, starts: [0, 0, 0, 0], ends: endNums, strides: [1, 1, 1, 1], name: nil)
+                let wSlice = sliceTensor(weightMask, starts: [0, 0, 0, 0], ends: endNums, strides: [1, 1, 1, 1], name: nil)
+                let diff = absolute(with: subtraction(right, left, name: nil), name: nil)
+                let term = scaled(division(mean(of: multiplication(diff, wSlice, name: nil), axes: axes, name: nil),
+                                           weightDenom, name: nil), weight)
+                detailAccum = detailAccum.map { addition($0, term, name: nil) } ?? term
+                detailWeightSum += weight
+            }
+        }
+
+        var total = pixelTerm
+        if let detailAccum, detailWeightSum > 0 {
+            total = addition(total, scaled(detailAccum, 3.0 / detailWeightSum), name: nil)
+        }
+
+        let predNormal = sliceTensor(prediction, starts: [0, 3, 0, 0], ends: [b, 6, h, w], strides: [1, 1, 1, 1], name: nil)
+        let targNormal = sliceTensor(target, starts: [0, 3, 0, 0], ends: [b, 6, h, w], strides: [1, 1, 1, 1], name: nil)
+        let predicted = normalizedVector(subtraction(scaled(predNormal, 2), scalar(1), name: nil))
+        let expected = normalizedVector(subtraction(scaled(targNormal, 2), scalar(1), name: nil))
+        let dot = reductionSum(with: multiplication(predicted, expected, name: nil), axis: 1, name: nil)
+        let missingNorm = subtraction(scalar(1), hasNorm, name: nil)
+        let normDenom = maximum(mean(of: missingNorm, axes: axes, name: nil), scalar(0.125), name: nil)
+        let angular = division(mean(of: multiplication(subtraction(scalar(1), dot, name: nil), missingNorm, name: nil),
+                                    axes: axes, name: nil), normDenom, name: nil)
+        total = addition(total, scaled(angular, 0.5), name: nil)
+        return total
+    }
 }

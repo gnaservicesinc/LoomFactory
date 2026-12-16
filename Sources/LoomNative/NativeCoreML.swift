@@ -17,7 +17,7 @@ public enum NativeCoreML {
         let configuration = MLModelConfiguration()
         configuration.computeUnits = .cpuOnly
         let model = try MLModel(contentsOf: compiled, configuration: configuration)
-        guard model.modelDescription.inputDescriptionsByName["rgb"]?.multiArrayConstraint?.shape.count == 4,
+        guard model.modelDescription.inputDescriptionsByName[architecture.product.inputName]?.multiArrayConstraint?.shape.count == 4,
               model.modelDescription.outputDescriptionsByName[architecture.outputName] != nil else {
             throw NativeIOError.invalid("The compiled Core ML model does not retain the native NCHW tensor interface.")
         }
@@ -31,7 +31,7 @@ public enum NativeCoreML {
             throw NativeIOError.invalid("Invalid Core ML default image size.")
         }
         let architecture = try NativeArchitecture(mapKind: mapKind, width: width, blocks: blocks, identifier: identifier)
-        let channels = mapKind == "normal" ? 3 : 1
+        let channels = architecture.outputChannels
         let expected = architecture.parameterShapes
         guard Set(expected.keys) == Set(weights.keys) else {
             throw NativeIOError.invalid("Core ML export requires exactly the \(identifier) parameter names.")
@@ -80,7 +80,8 @@ public enum NativeCoreML {
             params.integers(20, [3, 3])
             let stride = architecture.convolutionStride(name)
             params.integers(30, [stride, stride])
-            params.integers(40, [1, 1])
+            let dilation = architecture.convolutionDilation(name)
+            params.integers(40, [dilation, dilation])
             if stride == 2 {
                 // Explicit symmetric pad 1 preserves the native sampling origin
                 // for even as well as odd dimensions. SAME can shift it.
@@ -129,7 +130,7 @@ public enum NativeCoreML {
             return name + ".trim"
         }
 
-        convolution("input", "rgb", "input_conv")
+        convolution("input", architecture.product.inputName, "input_conv")
         hiddenActivation("input_relu", "input_conv", "input_relu")
         var value = "input_relu"
         if architecture.isPyramid {
@@ -182,11 +183,11 @@ public enum NativeCoreML {
             scalar("normal_output", "normal_half", "material_value", field: 230, value: 0.5)
         }
         var outputShape = CoreMLWire(); outputShape.integers(1, [1, channels, 0, 0])
-        layer("output_nchw", ["material_value"], "material_map", 1150, outputShape)
+        layer("output_nchw", ["material_value"], architecture.outputName, 1150, outputShape)
 
         var description = CoreMLWire()
-        description.message(1, feature(name: "rgb", channels: 3, size: imageSize, flexible: true))
-        description.message(10, feature(name: "material_map", channels: channels, size: imageSize, flexible: true))
+        description.message(1, feature(name: architecture.product.inputName, channels: architecture.product.inputChannels, size: imageSize, flexible: true))
+        description.message(10, feature(name: architecture.outputName, channels: channels, size: imageSize, flexible: true))
         var metadata = CoreMLWire()
         metadata.string(1, "Texture Loom model trained natively in Loom Factory")
         for (key, value) in ["loom.schema": "loom-factory-model-v1", "loom.architecture": identifier] {
@@ -316,7 +317,7 @@ public enum NativeCoreML {
         layer("output_nchw", [value], [architecture.outputName], 1150, outputShape)
 
         var description = CoreMLWire()
-        description.message(1, feature(name: "rgb", channels: 3, size: imageSize, flexible: true))
+        description.message(1, feature(name: architecture.product.inputName, channels: architecture.product.inputChannels, size: imageSize, flexible: true))
         description.message(10, feature(name: architecture.outputName, channels: architecture.outputChannels, size: imageSize, flexible: true))
         var metadata = CoreMLWire(); metadata.string(1, "Texture Loom model trained natively in Loom Factory")
         var attributes = ["loom.schema": "loom-factory-model-v1", "loom.architecture": architecture.identifier]
@@ -439,7 +440,7 @@ public enum NativeCoreML {
             return operation(name + ".output", [residual, value], 880)
         }
 
-        let stem = convolution("input", "rgb")
+        let stem = convolution("input", architecture.product.inputName)
         var value = stem, skips: [String] = []
         for level in 0..<3 {
             value = block("encoder.\(level)", value, channels: architecture.width << level)
@@ -471,7 +472,7 @@ public enum NativeCoreML {
         layer("output_nchw", [value], [architecture.outputName], 1150, outputShape)
 
         var description = CoreMLWire()
-        description.message(1, feature(name: "rgb", channels: 3, size: imageSize, flexible: true))
+        description.message(1, feature(name: architecture.product.inputName, channels: architecture.product.inputChannels, size: imageSize, flexible: true))
         description.message(10, feature(name: architecture.outputName, channels: architecture.outputChannels, size: imageSize, flexible: true))
         var metadata = CoreMLWire(); metadata.string(1, "Texture Loom model trained natively in Loom Factory")
         let attributes = ["loom.schema": "loom-factory-model-v1", "loom.architecture": architecture.identifier]

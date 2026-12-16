@@ -21,6 +21,18 @@ enum FactoryTrainingStartMode: String, CaseIterable, Identifiable {
 final class FactoryModel {
     private(set) var snapshot: ProjectSnapshot?
     var settings = ProjectSettings()
+    var generatorSettings = DiffuseGeneratorSettings()
+    var generatorCategory = ""
+    var generatorRunID = ""
+    private(set) var generatorRuns = [DiffuseGeneratorRun]()
+    private(set) var generatorMaterialCounts = [String: Int]()
+    private(set) var generatedDiffuse: URL?
+    var missingMapsSettings = MissingMapsSettings()
+    var missingMapsCategory = ""
+    var missingMapsRunID = ""
+    private(set) var missingMapsRuns = [MissingMapsRun]()
+    private(set) var missingMapsResult: MissingMapsResult?
+    @ObservationIgnored private var cachedMissingMapsCounts: (revision: Int, cropSize: Int, total: Int, byCategory: [String: Int])?
     var materialDatasetID = ""
     var coverageEntryID: String?
     var coverageCandidateRunID: String?
@@ -461,6 +473,18 @@ final class FactoryModel {
         coverageEntryID = nil
         coverageCandidateRunID = nil
         completedMapRunID = nil
+        generatorCategory = ""
+        generatorRunID = ""
+        generatorRuns = []
+        generatorMaterialCounts = [:]
+        generatorSettings = DiffuseGeneratorSettings()
+        generatedDiffuse = nil
+        missingMapsCategory = ""
+        missingMapsRunID = ""
+        missingMapsRuns = []
+        missingMapsSettings = MissingMapsSettings()
+        missingMapsResult = nil
+        cachedMissingMapsCounts = nil
         selectedDatasetID = ""
         selectedMap = .depth
         trainingStartMode = .checkpoint
@@ -1261,6 +1285,58 @@ final class FactoryModel {
         return plan
     }
 
+    var missingMapsCounts: (total: Int, byCategory: [String: Int]) {
+        let images = snapshot?.images ?? []
+        let size = missingMapsSettings.cropSize
+        if let cachedMissingMapsCounts,
+           cachedMissingMapsCounts.revision == presentationRevision,
+           cachedMissingMapsCounts.cropSize == size {
+            return (cachedMissingMapsCounts.total, cachedMissingMapsCounts.byCategory)
+        }
+        let counts = MissingMapsQuadruple.counts(images: images, minimumSize: size)
+        cachedMissingMapsCounts = (presentationRevision, size, counts.total, counts.byCategory)
+        return counts
+    }
+
+    func trainMissingMaps() {
+        let dataset = missingMapsCategory, options = missingMapsSettings, handler = progressHandler()
+        let current = generation
+        perform("Training missing-maps model", clearEvents: true) { [weak self] project in
+            let run = try await project.trainMissingMapsReplacer(datasetID: dataset, settings: options, progress: handler)
+            guard let self, current == self.generation else { return }
+            self.missingMapsRunID = run.id
+        }
+    }
+
+    func replaceMissingMaps(run: MissingMapsRun, diffuse: URL?, normal: URL?, roughness: URL?, depth: URL?) {
+        let handler = progressHandler(), current = generation
+        perform("Generating missing maps", clearEvents: true) { [weak self] project in
+            let result = try await project.replaceMissingMaps(runID: run.id, diffuse: diffuse, normal: normal,
+                                                              roughness: roughness, depth: depth, progress: handler)
+            guard let self, current == self.generation else { return }
+            self.missingMapsResult = result
+        }
+    }
+
+    func trainGenerator() {
+        let dataset = generatorCategory, options = generatorSettings, handler = progressHandler()
+        let current = generation
+        perform("Training diffuse generator", clearEvents: true) { [weak self] project in
+            let run = try await project.trainDiffuseGenerator(datasetID: dataset, settings: options, progress: handler)
+            guard let self, current == self.generation else { return }
+            self.generatorRunID = run.id
+        }
+    }
+
+    func generateDiffuse(run: DiffuseGeneratorRun, seed: Int, size: Int, steps: Int) {
+        let handler = progressHandler(), current = generation
+        perform("Generating diffuse", clearEvents: true) { [weak self] project in
+            let file = try await project.generateDiffuse(runID: run.id, seed: seed, size: size, steps: steps, progress: handler)
+            guard let self, current == self.generation else { return }
+            self.generatedDiffuse = file
+        }
+    }
+
     func trainClassifier() {
         guard !busy, settings.classifier.validationIssue == nil, classifierPlan.categories.count >= 2 else { return }
         let value = settings
@@ -1281,7 +1357,8 @@ final class FactoryModel {
         guard snapshot != nil, !busy else { return }
         let panel = NSOpenPanel()
         panel.title = "Export Classifier Dataset"
-        panel.message = "Choose a destination for the category folders and links to the original 1K diffuse images."
+        let minimum = settings.classifier.imageSize
+        panel.message = "Link the original diffuse maps used by Classifier V2, at least \(minimum) pixels on both sides."
         panel.prompt = "Export Data"
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
@@ -1291,14 +1368,14 @@ final class FactoryModel {
         guard panel.runModal() == .OK, let destination = panel.url else { return }
         let current = generation
         perform("Exporting classifier dataset", clearEvents: true) { [weak self] project in
-            let summary = try await project.exportClassifierData(to: destination)
+            let summary = try await project.exportClassifierData(to: destination, minimumSize: minimum)
             guard let self, self.generation == current else { return }
             self.events.append(TrainingEvent(type: "summary", message:
                 "Exported \(summary.imageCount.formatted()) materials in \(summary.folderCount.formatted()) category folders."))
             if !summary.skippedFolders.isEmpty {
                 let names = summary.skippedFolders.map { ImageMetadataStore.friendlyName($0.lastPathComponent) }.joined(separator: ", ")
                 self.events.append(TrainingEvent(type: "review", message:
-                    "Skipped folders: \(names). Check their category and native 1,024 × 1,024 diffuse image."))
+                    "Skipped folders: \(names). Check each category and native diffuse dimensions."))
             }
             NSWorkspace.shared.activateFileViewerSelecting([summary.directory])
         }
@@ -1442,6 +1519,11 @@ final class FactoryModel {
             guard let self, self.generation == current else { return }
             self.events.append(TrainingEvent(type: "summary", message:
                 "Categorized \(summary.folderCount.formatted()) folders with \(summary.predictionCount.formatted()) classifier predictions; reused \(summary.reusedFolderCount.formatted()) existing folder categories."))
+            if !summary.unsupportedSizeFolders.isEmpty {
+                let names = summary.unsupportedSizeFolders.map(\.lastPathComponent).joined(separator: ", ")
+                self.events.append(TrainingEvent(type: "review", message:
+                    "No diffuse at a supported native size in \(names). Choose a category manually or supply a qualifying diffuse."))
+            }
             if !summary.conflictingFolders.isEmpty {
                 let names = summary.conflictingFolders.map { ImageMetadataStore.friendlyName($0.lastPathComponent) }.joined(separator: ", ")
                 self.events.append(TrainingEvent(type: "review", message:
@@ -1664,15 +1746,21 @@ final class FactoryModel {
         let existingExport = exportedPackage
         let prepared = await Task.detached(priority: .userInitiated) {
             (imagesChanged ? FactoryBrowserIndex(snapshot: value) : oldIndex,
-             FactorySnapshotFiles(snapshot: value, existingExport: existingExport))
+             FactorySnapshotFiles(snapshot: value, existingExport: existingExport),
+             DiffuseGeneratorRun.saved(in: value),
+             imagesChanged ? ClassifierDataPlan(images: value.images, settings: ClassifierSettings()).categories : nil,
+             MissingMapsRun.saved(in: value))
         }.value
         guard generation == current, adoptionSerial == expectedAdoption else { return }
         let previousModels = Set(snapshot?.modelVersions.filter { $0.isActive }.map(\.id) ?? [])
         let currentModels = Set(value.modelVersions.filter { $0.isActive }.map(\.id))
         if snapshot != nil, previousModels != currentModels || snapshot?.modelCoverage != value.modelCoverage { invalidateExportedPackage() }
+        if generatorRuns != prepared.2 { generatorRuns = prepared.2 }
+        if missingMapsRuns != prepared.4 { missingMapsRuns = prepared.4 }
         comparisonImageRevisions = prepared.1.imageRevisions
         if previewRevisions != prepared.1.imageRevisions { previewRevisions = prepared.1.imageRevisions }
         if imagesChanged {
+            generatorMaterialCounts = Dictionary(uniqueKeysWithValues: (prepared.3 ?? []).map { ($0.id, $0.training + $0.validation) })
             browserIndex = prepared.0
             presentationRevision += 1
             browserProjection = nil

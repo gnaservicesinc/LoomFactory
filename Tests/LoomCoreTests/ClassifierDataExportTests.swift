@@ -57,25 +57,28 @@ final class ClassifierDataExportTests: XCTestCase {
         }
     }
 
-    func testExportReportsMissing1KTagsAndConflictsAndNeverTouchesExistingDestinationFiles() async throws {
+    func testExportAcceptsLargerNativeSourcesAndRejectsConflictsAndUndersizedFiles() async throws {
         let root = try fixture(), destination = try fixture()
         defer { try? FileManager.default.removeItem(at: root); try? FileManager.default.removeItem(at: destination) }
         let good = try image(root, "Good/good_diff.png", size: 1024)
-        let tooLarge = try image(root, "No1K/large_diff.png", size: 2048)
+        let larger = try image(root, "No1K/large_diff.png", size: 2048)
+        let small = try image(root, "TooSmall/small_diff.png", size: 512)
         _ = try image(root, "Untagged/blank_diff.png", size: 1024)
         let mixed = try image(root, "Conflicting/mixed_diff.png", size: 1024)
         let mixedMap = try image(root, "Conflicting/mixed_disp.png", size: 1024)
         let project = try LoomProject(sourceFolder: root)
         _ = try await project.snapshot()
-        try tag(good, "Wood"); try tag(tooLarge, "Wood"); try tag(mixed, "Wood"); try tag(mixedMap, "Fabric")
+        try tag(good, "Wood"); try tag(larger, "Wood"); try tag(small, "Wood"); try tag(mixed, "Wood"); try tag(mixedMap, "Fabric")
         let existing = destination.appendingPathComponent("keep.txt")
         try Data("User's existing file".utf8).write(to: existing)
 
         let first = try await project.exportClassifierData(to: destination)
         let second = try await project.exportClassifierData(to: destination)
 
-        XCTAssertEqual(first.imageCount, 1)
-        XCTAssertEqual(Set(first.skippedFolders.map(\.lastPathComponent)), ["No1K", "Untagged", "Conflicting"])
+        XCTAssertEqual(first.imageCount, 2)
+        let secondGrid = try await project.exportClassifierData(to: destination, minimumSize: 2048)
+        XCTAssertEqual(secondGrid.imageCount, 1)
+        XCTAssertEqual(Set(first.skippedFolders.map(\.lastPathComponent)), ["TooSmall", "Untagged", "Conflicting"])
         XCTAssertNotEqual(first.directory, second.directory)
         XCTAssertTrue(FileManager.default.fileExists(atPath: first.directory.path))
         XCTAssertEqual(try String(contentsOf: existing, encoding: .utf8), "User's existing file")

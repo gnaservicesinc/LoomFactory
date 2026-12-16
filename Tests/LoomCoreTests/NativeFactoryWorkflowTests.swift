@@ -263,6 +263,33 @@ final class NativeFactoryWorkflowTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: directory.appendingPathComponent("checkpoint.json")), checkpointBytes)
     }
 
+    func testContinuingCompletedModelAdvancesContinuationEpochOffset() async throws {
+        let (project, root) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try addMaterialPairs(root)
+        let snapshot = try await project.snapshot()
+        let dataset = try XCTUnwrap(snapshot.datasets.first)
+        let settings = TrainingSettings(imageSize: 32, epochs: 2,
+            shuffleEachEpoch: true, flipCrops: true, rotateCrops: false, seed: 17,
+            modelWidth: 8, modelBlocks: 1, cropRefresh: .perEpoch, augmentationRefresh: .perEpoch,
+            validationFraction: 0)
+        let first = try await project.trainMap(datasetID: dataset.id, map: .depth, settings: settings,
+            start: .fresh, progress: { _ in })
+        let continued = try await project.trainMap(datasetID: dataset.id, map: .depth, settings: settings,
+            start: .model(runID: first.id), progress: { _ in })
+        let continuedRequest = try NativeFactoryTraining.json(continued.directory.appendingPathComponent("request.json"))
+        let firstWeights = try NativeWeights.read(from: first.directory.appendingPathComponent("model.safetensors"))
+        let continuedWeights = try NativeWeights.read(from: continued.directory.appendingPathComponent("model.safetensors"))
+        XCTAssertEqual(continuedRequest["resume_state_policy"] as? String, "restore-compatible-state")
+        // With identical weights and fixed seed, epoch offset from prior completed epochs
+        // must advance crop/flip decisions rather than repeating epoch 0's sequence.
+        let descriptor = try NativeFactoryTraining.json(continued.directory.appendingPathComponent("model.json"))
+        let training = try XCTUnwrap(descriptor["training"] as? [String: Any])
+        XCTAssertEqual(training["prior_epochs"] as? Int, 2)
+        XCTAssertEqual(training["total_epochs"] as? Int, 4)
+        XCTAssertNotEqual(firstWeights, continuedWeights)
+    }
+
     private func waitForCheckpointRequest(_ control: TrainingRunControl) async throws {
         for _ in 0..<1_000 {
             if control.hasPendingRequest { return }

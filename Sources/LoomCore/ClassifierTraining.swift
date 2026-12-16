@@ -1,13 +1,12 @@
 import CoreML
-import CoreVideo
 import Foundation
 import LoomNative
 
 extension LoomProject {
-    public func trainClassifier(settings: ClassifierSettings,
+    public func trainClassifier(settings requested: ClassifierSettings,
                                 progress: @escaping @Sendable (TrainingEvent) -> Void) async throws -> ModelArtifact {
         guard !operationActive else { throw LoomError("Finish or stop the current operation before training a classifier.") }
-        let settings = settings.forTraining
+        let settings = requested.resolvedForRun()
         if let issue = settings.validationIssue { throw LoomError(issue) }
         let lease = try TrainingQueueLease.requireAvailable(projectFolder: projectFolder)
         defer { withExtendedLifetime(lease) {} }
@@ -16,195 +15,287 @@ extension LoomProject {
         operationActive = true
         defer { activeTraining = nil; operationActive = false }
 
-        let plan = ClassifierDataPlan(images: try scanImages(), settings: settings)
-        guard plan.categories.count >= 2 else {
-            throw LoomError("Tag diffuse images in separate material folders with at least two different categories.")
-        }
-        let model = try NativeClassifier(size: settings.imageSize, width: settings.width, labels: plan.categories.map(\.id))
-        let id = UUID().uuidString.lowercased()
-        let output = projectFolder.appendingPathComponent("runs/" + id, isDirectory: true)
-        let stage = projectFolder.appendingPathComponent(".classifier-" + id, isDirectory: true)
+        let source = ClassifierSources(images: try scanImages(), minimumSize: settings.imageSize)
+        let runID = UUID().uuidString.lowercased()
+        let stage = projectFolder.appendingPathComponent(".classifier-" + runID, isDirectory: true)
+        let checkpoints = projectFolder.appendingPathComponent("classifier-checkpoints/" + runID, isDirectory: true)
+        let runs = projectFolder.appendingPathComponent("runs", isDirectory: true)
+        let projectID = document.id
         try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: stage) }
-        let projectID = document.id
         let result = try await withTaskCancellationHandler {
             try Task.checkCancellation()
             return try await Task.detached(priority: .userInitiated) {
-                try ClassifierTraining.run(model: model, plan: plan, settings: settings, stage: stage,
+                let trainer = try ClassifierTraining(source: source, settings: settings, requestedSeed: requested.seed,
+                    projectID: projectID, runID: runID, stage: stage, checkpoints: checkpoints, runs: runs,
                     cancellation: cancellation, progress: progress)
+                let artifacts = try trainer.run()
+                return (artifacts, trainer.stamps)
             }.value
         } onCancel: { cancellation.cancel() }
 
+        // Never publish training results under labels or memberships that
+        // changed during the run. Review decisions do not change eligibility.
         try cancellation.check()
-        let nativeURL = stage.appendingPathComponent("model.mlmodel")
-        let weightsURL = stage.appendingPathComponent("weights.safetensors")
-        let architecture: [String: Any] = ["id": model.identifier, "width": model.width, "image_size": model.size]
-        let report = result.report
-        let artifact = ModelArtifact(id: id, kind: "classifier", datasetID: nil, datasetName: nil, map: nil,
-            directory: output, epochs: report.savedEpoch, loss: result.loss, coreMLPath: nativeURL.lastPathComponent,
-            weightsPath: weightsURL.lastPathComponent, architecture: model.identifier, classifierReport: report)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let descriptor: [String: Any] = [
-            "schema": "loom-factory-model-v1", "kind": "classifier", "status": "completed",
-            "project_id": projectID, "origin": "loom-factory", "created_at": ISO8601DateFormatter().string(from: artifact.createdAt),
-            "architecture": model.identifier, "architecture_config": architecture,
-            "coreml_path": nativeURL.lastPathComponent, "coreml_sha256": try NativeFileHash.sha256(nativeURL),
-            "weights_path": weightsURL.lastPathComponent, "weights_sha256": try NativeFileHash.sha256(weightsURL),
-            "input_type": "image", "input_layout": "image", "input_name": "image", "input_color_space": "RGB",
-            "input_width": model.size, "input_height": model.size, "output_name": "category",
-            "labels": plan.categories.map { ["id": $0.id, "name": $0.name, "sourceLabel": $0.id] },
-            "training": try JSONSerialization.jsonObject(with: encoder.encode(report))
-        ]
-        try JSONSerialization.data(withJSONObject: descriptor, options: [.prettyPrinted, .sortedKeys])
-            .write(to: stage.appendingPathComponent("model.json"), options: .atomic)
-        try encoder.encode(artifact).write(to: stage.appendingPathComponent("artifact.json"), options: .atomic)
-
-        // Re-enumerate physical membership, including any external metadata edits.
-        // Neither review status nor notes are part of a classifier sample.
-        let current = ClassifierDataPlan(images: try scanImages(), settings: settings)
-        guard current.training == plan.training, current.validation == plan.validation else {
+        let current = ClassifierSources(images: try scanImages(), minimumSize: settings.imageSize)
+        guard current.samples == source.samples else {
             throw LoomError("Classifier sources or category tags changed during training. Refresh and train again.")
         }
-        try result.verifySources()
+        try ClassifierTraining.verify(result.1)
         try Task.checkCancellation()
         try cancellation.check()
-        try FileManager.default.createDirectory(at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try FileManager.default.moveItem(at: stage, to: output)
+        try FileManager.default.createDirectory(at: runs, withIntermediateDirectories: true)
+        var published = [URL]()
+        do {
+            for artifact in result.0 {
+                try FileManager.default.moveItem(at: stage.appendingPathComponent(artifact.id), to: artifact.directory)
+                published.append(artifact.directory)
+            }
+        } catch {
+            for directory in published { try? FileManager.default.removeItem(at: directory) }
+            throw error
+        }
+        // When best and last differ, the best export is made last so it
+        // remains the default. Either version can be explicitly selected.
+        let selected = result.0.last!
+        let report = selected.classifierReport!
         let score = report.validationAccuracy.map { " · validation \($0.formatted(.percent.precision(.fractionLength(1))))" } ?? " · no held-out score"
-        progress(.init(type: "summary", message: "Saved classifier from epoch \(report.savedEpoch)\(score)", progress: 1))
-        return artifact
+        let extra = result.0.count == 2 ? " · final epoch \(report.completedEpochs) also saved" : ""
+        progress(.init(type: "summary", message: "Saved classifier from epoch \(report.savedEpoch)\(score)\(extra)", progress: 1))
+        return selected
     }
 }
 
 private struct ClassifierTraining {
-    let report: ClassifierReport
-    let loss: Double
-    let sources: [URL: FileStamp]
+    let settings: ClassifierSettings
+    let requestedSeed: Int
+    let projectID: String
+    let runID: String
+    let stage: URL
+    let checkpoints: URL
+    let runs: URL
+    let cancellation: NativeCancellation
+    let progress: @Sendable (TrainingEvent) -> Void
+    let stamps: [URL: FileStamp]
+    let plan: ClassifierDataPlan
+    let model: NativeClassifier
 
-    func verifySources() throws {
-        for (file, stamp) in sources {
+    init(source: ClassifierSources, settings: ClassifierSettings, requestedSeed: Int, projectID: String,
+         runID: String, stage: URL, checkpoints: URL, runs: URL, cancellation: NativeCancellation,
+         progress: @escaping @Sendable (TrainingEvent) -> Void) throws {
+        self.settings = settings
+        self.requestedSeed = requestedSeed
+        self.projectID = projectID
+        self.runID = runID
+        self.stage = stage
+        self.checkpoints = checkpoints
+        self.runs = runs
+        self.cancellation = cancellation
+        self.progress = progress
+        var stamps = [URL: FileStamp]()
+        for sample in source.samples {
+            guard let stamp = FileStamp.stat(sample.file.path) else {
+                throw LoomError("Classifier input disappeared: \(sample.file.lastPathComponent).")
+            }
+            stamps[sample.file] = stamp
+        }
+        self.stamps = stamps
+        // A duplicate under another folder name must not leak into validation.
+        // Only same-length files need to be hashed. Keep copies together in
+        // training and fill validation from unique materials.
+        var copies = Set<URL>()
+        let groups = Dictionary(grouping: source.samples) { stamps[$0.file]!.size }
+        for group in groups.values where group.count > 1 {
+            let hashes = try Dictionary(grouping: group) { sample in
+                try NativeFileHash.sha256(sample.file, checkCancellation: cancellation.check)
+            }
+            for matches in hashes.values where matches.count > 1 {
+                guard Set(matches.map(\.categoryID)).count == 1 else {
+                    throw LoomError("Identical diffuse files have conflicting categories in \(matches.map { $0.folder.lastPathComponent }.joined(separator: ", ")).")
+                }
+                copies.formUnion(matches.map(\.file))
+            }
+        }
+        plan = ClassifierDataPlan(source: source, settings: settings, trainingOnly: copies)
+        guard plan.categories.count >= 2 else {
+            throw LoomError("Tag qualifying diffuse images in separate material folders with at least two different categories.")
+        }
+        model = try NativeClassifier(size: settings.imageSize, width: settings.width, labels: plan.categories.map(\.id))
+    }
+
+    static func verify(_ stamps: [URL: FileStamp]) throws {
+        for (file, stamp) in stamps {
             guard let current = FileStamp.stat(file.path), stamp.sameContent(as: current) else {
                 throw LoomError("A classifier image changed during training: \(file.lastPathComponent). Refresh and train again.")
             }
         }
     }
 
-    static func run(model: NativeClassifier, plan: ClassifierDataPlan, settings: ClassifierSettings, stage: URL,
-                    cancellation: NativeCancellation, progress: @Sendable (TrainingEvent) -> Void) throws -> Self {
+    private struct Epoch {
+        let number: Int
+        let loss: Double
+        let accuracy: Double
+        let correct: Int
+        let validationLoss: Double
+        let weights: [String: NativeTensor]
+    }
+
+    func run() throws -> [ModelArtifact] {
         try cancellation.check()
         let session = try NativeClassifierSession(model: model, seed: UInt64(settings.seed), weightDecay: settings.weightDecay)
         let batchSize = settings.batchSize
         let steps = (plan.examplesPerEpoch + batchSize - 1) / batchSize
         let total = steps * settings.epochs
-        let classes = model.labels.count
         let labels = Dictionary(uniqueKeysWithValues: model.labels.enumerated().map { ($1, $0) })
         var random = FactoryRandom(seed: UInt64(settings.seed))
         let images = ClassifierViews(size: model.size)
-        var stamps = [URL: FileStamp]()
-        for sample in plan.training + plan.validation {
-            guard let stamp = FileStamp.stat(sample.file.path) else {
-                throw LoomError("Classifier input disappeared: \(sample.file.lastPathComponent).")
-            }
-            stamps[sample.file] = stamp
-        }
-        progress(.init(type: "start", message: "\(plan.trainingCount) training materials · \(plan.validationCount) validation · \(plan.examplesPerEpoch) views per epoch",
-                       progress: 0, totalUpdates: total, effectiveBatchSize: batchSize))
-
         let validation = plan.validation.map { ClassifierExample(sample: $0, label: labels[$0.categoryID]!, view: 0) }
-        var savedEpoch = 0, completed = 0, bestCorrect = -1
-        var bestLoss = Double.infinity, savedLoss = 0.0, savedAccuracy = 0.0
-        var weights = [String: NativeTensor]()
+        let heldOut = !validation.isEmpty
+        let encoder = JSONEncoder()
+        try FileManager.default.createDirectory(at: checkpoints, withIntermediateDirectories: true)
+        let metadata: [String: Any] = [
+            "project_id": projectID, "run_id": runID, "requested_seed": requestedSeed,
+            "settings": try JSONSerialization.jsonObject(with: encoder.encode(settings)),
+            "categories": try JSONSerialization.jsonObject(with: encoder.encode(plan.categories))
+        ]
+        try JSONSerialization.data(withJSONObject: metadata, options: [.prettyPrinted, .sortedKeys])
+            .write(to: checkpoints.appendingPathComponent("run.json"), options: .atomic)
+        progress(.init(type: "start", message: "\(plan.materialCount) materials · \(plan.trainingCount) training · \(plan.validationCount) validation · \(plan.examplesPerEpoch) views per epoch · seed \(settings.seed)",
+                       progress: 0, totalUpdates: total, effectiveBatchSize: batchSize))
+        var best: Epoch?, last: Epoch?
         var history = ["epoch,training_loss,training_accuracy,validation_loss,validation_accuracy"]
-        for epoch in 1...settings.epochs {
-            try cancellation.check()
-            let examples = plan.epoch(using: &random, views: settings.views)
-            var loss = 0.0, correct = 0
-            try images.forEachBatch(examples, batchSize: batchSize, transform: settings.transform,
-                                    random: &random, cancellation: cancellation) { batch, inputs in
-                var targets = [Float](repeating: 0, count: batch.count * classes)
-                for (i, example) in batch.enumerated() { targets[i * classes + example.label] = 1 }
-                let rate = NativeTrainingOptions.learningRate(base: settings.learningRate, step: session.updates,
-                    totalSteps: total, stepsPerEpoch: steps, warmupEpochs: 0, schedule: "cosine", minimumRatio: 0.05)
+        let metrics = checkpoints.appendingPathComponent("metrics.csv")
+        do {
+            for epoch in 1...settings.epochs {
                 try cancellation.check()
-                let result = try session.run(inputs: inputs, targets: targets, learningRate: rate)
-                let stepLoss = result.loss!
-                loss += stepLoss * Double(batch.count)
-                for (i, example) in batch.enumerated() {
-                    if winner(result.probabilities, row: i, classes: classes) == example.label { correct += 1 }
+                try Self.verify(stamps)
+                let examples = plan.epoch(using: &random, views: settings.views)
+                var loss = 0.0, batchLoss = 0.0, correct = 0
+                try images.forEach(examples, transform: settings.transform, random: &random,
+                                   cancellation: cancellation) { index, example, image in
+                    let remaining = examples.count - index - 1
+                    let count = min(batchSize, examples.count - (index / batchSize) * batchSize)
+                    let result = try session.run(rgb: image.rgb, width: image.width, height: image.height,
+                        label: example.label, batchCount: count, cancellation: cancellation)
+                    loss += result.loss!
+                    batchLoss += result.loss!
+                    if winner(result.probabilities) == example.label { correct += 1 }
+                    let fraction = (Double(epoch - 1) + Double(index + 1) / Double(examples.count)) / Double(settings.epochs)
+                    let message = "Epoch \(epoch) of \(settings.epochs) · \(index + 1) of \(examples.count) views"
+                    guard (index + 1).isMultiple(of: batchSize) || remaining == 0 else {
+                        progress(.init(type: "image_training", message: message, progress: 0.98 * fraction, epoch: epoch))
+                        return
+                    }
+                    let rate = NativeTrainingOptions.learningRate(base: settings.learningRate, step: session.updates,
+                        totalSteps: total, stepsPerEpoch: steps, warmupEpochs: 0, schedule: "cosine", minimumRatio: 0.05)
+                    try session.apply(learningRate: rate, cancellation: cancellation)
+                    // Replace atomically after each finite update, including
+                    // the last partial batch. An interrupted stage is never
+                    // confused with a completed, selectable model.
+                    try NativeWeights.write(session.weights(), to: checkpoints.appendingPathComponent("last.safetensors"),
+                        metadata: ["architecture": model.identifier, "epoch": String(epoch), "step": String(session.updates),
+                                   "views": String(index + 1), "seed": String(settings.seed)])
+                    progress(.init(type: "step", message: message, progress: 0.98 * fraction, epoch: epoch,
+                        learningRate: rate, stepLoss: batchLoss / Double(count), update: session.updates, totalUpdates: total))
+                    batchLoss = 0
                 }
-                progress(.init(type: "step", message: "Epoch \(epoch) of \(settings.epochs) · \(batch.endIndex) of \(examples.count) views",
-                    progress: 0.98 * Double(session.updates) / Double(total), epoch: epoch,
-                    learningRate: rate, stepLoss: stepLoss, update: session.updates, totalUpdates: total))
-            }
-            loss /= Double(examples.count)
-            let accuracy = Double(correct) / Double(examples.count)
-            var validationCorrect = 0, validationLoss = 0.0
-            try images.forEachBatch(validation, batchSize: batchSize, transform: false,
-                                    random: &random, cancellation: cancellation) { batch, inputs in
-                let scores = try session.run(inputs: inputs).probabilities
-                for (i, example) in batch.enumerated() {
-                    let label = example.label
-                    validationLoss -= log(max(1e-30, Double(scores[i * classes + label])))
-                    if winner(scores, row: i, classes: classes) == label { validationCorrect += 1 }
+                loss /= Double(examples.count)
+                let accuracy = Double(correct) / Double(examples.count)
+                var validationCorrect = 0, validationLoss = 0.0
+                try images.forEach(validation, transform: false, random: &random,
+                                   cancellation: cancellation) { index, example, image in
+                    let scores = try session.run(rgb: image.rgb, width: image.width, height: image.height,
+                                                 cancellation: cancellation).probabilities
+                    validationLoss -= log(max(1e-30, Double(scores[example.label])))
+                    if winner(scores) == example.label { validationCorrect += 1 }
+                    progress(.init(type: "validation", message: "Epoch \(epoch) · validation \(index + 1) of \(validation.count)", epoch: epoch))
                 }
+                validationLoss /= Double(max(1, validation.count))
+                let score = Double(validationCorrect) / Double(max(1, validation.count))
+                let summary = heldOut ? " · validation \(score.formatted(.percent.precision(.fractionLength(1)))) (\(validationCorrect)/\(validation.count))" : ""
+                progress(.init(type: "classifier_epoch", message: "Epoch \(epoch) · training \(accuracy.formatted(.percent.precision(.fractionLength(1))))\(summary)",
+                    epoch: epoch, loss: loss, validationLoss: heldOut ? validationLoss : nil))
+                history.append("\(epoch),\(loss),\(accuracy)," + (heldOut ? "\(validationLoss),\(score)" : ","))
+                try history.joined(separator: "\n").write(to: metrics, atomically: true, encoding: .utf8)
+                last = Epoch(number: epoch, loss: loss, accuracy: accuracy, correct: validationCorrect,
+                             validationLoss: validationLoss, weights: session.weights())
+                if !heldOut || best == nil || validationCorrect > best!.correct ||
+                    (validationCorrect == best!.correct && validationLoss < best!.validationLoss) {
+                    best = last
+                } else if settings.patience > 0, epoch - best!.number >= settings.patience { break }
             }
-            let heldOut = plan.validationCount > 0
-            validationLoss /= Double(max(1, plan.validationCount))
-            let score = Double(validationCorrect) / Double(max(1, plan.validationCount))
-            let summary = heldOut ? " · validation \(score.formatted(.percent.precision(.fractionLength(1)))) (\(validationCorrect)/\(plan.validationCount))" : ""
-            progress(.init(type: "classifier_epoch", message: "Epoch \(epoch) · training \(accuracy.formatted(.percent.precision(.fractionLength(1))))\(summary)",
-                epoch: epoch, loss: loss, validationLoss: heldOut ? validationLoss : nil))
-            history.append("\(epoch),\(loss),\(accuracy)," + (heldOut ? "\(validationLoss),\(score)" : ","))
-            completed = epoch
-            if !heldOut || validationCorrect > bestCorrect || (validationCorrect == bestCorrect && validationLoss < bestLoss) {
-                savedEpoch = epoch
-                savedLoss = loss
-                savedAccuracy = accuracy
-                bestLoss = validationLoss
-                bestCorrect = validationCorrect
-                weights = session.weights()
-            } else if settings.patience > 0, epoch - savedEpoch >= settings.patience {
-                break
+            guard let best, let last else { throw LoomError("No classifier epoch completed.") }
+            let candidates = best.number == last.number ? [best] : [last, best]
+            return try candidates.map { epoch in
+                try cancellation.check()
+                return try export(epoch, completed: last.number, metrics: metrics)
             }
+        } catch is CancellationError {
+            if session.updates > 0 {
+                try model.export(weights: session.weights(), to: checkpoints.appendingPathComponent("last.mlmodel"))
+                progress(.init(type: "summary", message: "Stopped · saved update \(session.updates) in classifier-checkpoints/\(runID)"))
+            }
+            throw CancellationError()
         }
-        try cancellation.check()
-        progress(.init(type: "export", message: "Checking Core ML classifier from epoch \(savedEpoch)", progress: 0.99))
-        try NativeWeights.write(weights, to: stage.appendingPathComponent("weights.safetensors"),
-                                metadata: ["architecture": model.identifier])
-        let nativeURL = stage.appendingPathComponent("model.mlmodel")
-        try model.export(weights: weights, to: nativeURL)
-        let deployment = try evaluateExport(at: nativeURL, model: model, plan: plan, cancellation: cancellation)
-        let report = ClassifierReport(settings: settings, categories: plan.categories, completedEpochs: completed,
-            savedEpoch: savedEpoch, trainingAccuracy: savedAccuracy, validationLoss: deployment.loss,
-            correctByCategory: deployment.correct)
-        try history.joined(separator: "\n").write(to: stage.appendingPathComponent("metrics.csv"), atomically: true, encoding: .utf8)
-        return Self(report: report, loss: savedLoss, sources: stamps)
     }
 
-    // Score the compiled candidate through the same image input and Core ML
-    // configuration as Categorize. Precision differences can change close calls.
-    private static func evaluateExport(at url: URL, model: NativeClassifier, plan: ClassifierDataPlan,
-                                       cancellation: NativeCancellation) throws -> (correct: [String: Int], loss: Double?) {
+    private func export(_ epoch: Epoch, completed: Int, metrics: URL) throws -> ModelArtifact {
+        let id = epoch.number == completed ? runID : UUID().uuidString.lowercased()
+        let folder = stage.appendingPathComponent(id, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        progress(.init(type: "export", message: "Checking Core ML classifier from epoch \(epoch.number)", progress: 0.99))
+        let nativeURL = folder.appendingPathComponent("model.mlmodel")
+        let weightsURL = folder.appendingPathComponent("weights.safetensors")
+        try NativeWeights.write(epoch.weights, to: weightsURL, metadata: ["architecture": model.identifier])
+        try model.export(weights: epoch.weights, to: nativeURL)
+        let deployment = try evaluateExport(at: nativeURL)
+        let report = ClassifierReport(settings: settings, categories: plan.categories, completedEpochs: completed,
+            savedEpoch: epoch.number, trainingAccuracy: epoch.accuracy, validationLoss: deployment.loss,
+            requestedSeed: requestedSeed, runID: runID, correctByCategory: deployment.correct)
+        let artifact = ModelArtifact(id: id, kind: "classifier", datasetID: nil, datasetName: nil, map: nil,
+            directory: runs.appendingPathComponent(id), epochs: epoch.number, loss: epoch.loss,
+            coreMLPath: nativeURL.lastPathComponent, weightsPath: weightsURL.lastPathComponent,
+            architecture: model.identifier, classifierReport: report)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let descriptor: [String: Any] = [
+            "schema": "loom-factory-model-v1", "kind": "classifier", "status": "completed",
+            "project_id": projectID, "origin": "loom-factory", "created_at": ISO8601DateFormatter().string(from: artifact.createdAt),
+            "architecture": model.identifier, "architecture_config": ["id": model.identifier, "width": model.width,
+                "image_size": model.size, "dilations": NativeClassifier.dilations, "stride": 1,
+                "activation": "tanh", "pooling": "rgb-moments-stage-mean-abs-v2"],
+            "coreml_path": nativeURL.lastPathComponent, "coreml_sha256": try NativeFileHash.sha256(nativeURL),
+            "weights_path": weightsURL.lastPathComponent, "weights_sha256": try NativeFileHash.sha256(weightsURL),
+            "input_type": "multiArray", "input_layout": "NCHW", "input_name": "native_rgb", "input_color_space": "RGB",
+            "input_width": model.size, "input_height": model.size, "input_shape": [1, 3, model.size, model.size],
+            "output_name": "category", "labels": plan.categories.map { ["id": $0.id, "name": $0.name, "sourceLabel": $0.id] },
+            "training": try JSONSerialization.jsonObject(with: encoder.encode(report))
+        ]
+        try JSONSerialization.data(withJSONObject: descriptor, options: [.prettyPrinted, .sortedKeys])
+            .write(to: folder.appendingPathComponent("model.json"), options: .atomic)
+        try encoder.encode(artifact).write(to: folder.appendingPathComponent("artifact.json"), options: .atomic)
+        try FileManager.default.copyItem(at: metrics, to: folder.appendingPathComponent("metrics.csv"))
+        return artifact
+    }
+
+    private func evaluateExport(at url: URL) throws -> (correct: [String: Int], loss: Double?) {
         try cancellation.check()
         let compiled = try MLModel.compileModel(at: url)
         defer { try? FileManager.default.removeItem(at: compiled) }
         let classifier = try MLModel(contentsOf: compiled)
         let native = try nativeClassifierInterface(classifier.modelDescription)
-        guard native.labels == model.labels, !native.tensorInput, native.width == model.size,
-              native.height == model.size, native.inputName == "image", native.outputName == "category" else {
-            throw LoomError("The exported classifier did not retain its RGB input and category labels.")
+        guard native.labels == model.labels, native.tensorInput, native.width == model.size,
+              native.height == model.size, native.inputName == "native_rgb", native.outputName == "category" else {
+            throw LoomError("The exported classifier did not retain its native RGB input and category labels.")
         }
         var counts = [String: Int]()
         var loss = 0.0
-        // Even a run with no holdout must prove it can make a prediction.
         let samples = plan.validation.isEmpty ? Array(plan.training.prefix(1)) : plan.validation
         for sample in samples {
             try cancellation.check()
             try autoreleasepool {
-                let pixels = try classifierPixelBuffer(sample.file, width: model.size, height: model.size,
-                                                        format: kCVPixelFormatType_32BGRA)
-                let input = try MLDictionaryFeatureProvider(dictionary: ["image": MLFeatureValue(pixelBuffer: pixels)])
+                let field = try ClassifierField(file: sample.file, minimum: model.size, cancellation: cancellation)
+                let input = try MLDictionaryFeatureProvider(dictionary: ["native_rgb": MLFeatureValue(multiArray: field.tensor())])
                 let output = try classifier.prediction(from: input)
                 guard let label = output.featureValue(for: "category")?.stringValue, native.labels.contains(label),
                       let scores = output.featureValue(for: "probabilities")?.dictionaryValue,
@@ -220,8 +311,5 @@ private struct ClassifierTraining {
         return (counts, loss / Double(samples.count))
     }
 
-    private static func winner(_ probabilities: [Float], row: Int, classes: Int) -> Int {
-        let start = row * classes
-        return (0..<classes).max { probabilities[start + $0] < probabilities[start + $1] }!
-    }
+    private func winner(_ scores: [Float]) -> Int { scores.indices.max { scores[$0] < scores[$1] }! }
 }

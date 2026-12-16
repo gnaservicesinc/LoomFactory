@@ -7,6 +7,11 @@ limited to those implemented products. Photo-to-diffuse generation and additiona
 processing stages have separate contracts. The implemented experimental Repair
 and Lighting RGB products use the catalog and constructor registry in
 `NativeModelProduct.swift`; see [PhotoEnhancerTraining.md](PhotoEnhancerTraining.md).
+The experimental `diffuse-flow-v1` (`loom-factory-diffuse-flow-v1`) and
+`missing-maps-v1` (`loom-factory-missing-maps-compact-v1`) products also register
+their separate input/output contracts in `NativeModelProduct.swift`; see
+[DiffuseGenerator.md](DiffuseGenerator.md) and
+[MissingMapsReplacer.md](MissingMapsReplacer.md).
 The material package remains limited to depth/roughness/normal.
 
 Before introducing another product, extend the existing product rules in

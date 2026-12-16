@@ -12,15 +12,16 @@ public struct ClassifierDataExportSummary: Sendable {
 extension LoomProject {
     /// A disposable category view over the current files. No source pixels are
     /// copied, resized or rewritten, and no membership inventory is saved.
-    public func exportClassifierData(to destination: URL) throws -> ClassifierDataExportSummary {
+    public func exportClassifierData(to destination: URL, minimumSize: Int = 1024) throws -> ClassifierDataExportSummary {
         guard !operationActive else { throw LoomError("Finish or stop the current project operation before exporting classifier data.") }
         operationActive = true
         defer { operationActive = false }
-        let source = ClassifierSources(images: try scanImages(), require1K: true)
+        guard [1024, 2048].contains(minimumSize) else { throw LoomError("Choose a 1K or 2K classifier minimum.") }
+        let source = ClassifierSources(images: try scanImages(), minimumSize: minimumSize)
         let samples = source.samples
         var skipped = source.skipped
         guard !samples.isEmpty else {
-            throw LoomError("No material folders have a consistent dataset tag and a native 1,024 × 1,024 diffuse image. Tag the materials and add their 1K diffuse images before exporting.")
+            throw LoomError("No material folders have a consistent dataset tag and a native diffuse image at least \(minimumSize) pixels on both sides.")
         }
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: destination.path, isDirectory: &isDirectory), isDirectory.boolValue else {
@@ -103,6 +104,12 @@ extension LoomProject {
             throw LoomError("Choose a Core ML classifier (.mlmodel, .mlpackage or .mlmodelc).")
         }
         let interface = try await nativeClassifierInterface(at: modelURL)
+        if interface.tensorInput && interface.inputName == "native_rgb" {
+            guard interface.outputName == "category", interface.width == interface.height,
+                  [1024, 2048].contains(interface.width) else {
+                throw LoomError("Native Classifier V2 models require the native_rgb tensor, category output, and a 1K or 2K minimum square grid.")
+            }
+        }
         let current = try snapshot()
         let labels = try classifierLabelCatalog(classes: interface.labels, datasets: current.datasets,
                                                 exportedLabels: exportedClassifierLabels())

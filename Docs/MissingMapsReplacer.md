@@ -1,0 +1,29 @@
+# Missing maps replacer
+
+**Missing Maps** trains one model to infer any missing material maps (diffuse, OpenGL normal, roughness or height/depth) from whichever maps are already supplied.
+
+## Training data and patterns
+
+Training discovers aligned four-map material sets (`diffuse`, OpenGL `normal`, `roughness` and `depth` at matching native dimensions) in the current source folder. Each folder contributes one set (its smallest qualifying native grid of at least the training patch size). Review flags and notes do not affect training membership; DirectX normals and ignored files are excluded.
+
+Choose **All categories** or one specific category, then choose a training pattern:
+- **Any 1, 2, or 3 missing maps** (default): samples any subset of 1–3 missing maps each step so one model handles single missing maps, pairs of missing maps (such as normal + roughness), or geometry-only inputs.
+- **Any 1 missing map**: focuses on completing one missing map from the other three.
+- **Any 1 or 2 missing maps**: focuses on one or two missing maps.
+- **Normal + Roughness + Height → Diffuse**: pairs normal, roughness and depth/height maps directly against the matching diffuse map.
+
+## Model and native contract
+
+The `missing-maps-v1` product uses Compact NAF v2.1 (`loom-factory-missing-maps-compact-v1`) with 12 input channels (`material_maps_and_mask`: `[diffuse(3), normal(3), roughness(1), depth(1), mask(4)]` in `[0, 1]`) and 8 output channels (`completed_maps`: `[diffuse(3), normal(3), roughness(1), depth(1)]`). The mask channels signal `1` for supplied maps and `0` for missing maps, which are neutral-filled in the input tensor (`0.5`, OpenGL flat `[0.5, 0.5, 1.0]`).
+
+Training uses a mask-aware multi-scale L1 + signed native difference loss plus an OpenGL normal angular term on masked-out maps, with cosine learning-rate decay and EMA (`0.995`). Horizontal and vertical flips adjust OpenGL normal X/Y components consistently.
+
+## Replacing missing maps
+
+Choose a trained model, select 1–3 aligned input maps (matching dimensions, at least 32 pixels on each side and multiples of 8, zero resizing), leave the missing slots empty, and click **Generate Missing Maps**. Outputs are written into a new run output folder under `.loom-factory/missing-map-replacers/<run-id>/outputs/`:
+- Missing **diffuse**: 16-bit sRGB PNG (`diffuse.png`).
+- Missing **normal**: unit-normalized OpenGL 32-bit Float EXR (`normal.exr`) plus 16-bit PNG preview.
+- Missing **roughness**: 32-bit Float EXR (`roughness.exr`) plus 16-bit PNG preview.
+- Missing **height / depth**: 32-bit Float EXR (`height.exr`) plus 16-bit PNG preview.
+
+Supplied source files are never modified. The current Texture Loom deployment package does not distribute this experimental product.

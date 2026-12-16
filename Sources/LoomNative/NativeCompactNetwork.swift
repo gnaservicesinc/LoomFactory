@@ -93,7 +93,7 @@ enum NativeCompactNetwork {
     /// Compact NAF v2: 10 NAF blocks (4 dilated middle blocks), local 5x5
     /// spatial context attention at scales 2-3 and a scaled stem skip.
     /// v2.1 shares a single projection across each 2x2 output neighborhood.
-    static func v2ParameterShapes(width: Int, outputChannels: Int, sharedUpsampling: Bool) -> [String: [Int]] {
+    static func v2ParameterShapes(width: Int, inputChannels: Int = 3, outputChannels: Int, sharedUpsampling: Bool) -> [String: [Int]] {
         var shapes: [String: [Int]] = [:]
         func convolution(_ name: String, _ incoming: Int, _ outgoing: Int, kernel: Int = 1, groups: Int = 1) {
             shapes[name + ".weight"] = [outgoing, incoming / groups, kernel, kernel]
@@ -115,7 +115,7 @@ enum NativeCompactNetwork {
             shapes[name + ".beta"] = [1, channels, 1, 1]
             shapes[name + ".gamma"] = [1, channels, 1, 1]
         }
-        convolution("input", 3, width, kernel: 3)
+        convolution("input", inputChannels, width, kernel: 3)
         shapes["stem_scale"] = [1, width, 1, 1]
         for level in 0..<3 {
             let channels = width << level
@@ -145,7 +145,7 @@ enum NativeCompactNetwork {
 
     static func initialValues(name: String, shape: [Int], random: inout NativeRandom, architecture: NativeArchitecture) -> [Float] {
         if architecture.isCompactV2 {
-            return initialValuesV2(name: name, shape: shape, random: &random, sharedUpsampling: architecture.usesSharedUpsampling)
+            return initialValuesV2(name: name, shape: shape, random: &random, architecture: architecture)
         }
         return initialValues(name: name, shape: shape, random: &random, photo: architecture.isPhoto)
     }
@@ -169,13 +169,18 @@ enum NativeCompactNetwork {
     /// Compact v2 initialization: ICNR repeats base Xavier kernels across the
     /// 4 contiguous sub-pixel slots of `up.{0,1,2}.weight` (preventing step-0
     /// checkerboard), and LSCA `attention.bias = 1` keeps identity gating at step 0.
-    static func initialValuesV2(name: String, shape: [Int], random: inout NativeRandom, sharedUpsampling: Bool) -> [Float] {
+    static func initialValuesV2(name: String, shape: [Int], random: inout NativeRandom, architecture: NativeArchitecture) -> [Float] {
+        let sharedUpsampling = architecture.usesSharedUpsampling
         let count = shape.reduce(1, *)
         if name.contains(".norm"), name.hasSuffix(".weight") { return Array(repeating: 1, count: count) }
         if name == "stem_scale" { return Array(repeating: 0, count: count) }
         if name.hasSuffix(".beta") || name.hasSuffix(".gamma") { return Array(repeating: 0.1, count: count) }
         if name.hasSuffix(".attention.bias") { return Array(repeating: 1, count: count) }
-        if name == "output.bias" { return count == 3 ? [0.5, 0.5, 1] : [0.5] }
+        if name == "output.bias" {
+            if architecture.isGenerator { return Array(repeating: 0, count: count) }
+            if architecture.isMissingMaps { return [0.5, 0.5, 0.5, 0.5, 0.5, 1, 0.5, 0.5] }
+            return count == 3 ? [0.5, 0.5, 1] : [0.5]
+        }
         if name.hasSuffix(".bias") { return Array(repeating: 0, count: count) }
         if !sharedUpsampling, name.hasPrefix("up."), name.hasSuffix(".weight") {
             let subpixelFactor = 4

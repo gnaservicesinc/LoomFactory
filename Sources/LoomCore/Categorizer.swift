@@ -9,6 +9,7 @@ public struct CategorizationSummary: Sendable {
     public let predictionCount: Int
     public let reusedFolderCount: Int
     public let conflictingFolders: [URL]
+    public let unsupportedSizeFolders: [URL]
 }
 
 extension LoomProject {
@@ -37,7 +38,8 @@ extension LoomProject {
             }
         }
         let classifier = try FolderClassifier(modelURL: compiled, labels: labelNames)
-        return try await categorizeFolders(images: images, inputWidth: classifier.width, inputHeight: classifier.height, predict: { image in
+        return try await categorizeFolders(images: images, inputWidth: classifier.width, inputHeight: classifier.height,
+                                           nativeOnly: classifier.nativeOnly, predict: { image in
             try await classifier.predict(image)
         }, progress: progress)
     }
@@ -54,7 +56,7 @@ extension LoomProject {
                                            predict: predict, progress: progress)
     }
 
-    private func categorizeFolders(images: [SourceImage], inputWidth: Int, inputHeight: Int,
+    private func categorizeFolders(images: [SourceImage], inputWidth: Int, inputHeight: Int, nativeOnly: Bool = false,
                                    predict: @Sendable (SourceImage) async throws -> String,
                                    progress: @Sendable (Double, String) -> Void) async throws -> CategorizationSummary {
         let activeImages = images.filter { !$0.ignored }
@@ -65,7 +67,7 @@ extension LoomProject {
             }
             .sorted { $0.key.path.localizedStandardCompare($1.key.path) == .orderedAscending }
         var completed = 0, predictions = 0, reused = 0
-        var conflicts: [URL] = []
+        var conflicts: [URL] = [], unsupported: [URL] = []
         for (index, folder) in folders.enumerated() {
             try Task.checkCancellation()
             let members = try folder.value.compactMap { image -> SourceImage? in
@@ -80,8 +82,14 @@ extension LoomProject {
                 // Existing image tags remain authoritative. Do not guess which
                 // of two existing categories was a person's correction.
                 conflicts.append(folder.key)
+            } else if nativeOnly && categories.isEmpty && !members.contains(where: {
+                $0.role == .diffuse && (inputWidth...8192).contains($0.width) && (inputHeight...8192).contains($0.height)
+            }) {
+                // Keep processing other folders. Reusing an existing category
+                // does not require a prediction or a minimum resolution.
+                unsupported.append(folder.key)
             } else if members.contains(where: { $0.category == nil && !$0.verified }),
-                      let input = representative(members, width: inputWidth, height: inputHeight) {
+                      let input = representative(members, width: inputWidth, height: inputHeight, nativeOnly: nativeOnly && categories.isEmpty) {
                 let category: String
                 if let existing = categories.values.first {
                     category = existing
@@ -115,7 +123,7 @@ extension LoomProject {
             progress(Double(index + 1) / Double(folders.count), "Categorized folder \(index + 1) of \(folders.count)")
         }
         return CategorizationSummary(folderCount: completed, predictionCount: predictions,
-                                     reusedFolderCount: reused, conflictingFolders: conflicts)
+                                     reusedFolderCount: reused, conflictingFolders: conflicts, unsupportedSizeFolders: unsupported)
     }
 
     private func currentTag(_ image: SourceImage) throws -> ImageMetadata? {
@@ -134,6 +142,7 @@ extension LoomProject {
 // CoreML objects stay on their own actor; only category strings cross back to
 // the source project. Inference never runs on the application's UI actor.
 private actor FolderClassifier {
+    nonisolated let nativeOnly: Bool
     nonisolated let width: Int
     nonisolated let height: Int
     private let model: MLModel
@@ -150,10 +159,15 @@ private actor FolderClassifier {
         if let constraint = feature.value.imageConstraint {
             width = constraint.pixelsWide; height = constraint.pixelsHigh
             imageFormat = constraint.pixelFormatType
+            nativeOnly = false
         } else if let constraint = feature.value.multiArrayConstraint {
             let shape = constraint.shape.map(\.intValue)
             guard shape.count == 4, shape[0] == 1, shape[1] == 3, shape[2] > 0, shape[3] > 0 else {
                 throw LoomError("The trained classifier has an unsupported RGB tensor shape.")
+            }
+            nativeOnly = feature.key == "native_rgb"
+            guard !nativeOnly || ([1024, 2048].contains(shape[3]) && shape[3] == shape[2]) else {
+                throw LoomError("The classifier has an unsupported minimum grid.")
             }
             width = shape[3]; height = shape[2]; imageFormat = nil
         } else { throw LoomError("The categorizer has an unsupported image interface.") }
@@ -166,6 +180,9 @@ private actor FolderClassifier {
         let value = try autoreleasepool {
             if let imageFormat {
                 return MLFeatureValue(pixelBuffer: try classifierPixelBuffer(image.url, width: width, height: height, format: imageFormat))
+            }
+            if inputName == "native_rgb" {
+                return MLFeatureValue(multiArray: try ClassifierField(file: image.url, minimum: width).tensor())
             }
             return MLFeatureValue(multiArray: try classifierTensor(image.url, width: width, height: height))
         }
@@ -191,13 +208,14 @@ private func categoryNames(_ images: [SourceImage]) -> [String: String] {
     return names
 }
 
-private func representative(_ images: [SourceImage], width: Int, height: Int) -> SourceImage? {
-    let diffuse = images.filter { $0.role == .diffuse }.sorted {
+private func representative(_ images: [SourceImage], width: Int, height: Int, nativeOnly: Bool) -> SourceImage? {
+    let diffuse = images.filter {
+        $0.role == .diffuse && (!nativeOnly || ($0.width <= 8192 && $0.height <= 8192))
+    }.sorted {
         let left = Int64($0.width) * Int64($0.height), right = Int64($1.width) * Int64($1.height)
         return left == right ? $0.url.path < $1.url.path : left < right
     }
-    // One small diffuse view is sufficient for a folder's category. Prefer
-    // native dimensions that cover the classifier grid without upsampling.
+    // Use the same smallest qualifying original as the training plan.
     return diffuse.first { $0.width >= width && $0.height >= height } ?? diffuse.last
 }
 

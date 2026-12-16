@@ -86,14 +86,21 @@ public enum NativeImages {
         return try rgb(image, url: url, cancellation: cancellation)
     }
 
-    private static func rgb(_ image: NativeImage, url: URL, cancellation: NativeCancellation?) throws -> NativeImage {
+    /// Classifier V2 retains finite native component values, including EXR
+    /// values outside the usual unit range. No preview or quantization.
+    public static func classifierRGB(from url: URL, cancellation: NativeCancellation? = nil) throws -> NativeImage {
+        try rgb(decode(url, cancellation: cancellation), url: url, cancellation: cancellation, bounded: false)
+    }
+
+    private static func rgb(_ image: NativeImage, url: URL, cancellation: NativeCancellation?,
+                            bounded: Bool = true) throws -> NativeImage {
         var values = [Float](repeating: 0, count: image.width * image.height * 3)
         let linear = url.pathExtension.lowercased() == "exr"
         for pixel in 0..<(image.width * image.height) {
             if pixel % 65536 == 0 { try cancellation?.check() }
             for channel in 0..<3 {
                 var value = image.values[pixel * image.channels + (image.channels < 3 ? 0 : channel)]
-                value = min(1, max(0, value))
+                if bounded { value = min(1, max(0, value)) }
                 if linear { value = value <= 0.0031308 ? value * 12.92 : 1.055 * pow(value, 1 / 2.4) - 0.055 }
                 values[pixel * 3 + channel] = value
             }

@@ -904,7 +904,8 @@ struct RunPanel: View {
                 if let epoch = metrics.epoch { metric("Epoch", epoch.formatted()) }
                 if let loss = metrics.trainingLoss { metric("Training loss", loss.formatted(.number.precision(.significantDigits(5)))) }
                 if let rolling = metrics.rollingLoss { metric("Rolling loss", rolling.formatted(.number.precision(.significantDigits(5)))) }
-                if !classifier, model.effectiveTrainingSettings.scalarLoss == .logitCrossEntropyV2 && model.selectedMap != .normal {
+                if !classifier, model.workspaceSection != .diffuseGenerator, model.workspaceSection != .missingMaps,
+                   model.effectiveTrainingSettings.scalarLoss == .logitCrossEntropyV2 && model.selectedMap != .normal {
                     Text("This cross-entropy objective includes target entropy: its minimum is usually above zero for grayscale maps. Compare checkpoints on the same image to judge detail.")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }

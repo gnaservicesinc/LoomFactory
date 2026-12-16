@@ -10,7 +10,7 @@ import UniformTypeIdentifiers
 struct LoomRoomTests {
     @Test @MainActor
     func classifierTabTrainsAndPinsVersionWithoutReplacingMapTrainingSettings() async throws {
-        let fixture = try Fixture(grouped: true)
+        let fixture = try Fixture(grouped: true, classifier: true)
         defer { fixture.remove() }
         let project = try LoomProject(sourceFolder: fixture.source)
         let current = try await project.snapshot()
@@ -42,8 +42,86 @@ struct LoomRoomTests {
     }
 
     @Test @MainActor
+    func diffuseGeneratorTrainsDrawsAndKeepsClassifierSelection() async throws {
+        let fixture = try Fixture(grouped: true, classifier: true)
+        defer { fixture.remove() }
+        let model = FactoryModel(rememberSourceFolder: false)
+        try await load(model, fixture.source)
+        let selected = model.selectedDatasetID
+        let settings = model.settings
+        model.workspaceSection = .diffuseGenerator
+        model.generatorCategory = try #require(model.generatorMaterialCounts.keys.sorted().first)
+        model.generatorSettings.epochs = 1
+        model.generatorSettings.samplesPerMaterial = 1
+        model.generatorSettings.width = 16
+        model.generatorSettings.cropSize = 128
+        model.trainGenerator()
+        for _ in 0..<1500 {
+            if !model.busy { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(model.errorMessage == nil)
+        let run = try #require(model.generatorRuns.first)
+        #expect(run.id == model.generatorRunID)
+        #expect(run.materialCount == model.generatorMaterialCounts[model.generatorCategory])
+        model.generateDiffuse(run: run, seed: 42, size: 1024, steps: 3)
+        for _ in 0..<1500 {
+            if !model.busy { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(model.errorMessage == nil)
+        let file = try #require(model.generatedDiffuse)
+        #expect(FileManager.default.fileExists(atPath: file.path))
+        #expect(model.settings.classifier == settings.classifier)
+        #expect(model.settings.training == settings.training)
+        #expect(model.selectedDatasetID == selected)
+        try await render(model: model, size: NSSize(width: 1120, height: 760), name: "diffuse-generator.png")
+    }
+
+    @Test @MainActor
+    func missingMapsTabTrainsAndReplacesWithoutChangingOtherTabs() async throws {
+        let fixture = try Fixture(grouped: true, classifier: false, quadruple: true)
+        defer { fixture.remove() }
+        let model = FactoryModel(rememberSourceFolder: false)
+        try await load(model, fixture.source)
+        let selected = model.selectedDatasetID
+        let settings = model.settings
+        model.workspaceSection = .missingMaps
+        model.missingMapsSettings.epochs = 1
+        model.missingMapsSettings.samplesPerMaterial = 1
+        model.missingMapsSettings.width = 16
+        model.missingMapsSettings.cropSize = 128
+        #expect(model.missingMapsCounts.total == 3)
+        model.trainMissingMaps()
+        for _ in 0..<1500 {
+            if !model.busy { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(model.errorMessage == nil)
+        let run = try #require(model.missingMapsRuns.first)
+        #expect(run.id == model.missingMapsRunID)
+        #expect(run.materialCount == 3)
+        let normal = fixture.source.appendingPathComponent("bark_brown_01/bark_brown_01_nor_gl_1k.png")
+        let rough = fixture.source.appendingPathComponent("bark_brown_01/bark_brown_01_rough_1k.png")
+        let depth = fixture.source.appendingPathComponent("bark_brown_01/bark_brown_01_disp_1k.png")
+        model.replaceMissingMaps(run: run, diffuse: nil, normal: normal, roughness: rough, depth: depth)
+        for _ in 0..<1500 {
+            if !model.busy { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(model.errorMessage == nil)
+        let result = try #require(model.missingMapsResult)
+        let generated = try #require(result.generatedFiles[.diffuse])
+        #expect(FileManager.default.fileExists(atPath: generated.path))
+        #expect(model.settings.classifier == settings.classifier)
+        #expect(model.settings.training == settings.training)
+        #expect(model.selectedDatasetID == selected)
+        try await render(model: model, size: NSSize(width: 1120, height: 760), name: "missing-maps.png")
+    }
+
+    @Test @MainActor
     func classifierWorkspaceKeepsMaterialTrainingIndependent() async throws {
-        let fixture = try Fixture(grouped: true)
+        let fixture = try Fixture(grouped: true, classifier: true)
         defer { fixture.remove() }
         let project = try LoomProject(sourceFolder: fixture.source)
         let current = try await project.snapshot()
@@ -346,15 +424,19 @@ struct LoomRoomTests {
 private struct Fixture {
     let root: URL
     let source: URL
-    init(grouped: Bool = false) throws {
+    init(grouped: Bool = false, classifier: Bool = false, quadruple: Bool = false) throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent("loom-factory-ui-\(UUID().uuidString)", isDirectory: true)
         source = root.appendingPathComponent("Source", isDirectory: true)
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
         var maps: [(name: String, role: MapRole, size: Int, category: String, pairingKey: String)] = []
         if grouped {
             for folder in ["bark_brown_01", "bark_brown_02", "bark_willow"] {
-                for (tier, size) in [("1k", 256), ("2k", 512)] {
-                    for (name, role) in [("diff", MapRole.diffuse), ("disp", MapRole.depth), ("bump", MapRole.bump)] {
+                for (tier, size) in (classifier ? [("1k", 1024)] : [("1k", 256), ("2k", 512)]) {
+                    var entries: [(String, MapRole)] = [("diff", .diffuse), ("disp", .depth), ("bump", .bump)]
+                    if quadruple {
+                        entries += [("nor_gl", .normal), ("rough", .roughness)]
+                    }
+                    for (name, role) in entries {
                         maps.append(("\(folder)/\(folder)_\(name)_\(tier).png", role, size, "Bark", "\(folder)/\(tier)"))
                     }
                 }
@@ -366,6 +448,7 @@ private struct Fixture {
             let url = source.appendingPathComponent(name)
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             var pixels = [UInt8](repeating: 255, count: size * size * 4)
+            let tint = name.utf8.reduce(UInt8(0), &+)
             for y in 0..<size {
                 for x in 0..<size {
                     let joint = y % 32 < 3 || (x + (y / 32 % 2) * 32) % 64 < 3
@@ -373,7 +456,7 @@ private struct Fixture {
                     if role == .diffuse {
                         pixels[offset] = joint ? 70 : UInt8(160 + x % 18)
                         pixels[offset + 1] = joint ? 75 : UInt8(85 + y % 10)
-                        pixels[offset + 2] = joint ? 80 : 64
+                        pixels[offset + 2] = classifier ? tint : (joint ? 80 : 64)
                     } else {
                         let level: UInt8 = joint ? 60 : 185
                         pixels[offset] = level; pixels[offset + 1] = level; pixels[offset + 2] = level

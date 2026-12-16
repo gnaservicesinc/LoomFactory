@@ -223,6 +223,21 @@ enum NativeFactoryTraining {
         let session = try NativeTrainingSession(architecture: architecture, options: options, seed: UInt64(settings.seed),
             weights: initial, optimizerState: optimizerState, initialUpdateCount: restoredUpdateCount,
             device: settings.device.rawValue, cancellation: cancellation, emaWeights: restoredEMAWeights)
+        if var sourceDescriptor, let sourceKind, let sourceRunID, let resume {
+            if sourceKind == .checkpoint, sourceDescriptor["elapsed_seconds"] == nil,
+               let completed = sourceDescriptor["updates"] as? Int,
+               let measured = TrainingContinuationHistory.measuredProgress(in: resume.deletingLastPathComponent(),
+                    completedUpdates: completed + (sourceDescriptor["prior_updates"] as? Int ?? 0)) {
+                sourceDescriptor["elapsed_seconds"] = max(0, measured.elapsedSeconds - (measured.priorElapsedSeconds ?? 0))
+                sourceDescriptor["epoch_elapsed_seconds"] = measured.epochElapsedSeconds
+                sourceDescriptor["completed_images"] = max(0, measured.completedImages - (measured.priorImages ?? 0))
+                if restoredDescriptor != nil { restoredDescriptor = sourceDescriptor }
+            }
+            let sourceRequest = TrainingRunFiles.optionalJSON(resume.deletingLastPathComponent().appendingPathComponent("request.json"))
+            inherited = TrainingContinuationHistory(descriptor: sourceDescriptor, source: sourceKind,
+                runID: sourceRunID, resumingCursor: restoredCursor != nil,
+                trainingImages: sourceRequest?["training_pair_count"] as? Int ?? 0)
+        }
         var update = restoredCursor != nil ? (restoredDescriptor?["updates"] as? Int ?? 0) : 0
         var history: [[String: Any]] = restoredCursor != nil ? (restoredDescriptor?["history"] as? [[String: Any]] ?? []) : []
         var bestLoss = restoredCursor?.bestLoss, bestEpoch = restoredCursor?.bestEpoch, stale = restoredCursor?.staleEpochs ?? 0
@@ -241,21 +256,6 @@ enum NativeFactoryTraining {
         var recordedTrainingLayout = false
         if let state = restoredCursor?.randomState { rng.state = state }
         var cursor = restoredCursor
-        if var sourceDescriptor, let sourceKind, let sourceRunID, let resume {
-            if sourceKind == .checkpoint, sourceDescriptor["elapsed_seconds"] == nil,
-               let completed = sourceDescriptor["updates"] as? Int,
-               let measured = TrainingContinuationHistory.measuredProgress(in: resume.deletingLastPathComponent(),
-                    completedUpdates: completed + (sourceDescriptor["prior_updates"] as? Int ?? 0)) {
-                sourceDescriptor["elapsed_seconds"] = max(0, measured.elapsedSeconds - (measured.priorElapsedSeconds ?? 0))
-                sourceDescriptor["epoch_elapsed_seconds"] = measured.epochElapsedSeconds
-                sourceDescriptor["completed_images"] = max(0, measured.completedImages - (measured.priorImages ?? 0))
-                if restoredDescriptor != nil { restoredDescriptor = sourceDescriptor }
-            }
-            let sourceRequest = TrainingRunFiles.optionalJSON(resume.deletingLastPathComponent().appendingPathComponent("request.json"))
-            inherited = TrainingContinuationHistory(descriptor: sourceDescriptor, source: sourceKind,
-                runID: sourceRunID, resumingCursor: restoredCursor != nil,
-                trainingImages: sourceRequest?["training_pair_count"] as? Int ?? 0)
-        }
         tracker.restore(epoch: restoredCursor.map { $0.epoch + ($0.order.isEmpty ? 0 : 1) } ?? 0,
             stepInEpoch: restoredCursor?.epochUpdates ?? 0, completedSteps: update,
             completedImages: (restoredCursor?.epoch ?? 0) * epochTemplate.count + (restoredCursor?.imageCount ?? 0),

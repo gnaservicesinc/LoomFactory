@@ -13,6 +13,8 @@ public enum NativeTrainingError: Error, LocalizedError {
 /// Immutable native model constructors. Boundary tensors remain NCHW and all
 /// learned convolution kernels use OIHW, including pyramid-v1's lower scales.
 public struct NativeArchitecture: Sendable, Equatable {
+    public static let diffuseFlowIdentifier = "loom-factory-diffuse-flow-v1"
+    public static let missingMapsCompactIdentifier = "loom-factory-missing-maps-compact-v1"
     public static let identifier = "loom-factory-material-residual-v1"
     /// A distinct inference identity: negative hidden features retain a 0.1
     /// slope instead of permanently losing their teaching signal at ReLU.
@@ -30,12 +32,15 @@ public struct NativeArchitecture: Sendable, Equatable {
     public let width: Int
     public let blocks: Int
     public var product: NativeModelProduct { NativeModelProduct(rawValue: mapKind)! }
+    public var isGenerator: Bool { product == .diffuseGenerator }
+    public var isMissingMaps: Bool { product == .missingMapsReplacer }
     public var isPhoto: Bool { product.isPhoto }
     public var outputChannels: Int { product.channels }
     public var outputName: String { product.outputName }
     public init(mapKind: String, width: Int, blocks: Int, identifier: String = Self.identifier) throws {
         guard let product = NativeModelProduct(rawValue: mapKind), product.constructors.contains(identifier), (1...512).contains(width), (1...64).contains(blocks),
-              ![Self.compactIdentifier, Self.compactV2Identifier, Self.compactV2SharedIdentifier, Self.photoCompactIdentifier].contains(identifier) || blocks == 1 else {
+              ![Self.compactIdentifier, Self.compactV2Identifier, Self.compactV2SharedIdentifier, Self.photoCompactIdentifier,
+                Self.diffuseFlowIdentifier, Self.missingMapsCompactIdentifier].contains(identifier) || blocks == 1 else {
             throw NativeTrainingError.invalid("Unsupported native architecture identity, map kind, or dimensions.")
         }
         self.identifier = identifier; self.mapKind = mapKind; self.width = width; self.blocks = blocks
@@ -43,7 +48,10 @@ public struct NativeArchitecture: Sendable, Equatable {
     public var isPyramid: Bool { identifier == Self.pyramidIdentifier || isPyramidV2 }
     public var isPyramidV2: Bool { identifier == Self.pyramidV2Identifier }
     public var isCompactV2: Bool { identifier == Self.compactV2Identifier || usesSharedUpsampling }
-    var usesSharedUpsampling: Bool { identifier == Self.compactV2SharedIdentifier }
+    var usesSharedUpsampling: Bool {
+        identifier == Self.compactV2SharedIdentifier || identifier == Self.diffuseFlowIdentifier
+            || identifier == Self.missingMapsCompactIdentifier
+    }
     public var isCompact: Bool { identifier == Self.compactIdentifier || isCompactV2 || identifier == Self.photoCompactIdentifier }
     public var isResidualV2: Bool { identifier == Self.residualV2Identifier }
     public var usesLeakyActivation: Bool { isResidualV2 || isPyramidV2 }
@@ -51,9 +59,12 @@ public struct NativeArchitecture: Sendable, Equatable {
     public var isFullResolutionResidual: Bool { identifier == Self.identifier || isResidualV2 }
     public var residualNegativeSlope: Double { isResidualV2 ? 0.1 : 0 }
     public var parameterShapes: [String: [Int]] {
-        if isCompactV2 { return NativeCompactNetwork.v2ParameterShapes(width: width, outputChannels: outputChannels, sharedUpsampling: usesSharedUpsampling) }
+        if isCompactV2 {
+            return NativeCompactNetwork.v2ParameterShapes(width: width, inputChannels: product.inputChannels,
+                outputChannels: outputChannels, sharedUpsampling: usesSharedUpsampling)
+        }
         if isCompact { return NativeCompactNetwork.parameterShapes(width: width, outputChannels: outputChannels) }
-        var shapes: [String: [Int]] = ["input.weight": [width, 3, 3, 3], "input.bias": [width],
+        var shapes: [String: [Int]] = ["input.weight": [width, product.inputChannels, 3, 3], "input.bias": [width],
                                       "output.weight": [outputChannels, width, 3, 3], "output.bias": [outputChannels]]
         let bodyWidth = isPyramid ? width * 4 : width
         if isPyramid {
@@ -102,7 +113,7 @@ public struct NativeArchitecture: Sendable, Equatable {
     /// Depthwise kernels, affine normalization and residual gains remain part
     /// of the frozen base. Compact LoRA adapts only its dense convolutions.
     public var adaptableConvolutionNames: [String] {
-        isCompact ? convolutionNames.filter { !$0.hasSuffix(".depthwise") } : convolutionNames
+        (isGenerator || isMissingMaps) ? [] : isCompact ? convolutionNames.filter { !$0.hasSuffix(".depthwise") } : convolutionNames
     }
     public var usesLinearOutput: Bool { isCompact }
     /// Compact's three unpadded stride-two levels require exact multiples of
@@ -112,7 +123,7 @@ public struct NativeArchitecture: Sendable, Equatable {
     }
     public var parameterCount: Int { parameterShapes.values.reduce(0) { $0 + $1.reduce(1, *) } }
     public var descriptor: [String: Any] {
-        var result: [String: Any] = ["id": identifier, "width": width, "blocks": blocks, "input_channels": 3,
+        var result: [String: Any] = ["id": identifier, "width": width, "blocks": blocks, "input_channels": product.inputChannels,
          "output_channels": outputChannels, "input": "RGB sRGB float32 NCHW [0,1]",
          "output": "float32 NCHW [0,1]", "padding": "zero",
          "normal_convention": mapKind == "normal" ? "OpenGL" as Any : NSNull()]
@@ -144,7 +155,7 @@ public struct NativeArchitecture: Sendable, Equatable {
             result["grid_multiple"] = 8
             result["minimum_grid_size"] = 32
             result["normal_output_transform"] = "none"
-            result["lora_scope"] = "dense-convolutions-only"
+            result["lora_scope"] = (isGenerator || isMissingMaps) ? "unsupported-v1" : "dense-convolutions-only"
         } else if isCompact {
             result["output"] = "float32 NCHW raw linear values"
             result["head_activation"] = "linear"
@@ -157,6 +168,18 @@ public struct NativeArchitecture: Sendable, Equatable {
             result["minimum_grid_size"] = 32
             result["normal_output_transform"] = "none"
             result["lora_scope"] = "dense-convolutions-only"
+        }
+        if isGenerator {
+            result["product"] = mapKind
+            result["input"] = "NCHW float32 noisy sRGB mixture plus time"
+            result["output"] = "NCHW float32 rectified-flow velocity"
+            result["sampler"] = "rectified-flow-heun-v1"
+        } else if isMissingMaps {
+            result["product"] = mapKind
+            result["input"] = "NCHW float32 [diffuse(3), normal(3), roughness(1), depth(1), mask(4)] in [0,1]"
+            result["output"] = "NCHW float32 [diffuse(3), normal(3), roughness(1), depth(1)]"
+            result["normal_convention"] = "OpenGL"
+            result["channels_layout"] = ["diffuse": [0, 1, 2], "normal": [3, 4, 5], "roughness": [6], "depth": [7], "mask": [8, 9, 10, 11]]
         }
         if isPhoto {
             result["product"] = mapKind
@@ -216,11 +239,11 @@ extension MPSGraph {
         let length = squareRoot(with: maximum(sum, scalar(1e-12), name: nil), name: nil)
         return division(value, length, name: nil)
     }
-    func convolution(_ source: MPSGraphTensor, weight: MPSGraphTensor, kernel: Int, stride: Int = 1,
+    func convolution(_ source: MPSGraphTensor, weight: MPSGraphTensor, kernel: Int, stride: Int = 1, dilation: Int = 1,
                      channelsLast: Bool = false) -> MPSGraphTensor {
-        let padding = kernel / 2
+        let padding = kernel / 2 * dilation
         let descriptor = MPSGraphConvolution2DOpDescriptor(strideInX: stride, strideInY: stride,
-            dilationRateInX: 1, dilationRateInY: 1, groups: 1,
+            dilationRateInX: dilation, dilationRateInY: dilation, groups: 1,
             paddingLeft: padding, paddingRight: padding, paddingTop: padding, paddingBottom: padding,
             paddingStyle: .explicit, dataLayout: channelsLast ? .NHWC : .NCHW,
             weightsLayout: channelsLast ? .HWIO : .OIHW)!
@@ -251,7 +274,7 @@ extension MPSGraph {
         func conv(_ source: MPSGraphTensor, _ name: String) -> MPSGraphTensor {
             let stride = architecture.convolutionStride(name)
             var value = convolution(source, weight: parameters[name + ".weight"]!, kernel: 3,
-                                    stride: stride, channelsLast: channelsLast)
+                                    stride: stride, dilation: architecture.convolutionDilation(name), channelsLast: channelsLast)
             let bias = reshape(parameters[name + ".bias"]!, shape: channelsLast ? [1, 1, 1, -1] : [1, -1, 1, 1], name: nil)
             value = addition(value, bias, name: nil)
             if let adapter {

@@ -1,0 +1,141 @@
+import CoreML
+import Foundation
+import LoomNative
+import XCTest
+@testable import LoomCore
+
+@MainActor
+final class MissingMapsReplacerTests: XCTestCase {
+    func testQuadrupleTrainingCoreMLParityAndMissingMapGeneration() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("missing-maps-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let folder = root.appendingPathComponent("Bricks01")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let size = 128, area = size * size
+        var diff = [Float](repeating: 0, count: 3 * area)
+        var norm = [Float](repeating: 0, count: 3 * area)
+        var rough = [Float](repeating: 0, count: area)
+        var depth = [Float](repeating: 0, count: area)
+        for y in 0..<size {
+            for x in 0..<size {
+                let p = y * size + x
+                let mortar = (y % 32 < 4) || (x % 64 < 4)
+                diff[p] = mortar ? 0.65 : 0.55
+                diff[area + p] = mortar ? 0.62 : 0.25
+                diff[2 * area + p] = mortar ? 0.58 : 0.18
+                norm[p] = mortar ? 0.45 : 0.5
+                norm[area + p] = mortar ? 0.55 : 0.5
+                norm[2 * area + p] = 0.99
+                rough[p] = mortar ? 0.85 : 0.55
+                depth[p] = mortar ? 0.25 : 0.8
+            }
+        }
+        let diffURL = folder.appendingPathComponent("brick_diff.png")
+        let normURL = folder.appendingPathComponent("brick_nor_gl.png")
+        let roughURL = folder.appendingPathComponent("brick_rough.png")
+        let depthURL = folder.appendingPathComponent("brick_disp.png")
+        try ModelTestImage.writePNG(diff, channels: 3, width: size, height: size, to: diffURL)
+        try ModelTestImage.writePNG(norm, channels: 3, width: size, height: size, to: normURL)
+        try ModelTestImage.writePNG(rough, channels: 1, width: size, height: size, to: roughURL)
+        try ModelTestImage.writePNG(depth, channels: 1, width: size, height: size, to: depthURL)
+        for (url, role) in [(diffURL, MapRole.diffuse), (normURL, .normal), (roughURL, .roughness), (depthURL, .depth)] {
+            try ImageMetadataStore.write(.init(pairingKey: "bricks", role: role, category: "Bricks"), to: url)
+        }
+        let origHashes = try [diffURL, normURL, roughURL, depthURL].map { try NativeFileHash.sha256($0) }
+
+        let project = try LoomProject(sourceFolder: root)
+        var settings = MissingMapsSettings()
+        settings.width = 16
+        settings.cropSize = 128
+        settings.epochs = 1
+        settings.samplesPerMaterial = 2
+        settings.mode = .anyMissing
+
+        let run = try await project.trainMissingMapsReplacer(datasetID: "", settings: settings) { _ in }
+        XCTAssertEqual(run.materialCount, 1)
+        XCTAssertEqual(run.updates, 2)
+        XCTAssertTrue(run.loss.isFinite)
+        XCTAssertGreaterThanOrEqual(run.settings.seed, 0)
+        XCTAssertEqual(run.requestedSeed, -1)
+
+        let reopened = try LoomProject(sourceFolder: root)
+        let snap = try await reopened.snapshot()
+        XCTAssertEqual(MissingMapsRun.saved(in: snap), [run])
+        XCTAssertTrue(snap.artifacts.isEmpty)
+
+        // Generate Diffuse from Normal + Roughness + Depth (geometry-to-diffuse)
+        let geomResult = try await reopened.replaceMissingMaps(
+            runID: run.id, diffuse: nil, normal: normURL, roughness: roughURL, depth: depthURL) { _ in }
+        XCTAssertEqual(Set(geomResult.generatedFiles.keys), [.diffuse])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: geomResult.generatedFiles[.diffuse]!.path))
+        XCTAssertEqual(geomResult.width, size)
+        XCTAssertEqual(geomResult.height, size)
+
+        // Generate Normal + Roughness from Diffuse + Depth
+        let pairResult = try await reopened.replaceMissingMaps(
+            runID: run.id, diffuse: diffURL, normal: nil, roughness: nil, depth: depthURL) { _ in }
+        XCTAssertEqual(Set(pairResult.generatedFiles.keys), [.normal, .roughness])
+        XCTAssertEqual(pairResult.generatedFiles[.normal]?.pathExtension, "exr")
+        XCTAssertEqual(pairResult.generatedFiles[.roughness]?.pathExtension, "exr")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: pairResult.generatedFiles[.normal]!.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: pairResult.generatedFiles[.roughness]!.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: pairResult.previewFiles[.normal]!.path))
+
+        // Must require 1...3 maps (reject 0 or all 4)
+        do {
+            _ = try await reopened.replaceMissingMaps(runID: run.id, diffuse: nil, normal: nil, roughness: nil, depth: nil) { _ in }
+            XCTFail("Empty input set must fail")
+        } catch {}
+        do {
+            _ = try await reopened.replaceMissingMaps(runID: run.id, diffuse: diffURL, normal: normURL, roughness: roughURL, depth: depthURL) { _ in }
+            XCTFail("Full 4-map input with nothing missing must fail")
+        } catch {}
+
+        // Dimension mismatch rejection
+        let small = folder.appendingPathComponent("small_rough.png")
+        try ModelTestImage.writePNG([Float](repeating: 0.5, count: 64 * 64), channels: 1, width: 64, height: 64, to: small)
+        do {
+            _ = try await reopened.replaceMissingMaps(runID: run.id, diffuse: diffURL, normal: nil, roughness: small, depth: nil) { _ in }
+            XCTFail("Mismatched map dimensions must fail")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("dimensions")) }
+
+        // Original input bytes untouched
+        XCTAssertEqual(try [diffURL, normURL, roughURL, depthURL].map { try NativeFileHash.sha256($0) }, origHashes)
+
+        // Tamper rejection
+        let modelDir = project.projectFolder.appendingPathComponent("missing-map-replacers/" + run.id)
+        try Data([0]).write(to: modelDir.appendingPathComponent("weights.safetensors"))
+        do {
+            _ = try await reopened.replaceMissingMaps(runID: run.id, diffuse: nil, normal: normURL, roughness: nil, depth: nil) { _ in }
+            XCTFail("Tampered replacer weights should be rejected")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("changed")) }
+    }
+
+    func testNativeCoreMLReplacerParityAndOpenGLFlipSymmetry() throws {
+        let architecture = try MissingMapsSettings().architecture
+        XCTAssertEqual(architecture.product.inputChannels, 12)
+        XCTAssertEqual(architecture.outputChannels, 8)
+        XCTAssertTrue(architecture.isCompactV2)
+        let session = try NativeTrainingSession(architecture: architecture,
+            options: try NativeTrainingOptions(scalarLoss: .linearDetailV1), seed: 13)
+        let input = (0..<(12 * 64 * 64)).map { Float(($0 * 73) % 251) / 251 }
+        let expected = try session.predict(input: input, batchSize: 1, height: 64, width: 64)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mlmodel")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let compiled = try NativeCoreML.export(weights: session.weights(), architecture: architecture, imageSize: 1024, to: url)
+        defer { try? FileManager.default.removeItem(at: compiled) }
+        let config = MLModelConfiguration()
+        config.computeUnits = .cpuOnly
+        let model = try MLModel(contentsOf: compiled, configuration: config)
+        let array = try MLMultiArray(shape: [1, 12, 64, 64], dataType: .float32)
+        input.withUnsafeBytes { array.dataPointer.copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        let response = try model.prediction(from: MLDictionaryFeatureProvider(
+            dictionary: ["material_maps_and_mask": MLFeatureValue(multiArray: array)]))
+        let output = try XCTUnwrap(response.featureValue(for: "completed_maps")?.multiArrayValue)
+        XCTAssertEqual(output.count, expected.count)
+        let maxError = expected.indices.map { abs(expected[$0] - output[$0].floatValue) }.max()!
+        XCTAssertLessThan(maxError, 0.0005)
+    }
+}

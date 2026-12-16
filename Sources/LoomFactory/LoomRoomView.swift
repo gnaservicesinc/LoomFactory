@@ -25,6 +25,18 @@ struct LoomRoomView: View {
                     sourceIssuePanel
                     ClassifierWorkspace(model: model)
                 }
+            } else if model.workspaceSection == .diffuseGenerator, let snapshot = model.snapshot {
+                VStack(spacing: 0) {
+                    compactSourceBar(snapshot)
+                    sourceIssuePanel
+                    DiffuseGeneratorWorkspace(model: model, snapshot: snapshot)
+                }
+            } else if model.workspaceSection == .missingMaps, let snapshot = model.snapshot {
+                VStack(spacing: 0) {
+                    compactSourceBar(snapshot)
+                    sourceIssuePanel
+                    MissingMapsWorkspace(model: model, snapshot: snapshot)
+                }
             } else if model.workspaceSection == .photoTraining, let snapshot = model.snapshot {
                 VStack(spacing: 0) {
                     compactSourceBar(snapshot)
@@ -51,7 +63,7 @@ struct LoomRoomView: View {
                                 ModelCoverageView(model: model)
                             case .training:
                                 EmptyView()
-                            case .classifier, .photoTraining:
+                            case .classifier, .diffuseGenerator, .missingMaps, .photoTraining:
                                 EmptyView()
                             case .testing:
                                 ModelTestView(model: model)
@@ -113,7 +125,7 @@ struct LoomRoomView: View {
                 ForEach(LoomWorkspaceSection.allCases) { section in
                     Text(section.displayName).tag(section)
                 }
-            }.pickerStyle(.segmented).labelsHidden().frame(width: 820, alignment: .leading)
+            }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 1080, alignment: .leading)
                 .accessibilityIdentifier("loom.workspaceSection")
             Spacer()
         }
@@ -507,7 +519,7 @@ struct PairImagesSheet: View {
 }
 
 enum LoomWorkspaceSection: String, CaseIterable, Identifiable {
-    case materials, models, classifier, training, photoTraining, testing, package
+    case materials, models, classifier, training, diffuseGenerator, missingMaps, photoTraining, testing, package
     var id: String { rawValue }
     var displayName: String {
         switch self {
@@ -515,6 +527,8 @@ enum LoomWorkspaceSection: String, CaseIterable, Identifiable {
         case .models: "Models"
         case .classifier: "Classifier"
         case .training: "Training"
+        case .diffuseGenerator: "Diffuse Generator"
+        case .missingMaps: "Missing Maps"
         case .photoTraining: "Photo Training"
         case .testing: "Test Model"
         case .package: "Package"

@@ -1,9 +1,8 @@
 import Foundation
 
 extension NativeClassifier {
-    /// NeuralNetworkClassifier with fixed RGB input and a string-keyed
-    /// probability dictionary. Fold the frozen batch statistics into each
-    /// convolution so inference has no dependency on other examples.
+    /// Variable native NCHW input. Preserve every feature grid until the
+    /// final per-channel texture statistics are collected.
     public func export(weights: [String: NativeTensor], to url: URL) throws {
         guard weights.mapValues(\.shape) == shapes else {
             throw NativeIOError.invalid("The classifier weights have incompatible shapes.")
@@ -11,38 +10,53 @@ extension NativeClassifier {
         for (key, tensor) in weights { try NativeWeights.validate(tensor, name: key) }
 
         var network = CoreMLWire()
+        network.integer(5, 1)
+        network.integer(6, 1)
         func layer(_ name: String, _ sources: [String], _ field: Int, _ params: CoreMLWire) {
             var node = CoreMLWire()
             node.string(1, name)
             for source in sources { node.string(2, source) }
             node.string(3, name)
+            var rank = CoreMLWire()
+            rank.integer(1, 4)
+            for _ in sources { node.message(4, rank) }
+            node.message(5, rank)
             node.message(field, params)
             network.message(1, node)
         }
-        func convolution(_ name: String, _ input: String, stride: Int) throws {
+        func operation(_ name: String, _ sources: [String], _ field: Int, _ params: CoreMLWire = CoreMLWire()) -> String {
+            layer(name, sources, field, params)
+            return name
+        }
+        func constant(_ name: String, _ values: [Float], shape: [Int]) -> String {
+            var params = CoreMLWire()
+            params.integers(1, shape)
+            var data = CoreMLWire()
+            data.floats(1, values)
+            params.message(2, data)
+            return operation(name, [], 1070, params)
+        }
+        func mean(_ name: String, _ input: String, axes: [Int]) -> String {
+            var pool = CoreMLWire()
+            pool.integers(1, axes)
+            pool.integer(2, 1)
+            return operation(name, [input], 1280, pool)
+        }
+        func convolution(_ name: String, _ input: String, dilation: Int) {
             let tensor = weights[name + ".weight"]!
-            var kernel = tensor.values
-            var bias = weights[name + ".bias"]!.values
+            let kernel = tensor.values
+            let bias = weights[name + ".bias"]!.values
             let size = tensor.shape[2]
-            let row = kernel.count / bias.count
-            if let mean = weights[name + ".mean"], let variance = weights[name + ".variance"] {
-                for i in bias.indices {
-                    guard variance.values[i] >= 0 else { throw NativeIOError.invalid("Invalid classifier variance.") }
-                    let scale = 1 / sqrt(variance.values[i] + Float(Self.epsilon))
-                    for j in i * row..<(i + 1) * row { kernel[j] *= scale }
-                    bias[i] -= mean.values[i] * scale
-                }
-            }
             var params = CoreMLWire()
             params.integer(1, tensor.shape[0])
             params.integer(2, tensor.shape[1])
             params.integer(10, 1)
             params.integers(20, [size, size])
-            params.integers(30, [stride, stride])
-            params.integers(40, [1, 1])
+            params.integers(30, [1, 1])
+            params.integers(40, [dilation, dilation])
             var edge = CoreMLWire()
-            edge.integer(1, size / 2)
-            edge.integer(2, size / 2)
+            edge.integer(1, size / 2 * dilation)
+            edge.integer(2, size / 2 * dilation)
             var borders = CoreMLWire()
             borders.message(10, edge)
             borders.message(10, edge)
@@ -59,33 +73,33 @@ extension NativeClassifier {
             layer(name, [input], 100, params)
         }
 
-        var scaler = CoreMLWire()
-        scaler.float(10, 2 / 255)
-        for field in [20, 21, 22] { scaler.float(field, -1) }
-        var preprocessing = CoreMLWire()
-        preprocessing.string(1, "image")
-        preprocessing.message(10, scaler)
-        network.message(2, preprocessing)
-        var source = "image"
-        var features = [String]()
-        for i in channels.indices {
+        var linear = CoreMLWire()
+        linear.float(1, 2)
+        linear.float(2, -1)
+        var scaling = CoreMLWire()
+        scaling.message(5, linear)
+        var source = "centered"
+        layer(source, ["native_rgb"], 130, scaling)
+        let rgbMean = mean("rgb.mean", source, axes: [2, 3])
+        let rgbSqPixels = operation("rgb.sq_pixels", [source, source], 900)
+        let rgbSq = mean("rgb.sq", rgbSqPixels, axes: [2, 3])
+        var pooled = [rgbMean, rgbSq]
+        for (i, d) in Self.dilations.enumerated() {
             let name = "stage\(i)"
-            try convolution(name, source, stride: 2)
-            var slope = CoreMLWire()
-            slope.float(1, 0.1)
-            var activation = CoreMLWire()
-            activation.message(15, slope)
-            source = name + ".activated"
-            layer(source, [name], 130, activation)
-            var pool = CoreMLWire()
-            pool.integer(1, 1) // global average
-            pool.message(30, CoreMLWire())
-            pool.integer(60, 1)
-            features.append(name + ".pooled")
-            layer(name + ".pooled", [source], 120, pool)
+            convolution(name, source, dilation: d)
+            var tanhActivation = CoreMLWire()
+            tanhActivation.message(30, CoreMLWire())
+            let activated = name + ".activated"
+            layer(activated, [name], 130, tanhActivation)
+            source = activated
+            pooled.append(mean(name + ".mean", activated, axes: [2, 3]))
+            var absParams = CoreMLWire()
+            absParams.integer(1, 6)
+            let absPixels = operation(name + ".abs", [activated], 220, absParams)
+            pooled.append(mean(name + ".abs_mean", absPixels, axes: [2, 3]))
         }
-        layer("features", features, 320, CoreMLWire())
-        try convolution("head", "features", stride: 1)
+        let features = operation("features", pooled, 320)
+        convolution("head", features, dilation: 1)
         layer("predictions", ["head"], 175, CoreMLWire())
         var classes = CoreMLWire()
         for label in labels { classes.string(1, label) }
@@ -121,10 +135,17 @@ extension NativeClassifier {
     }
 
     private var inputImage: CoreMLWire {
-        var image = CoreMLWire()
-        image.integer(1, size)
-        image.integer(2, size)
-        image.integer(3, 20) // RGB
-        return feature("image", 4, image)
+        var array = CoreMLWire()
+        array.integers(1, [1, 3, size, size])
+        array.integer(2, 65568)
+        var ranges = CoreMLWire()
+        for (minimum, maximum) in [(1, 1), (3, 3), (size, 8192), (size, 8192)] {
+            var range = CoreMLWire()
+            range.integer(1, minimum)
+            range.integer(2, maximum)
+            ranges.message(1, range)
+        }
+        array.message(31, ranges)
+        return feature("native_rgb", 5, array)
     }
 }

@@ -1,0 +1,11 @@
+# Experimental category diffuse generator
+
+**Diffuse Generator** learns one category at a time in Loom Factory. Choose a category with tagged diffuse maps, select training settings and click **Train Generator**. No captions or photos are required. Training uses one original per material folder with both sides at least 1,024 pixels, and takes random native patches of 128, 256 or 512 pixels (with optional horizontal flips). The patch setting is specific to generation. The classifier always uses complete fields.
+
+Choose a completed generator, output size and sampling steps, then click **Generate Diffuse**. A draw seed of **−1** chooses a fresh seed. A fixed seed repeats a draw with the same model and settings. Each draw saves a separate 16-bit RGB PNG. Inspect the detail and larger pattern at native size. Use **Show PNG in Finder** and **Import Diffuse** in Texture Studio to use a result. Select the intended material category in Studio if needed.
+
+The model uses a 7-stage Compact NAF v2.1 U-Net with shared upsampling and local spatial attention to estimate rectified-flow velocity from isotropic Gaussian noise toward `[-1, 1]` clean diffuse RGB at logit-normal times, trained with squared pixel and multi-scale structure error, cosine learning-rate decay and EMA weights (`0.995`). Generation integrates from noise to clean diffuse in 2–128 2nd-order Heun ODE steps. Low training error alone does not establish realism, coherent large structures, seamless edges or novelty. Compare draws against the originals before using them.
+
+Each run has its own directory under `.loom-factory/diffuse-generators`. Settings record the resolved training seed alongside the requested `-1` sentinel when sampled randomly. Training saves weights after each epoch and on Stop after a completed update. Only completed runs with a matching project and product identity appear in the model picker. Generation verifies saved model and weight checksums.
+
+The `diffuse-flow-v1` product uses architecture `loom-factory-diffuse-flow-v1`. Its Core ML network takes `noisy_rgb_time` (NCHW, four channels) and outputs `velocity` (three channels). A full draw also needs the matching Gaussian noise and Heun sampling code. The current Texture Loom package does not distribute this experimental product. Photo training remains available independently.

@@ -16,8 +16,8 @@ public final class NativeCancellation: @unchecked Sendable {
 }
 
 /// Measurements of the latest training, optimizer, evaluation, or prediction
-/// call. The synchronous graph API does not expose its internal GPU timestamps;
-/// gpuSpanSeconds remains zero rather than inferring utilization from CPU waits.
+/// call. The graph may split execution over several command buffers.
+/// gpuSpanSeconds stays zero because CPU waits cannot measure GPU utilization.
 public struct NativeGraphExecutionMeasurements: Sendable {
     public fileprivate(set) var feedSeconds: Double = 0
     public fileprivate(set) var resultSetupSeconds: Double = 0
@@ -73,9 +73,15 @@ final class NativeGraphStorage {
 }
 
 extension MPSGraph {
-    func trainingObjective(logits: MPSGraphTensor, prediction: MPSGraphTensor, target: MPSGraphTensor,
+    func trainingObjective(input: MPSGraphTensor, logits: MPSGraphTensor, prediction: MPSGraphTensor, target: MPSGraphTensor,
                            architecture: NativeArchitecture, scalarLoss: NativeScalarLoss,
                            tile: NativeTileLoss? = nil) -> MPSGraphTensor {
+        if architecture.isGenerator {
+            return squaredStructureLoss(prediction: prediction, target: target)
+        }
+        if architecture.isMissingMaps {
+            return missingMapsLoss(input: input, prediction: prediction, target: target)
+        }
         if architecture.isCompact {
             switch scalarLoss {
             case .squaredStructureV1:
@@ -106,7 +112,7 @@ private final class NativeEvaluationGraph {
     var parameters: [String: MPSGraphTensor] = [:]
     init(shape: NativeBatchShape, architecture: NativeArchitecture, shapes: [String: [Int]],
          adapter: NativeAdapterConfiguration?, channelsLast: Bool, scalarLoss: NativeScalarLoss) {
-        input = graph.placeholder(shape: [shape.batch, 3, shape.height, shape.width].map(NSNumber.init(value:)), dataType: .float32, name: "rgb")
+        input = graph.placeholder(shape: [shape.batch, architecture.product.inputChannels, shape.height, shape.width].map(NSNumber.init(value:)), dataType: .float32, name: "rgb")
         target = graph.placeholder(shape: [shape.batch, architecture.outputChannels, shape.height, shape.width].map(NSNumber.init(value:)), dataType: .float32, name: "target")
         for name in shapes.keys.sorted() {
             parameters[name] = graph.placeholder(shape: shapes[name]!.map(NSNumber.init(value:)), dataType: .float32, name: name)
@@ -114,7 +120,7 @@ private final class NativeEvaluationGraph {
         let logits = graph.materialLogits(input: input, architecture: architecture, parameters: parameters,
             adapter: adapter, channelsLast: channelsLast)
         prediction = graph.materialPrediction(logits: logits, architecture: architecture)
-        loss = graph.trainingObjective(logits: logits, prediction: prediction, target: target,
+        loss = graph.trainingObjective(input: input, logits: logits, prediction: prediction, target: target,
             architecture: architecture, scalarLoss: scalarLoss)
     }
 }
@@ -134,7 +140,7 @@ private final class NativeBatchGraph {
     init(shape: NativeBatchShape, architecture: NativeArchitecture, shapes: [String: [Int]],
          trainable: Set<String>, adapter: NativeAdapterConfiguration?, channelsLast: Bool,
          scalarLoss: NativeScalarLoss) {
-        input = graph.placeholder(shape: [shape.batch, 3, shape.height, shape.width].map(NSNumber.init(value:)), dataType: .float32, name: "rgb")
+        input = graph.placeholder(shape: [shape.batch, architecture.product.inputChannels, shape.height, shape.width].map(NSNumber.init(value:)), dataType: .float32, name: "rgb")
         target = graph.placeholder(shape: [shape.batch, architecture.outputChannels, shape.height, shape.width].map(NSNumber.init(value:)), dataType: .float32, name: "target")
         weight = graph.placeholder(shape: [], dataType: .float32, name: "accumulation_weight")
         for name in shapes.keys.sorted() {
@@ -150,7 +156,7 @@ private final class NativeBatchGraph {
         } else {
             tile = nil
         }
-        loss = graph.trainingObjective(logits: logits, prediction: prediction, target: target,
+        loss = graph.trainingObjective(input: input, logits: logits, prediction: prediction, target: target,
             architecture: architecture, scalarLoss: scalarLoss, tile: tile)
         let weightedLoss = graph.multiplication(loss, weight, name: nil)
         let names = trainable.sorted()
@@ -192,7 +198,7 @@ private final class NativeFusedStepGraph {
     init(shape: NativeBatchShape, architecture: NativeArchitecture, shapes: [String: [Int]],
          trainable: Set<String>, adapter: NativeAdapterConfiguration?, channelsLast: Bool,
          options: NativeTrainingOptions) {
-        input = graph.placeholder(shape: [shape.batch, 3, shape.height, shape.width].map(NSNumber.init(value:)), dataType: .float32, name: "rgb")
+        input = graph.placeholder(shape: [shape.batch, architecture.product.inputChannels, shape.height, shape.width].map(NSNumber.init(value:)), dataType: .float32, name: "rgb")
         target = graph.placeholder(shape: [shape.batch, architecture.outputChannels, shape.height, shape.width].map(NSNumber.init(value:)), dataType: .float32, name: "target")
         rate = graph.placeholder(shape: [], dataType: .float32, name: "learning_rate")
         firstCorrection = graph.placeholder(shape: [], dataType: .float32, name: "bias_correction_1")
@@ -216,7 +222,7 @@ private final class NativeFusedStepGraph {
         let logits = graph.materialLogits(input: input, architecture: architecture, parameters: parameters,
             adapter: adapter, channelsLast: channelsLast)
         let prediction = graph.materialPrediction(logits: logits, architecture: architecture)
-        loss = graph.trainingObjective(logits: logits, prediction: prediction, target: target,
+        loss = graph.trainingObjective(input: input, logits: logits, prediction: prediction, target: target,
             architecture: architecture, scalarLoss: options.scalarLoss)
 
         let paramPlaceholders = parameters
@@ -295,6 +301,9 @@ public final class NativeTrainingSession {
             throw NativeTrainingError.invalid("Compact NAF currently uses its verified NCHW layout.")
         }
         guard initialUpdateCount >= 0 else { throw NativeTrainingError.invalid("Optimizer step count cannot be negative.") }
+        if (architecture.isGenerator || architecture.isMissingMaps) && adapter != nil {
+            throw NativeTrainingError.invalid("This product does not support adapters.")
+        }
         if architecture.isPhoto && adapter != nil { throw NativeTrainingError.invalid("Photo enhancer adapters are not supported in v1.") }
         if adapter != nil && weights == nil { throw NativeTrainingError.invalid("LoRA training requires the exact installed base weights.") }
         if adapter == nil && adapterWeights != nil { throw NativeTrainingError.invalid("Adapter weights require a LoRA configuration.") }
@@ -304,7 +313,7 @@ public final class NativeTrainingSession {
         // calibrate both unchanged Float32 graphs before the first real update.
         // Explicit diagnostic choices, Compact NAF and Pyramid keep their layout.
         self.channelsLast = channelsLast ?? (!architecture.isPyramid && !architecture.isCompact)
-        automaticallySelectLayout = channelsLast == nil && !architecture.isPyramid && !architecture.isCompact
+        automaticallySelectLayout = channelsLast == nil && architecture.isFullResolutionResidual
         deviceName = metal.name; updateCount = initialUpdateCount
         var allShapes = architecture.parameterShapes
         var trainedShapes = allShapes
@@ -754,12 +763,28 @@ public final class NativeTrainingSession {
             throw NativeTrainingError.unavailable("The Apple GPU could not initialize native training results: \(initialization.error?.localizedDescription ?? "command did not complete").")
         }
         let runStart = ProcessInfo.processInfo.systemUptime
-        withExtendedLifetime((feeds, results)) {
-            graph.run(with: queue, feeds: graphFeeds, targetOperations: nil, resultsDictionary: graphResults)
+        // A blocking graph.run can return after a command abort with partially
+        // zeroed outputs and no Swift error. Never consume those as gradients,
+        // predictions or updated weights. MPS can commit and continue while
+        // encoding, so check both the original and final command buffers.
+        guard let first = queue.makeCommandBuffer() else {
+            throw NativeTrainingError.unavailable("The Apple GPU could not schedule a training step.")
         }
-        // The reference API includes execution in this blocking call and
-        // does not expose the graph's underlying GPU command buffers.
-        measurements.encodingSeconds = ProcessInfo.processInfo.systemUptime - runStart
+        let command = MPSCommandBuffer(commandBuffer: first)
+        try withExtendedLifetime((feeds, results)) {
+            graph.encode(to: command, feeds: graphFeeds, targetOperations: nil, resultsDictionary: graphResults,
+                         executionDescriptor: nil)
+            let last = command.rootCommandBuffer
+            measurements.encodingSeconds = ProcessInfo.processInfo.systemUptime - runStart
+            let wait = ProcessInfo.processInfo.systemUptime
+            command.commit()
+            command.waitUntilCompleted()
+            measurements.waitSeconds += ProcessInfo.processInfo.systemUptime - wait
+            for buffer in [first, last] where buffer.status != .completed {
+                let detail = buffer.error?.localizedDescription ?? "command did not complete"
+                throw NativeTrainingError.unavailable("The GPU interrupted training. The incomplete result was discarded. \(detail)")
+            }
+        }
         measurements.totalSeconds = feedSeconds + ProcessInfo.processInfo.systemUptime - setupStart
         return (results, measurements)
     }
@@ -847,11 +872,14 @@ public final class NativeTrainingSession {
             throw NativeTrainingError.invalid("Compact NAF needs native dimensions of at least 32 pixels and multiples of 8. Choose a matching native crop; originals are unchanged.")
         }
         let pixels = batchSize * height * width
-        guard input.count == pixels * 3, target == nil || target!.count == pixels * architecture.outputChannels else {
+        guard input.count == pixels * architecture.product.inputChannels, target == nil || target!.count == pixels * architecture.outputChannels else {
             throw NativeTrainingError.invalid("Native NCHW input or target shape does not match its pixels.")
         }
-        guard Self.isUnitRangeAndFinite(input), target == nil || Self.isUnitRangeAndFinite(target!) else {
-            throw NativeTrainingError.invalid("Native input and target pixels must be finite values in [0,1].")
+        guard (architecture.isGenerator ? Self.isAllFinite(input) : Self.isUnitRangeAndFinite(input)),
+              target == nil || (architecture.isGenerator ? Self.isAllFinite(target!) : Self.isUnitRangeAndFinite(target!)) else {
+            throw NativeTrainingError.invalid(architecture.isGenerator
+                ? "Generator input and target tensors must contain finite float32 values."
+                : "Native input and target pixels must be finite values in [0,1].")
         }
         return pixels
     }

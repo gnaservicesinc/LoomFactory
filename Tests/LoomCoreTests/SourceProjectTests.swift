@@ -157,7 +157,7 @@ final class SourceProjectTests: XCTestCase {
         do {
             _ = try await project.exportPackage(name: "Texture Loom", version: "1.0.0")
             XCTFail("An untrained project exported a model package")
-        } catch { XCTAssertTrue(error.localizedDescription.contains("classifier")) }
+        } catch { XCTAssertTrue(error.localizedDescription.localizedCaseInsensitiveContains("classifier"), error.localizedDescription) }
     }
 
     func testCopyingTaggedImagesKeepsTagsAndAssignsDistinctViewerIdentities() async throws {

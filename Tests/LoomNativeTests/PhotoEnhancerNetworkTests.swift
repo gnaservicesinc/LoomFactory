@@ -6,7 +6,7 @@ import XCTest
 
 final class PhotoEnhancerNetworkTests: XCTestCase {
     func testProductAndConstructorContractsCannotCrossWireMaterialAndRGB() throws {
-        for product in NativeModelProduct.allCases {
+        for product in NativeModelProduct.allCases where product != .diffuseGenerator && product != .missingMapsReplacer {
             let identifier = product.isPhoto ? NativeArchitecture.photoCompactIdentifier : NativeArchitecture.compactIdentifier
             let architecture = try NativeArchitecture(mapKind: product.rawValue, width: 32, blocks: 1, identifier: identifier)
             XCTAssertEqual(architecture.outputChannels, product.channels)
@@ -15,6 +15,18 @@ final class PhotoEnhancerNetworkTests: XCTestCase {
             XCTAssertThrowsError(try NativeArchitecture(mapKind: product.rawValue, width: 32, blocks: 1,
                 identifier: product.isPhoto ? NativeArchitecture.compactIdentifier : NativeArchitecture.photoCompactIdentifier))
         }
+        let gen = try NativeArchitecture(mapKind: NativeModelProduct.diffuseGenerator.rawValue, width: 16, blocks: 1,
+            identifier: NativeArchitecture.diffuseFlowIdentifier)
+        XCTAssertEqual(gen.product.inputChannels, 4)
+        XCTAssertEqual(gen.outputChannels, 3)
+        XCTAssertThrowsError(try NativeArchitecture(mapKind: NativeModelProduct.diffuseGenerator.rawValue, width: 16, blocks: 1,
+            identifier: NativeArchitecture.missingMapsCompactIdentifier))
+        let missing = try NativeArchitecture(mapKind: NativeModelProduct.missingMapsReplacer.rawValue, width: 16, blocks: 1,
+            identifier: NativeArchitecture.missingMapsCompactIdentifier)
+        XCTAssertEqual(missing.product.inputChannels, 12)
+        XCTAssertEqual(missing.outputChannels, 8)
+        XCTAssertThrowsError(try NativeArchitecture(mapKind: NativeModelProduct.missingMapsReplacer.rawValue, width: 16, blocks: 1,
+            identifier: NativeArchitecture.diffuseFlowIdentifier))
     }
     func testCPUExportStartsAtIdentityAndKeepsUnboundedRGBResidualMeaning() throws {
         for product in [NativeModelProduct.photoRepair, .photoLighting] {

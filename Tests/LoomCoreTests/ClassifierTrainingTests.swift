@@ -1,7 +1,7 @@
 import CoreML
 import Foundation
 import ImageIO
-import LoomNative
+@testable import LoomNative
 import UniformTypeIdentifiers
 import XCTest
 @testable import LoomCore
@@ -9,7 +9,7 @@ import XCTest
 @MainActor
 final class ClassifierTrainingTests: XCTestCase {
     func testPlanUsesWholeMaterialsAndStratifiedRepeatableHoldout() throws {
-        func image(_ folder: String, _ name: String, _ category: String?, _ side: Int = 512,
+        func image(_ folder: String, _ name: String, _ category: String?, _ side: Int = 1024,
                    role: MapRole = .diffuse, ignored: Bool = false) -> SourceImage {
             let path = "/materials/\(folder)/\(name).png"
             return SourceImage(id: path, url: URL(fileURLWithPath: path), displayName: name, role: role,
@@ -66,51 +66,162 @@ final class ClassifierTrainingTests: XCTestCase {
         XCTAssertEqual(settings.network, .legacy)
     }
 
-    func testPrefetchPreservesSeededCropPixelsOrderAndShortLastBatch() throws {
+    func testV1MigrationClampsOversizedBatchSizeAndLearningRate() throws {
+        let legacyJSON = """
+        {
+          "network": "loom-factory-texture-cnn-v1",
+          "epochs": 10,
+          "batchSize": 128,
+          "learningRate": 0.05,
+          "weightDecay": 0.01,
+          "imageSize": 512,
+          "width": 16,
+          "views": 4,
+          "transform": true,
+          "balance": true,
+          "validationPercent": 20,
+          "patience": 5,
+          "seed": 42
+        }
+        """
+        let restored = try JSONDecoder().decode(ClassifierSettings.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(restored.network, .textureV1)
+        let migrated = restored.forTraining
+        XCTAssertEqual(migrated.network, .textureCNN)
+        XCTAssertEqual(migrated.imageSize, 1024)
+        XCTAssertEqual(migrated.views, 1)
+        XCTAssertEqual(migrated.batchSize, 16)
+        XCTAssertEqual(migrated.learningRate, 0.005)
+
+        var modest = restored
+        modest.batchSize = 8
+        modest.learningRate = 0.001
+        let modestMigrated = modest.forTraining
+        XCTAssertEqual(modestMigrated.batchSize, 8)
+        XCTAssertEqual(modestMigrated.learningRate, 0.001)
+    }
+
+    func testImportClassifierRejectsInvalidNativeRGBContracts() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let temp = FileManager.default.temporaryDirectory
+        let badSize = temp.appendingPathComponent("bad-size-\(UUID().uuidString).mlmodel")
+        let badOutput = temp.appendingPathComponent("bad-output-\(UUID().uuidString).mlmodel")
+        defer { try? FileManager.default.removeItem(at: badSize); try? FileManager.default.removeItem(at: badOutput) }
+
+        try writeSyntheticNativeRGBClassifier(size: 512, outputName: "category", to: badSize)
+        do {
+            _ = try await fixture.project.importClassifier(from: badSize)
+            XCTFail("native_rgb model with 512x512 input should be rejected")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("native_rgb"), error.localizedDescription)
+        }
+
+        try writeSyntheticNativeRGBClassifier(size: 1024, outputName: "wrong_label", to: badOutput)
+        do {
+            _ = try await fixture.project.importClassifier(from: badOutput)
+            XCTFail("native_rgb model without 'category' output should be rejected")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("native_rgb"), error.localizedDescription)
+        }
+    }
+
+    private func writeSyntheticNativeRGBClassifier(size: Int, outputName: String, to url: URL) throws {
+        func feature(_ name: String, _ field: Int, _ value: CoreMLWire) -> CoreMLWire {
+            var type = CoreMLWire(); type.message(field, value)
+            var out = CoreMLWire(); out.string(1, name); out.message(3, type)
+            return out
+        }
+        var array = CoreMLWire(); array.integers(1, [1, 3, size, size]); array.integer(2, 65568)
+        var rank = CoreMLWire(); rank.integer(1, 4)
+        var pool = CoreMLWire(); pool.integers(1, [2, 3]); pool.integer(2, 1)
+        var poolNode = CoreMLWire()
+        poolNode.string(1, "pool"); poolNode.string(2, "native_rgb"); poolNode.string(3, "pool")
+        poolNode.message(4, rank); poolNode.message(5, rank); poolNode.message(1280, pool)
+
+        var conv = CoreMLWire()
+        conv.integer(1, 2); conv.integer(2, 3); conv.integer(10, 1)
+        conv.integers(20, [1, 1]); conv.integers(30, [1, 1]); conv.integers(40, [1, 1])
+        var edge = CoreMLWire(); edge.integer(1, 0); edge.integer(2, 0)
+        var borders = CoreMLWire(); borders.message(10, edge); borders.message(10, edge)
+        var padding = CoreMLWire(); padding.message(1, borders)
+        conv.message(50, padding)
+        conv.integer(70, 1)
+        var weights = CoreMLWire(); weights.floats(1, [Float](repeating: 0, count: 6))
+        var bias = CoreMLWire(); bias.floats(1, [Float](repeating: 0, count: 2))
+        conv.message(90, weights); conv.message(91, bias)
+        var convNode = CoreMLWire()
+        convNode.string(1, "head"); convNode.string(2, "pool"); convNode.string(3, "head")
+        convNode.message(4, rank); convNode.message(5, rank); convNode.message(100, conv)
+
+        var predNode = CoreMLWire()
+        predNode.string(1, "predictions"); predNode.string(2, "head"); predNode.string(3, "predictions")
+        predNode.message(4, rank); predNode.message(5, rank); predNode.message(175, CoreMLWire())
+
+        var classes = CoreMLWire()
+        for label in ["Brick", "Water"] { classes.string(1, label) }
+        var network = CoreMLWire()
+        network.integer(5, 1); network.integer(6, 1)
+        network.message(1, poolNode); network.message(1, convNode); network.message(1, predNode)
+        network.message(100, classes); network.string(200, "predictions")
+
+        var dict = CoreMLWire(); dict.message(2, CoreMLWire())
+        var desc = CoreMLWire()
+        desc.message(1, feature("native_rgb", 5, array))
+        desc.message(10, feature(outputName, 3, CoreMLWire()))
+        desc.message(10, feature("probabilities", 6, dict))
+        desc.string(11, outputName); desc.string(12, "probabilities")
+
+        var model = CoreMLWire()
+        model.integer(1, 8); model.message(2, desc); model.message(403, network)
+        try model.data.write(to: url, options: .atomic)
+    }
+
+    func testNoMissingMaterialWhenSmallPercentIsRequested() throws {
+        var sources = [SourceImage]()
+        for i in 0..<174 {
+            let file = URL(fileURLWithPath: "/sample/\(i)/diffuse.png")
+            sources.append(SourceImage(id: String(i), url: file, displayName: "diffuse", role: .diffuse,
+                category: "Category \(i % 15)", verified: false, note: "", pairingKey: String(i),
+                width: i < 9 ? 2048 : 1024, height: i < 9 ? 4096 : 1024))
+        }
+        var settings = ClassifierSettings()
+        settings.validationPercent = 5
+        let plan = ClassifierDataPlan(images: sources, settings: settings)
+        XCTAssertEqual(plan.materialCount, 174)
+        XCTAssertEqual(plan.trainingCount, 165)
+        XCTAssertEqual(plan.validationCount, 9)
+        settings.validationPercent = 0
+        XCTAssertEqual(ClassifierDataPlan(images: sources, settings: settings).trainingCount, 174)
+        settings.imageSize = 2048
+        XCTAssertEqual(ClassifierDataPlan(images: sources, settings: settings).trainingCount, 9)
+        settings.seed = -1
+        XCTAssertNil(settings.validationIssue)
+        XCTAssertNotEqual(settings.resolvedForRun().seed, settings.resolvedForRun().seed)
+        XCTAssertEqual(settings.seed, -1)
+        settings.seed = -2
+        XCTAssertNotNil(settings.validationIssue)
+    }
+
+    func testFullResolutionViewsPermuteAllNativePixelsAndRejectSmallSources() throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
         let file = try fixture.add(folder: "Pattern", category: "Brick", red: true, pattern: true)
-        let sample = ClassifierSample(folder: file.deletingLastPathComponent(), file: file, imageID: "1",
-                                      category: "Brick", categoryID: "brick", width: 64, height: 64)
-        let examples = (0..<65).map { ClassifierExample(sample: sample, label: $0, view: $0 % 4) }
-        let views = ClassifierViews(size: 64)
-        var actual = FactoryRandom(seed: 42), reference = FactoryRandom(seed: 42)
-        let full = try classifierTensor(file, width: 64, height: 64)
-        let large = try classifierTensor(file, width: 128, height: 128)
-        var orientations = Set<Int>(), seen = 0
-        try views.forEachBatch(examples, batchSize: 3, transform: true, random: &actual,
-                               cancellation: NativeCancellation()) { batch, inputs in
-            XCTAssertEqual(batch.startIndex, seen)
-            XCTAssertEqual(inputs.count, batch.count * 3 * 64 * 64)
-            var expected = [Float]()
-            expected.reserveCapacity(inputs.count)
-            for example in batch {
-                let crop = example.view > 0
-                let side = crop ? 128 : 64
-                let x = crop ? Int.random(in: 0...64, using: &reference) : 0
-                let y = crop ? Int.random(in: 0...64, using: &reference) : 0
-                let orientation = Int.random(in: 0..<8, using: &reference)
-                orientations.insert(orientation)
-                (crop ? large : full).withUnsafeBufferPointer(ofType: Float.self) { pixels in
-                    for channel in 0..<3 {
-                        for row in 0..<64 {
-                            for column in 0..<64 {
-                                let u = orientation & 1 == 0 ? column : 63 - column
-                                let v = orientation & 2 == 0 ? row : 63 - row
-                                let sx = x + (orientation & 4 == 0 ? u : v)
-                                let sy = y + (orientation & 4 == 0 ? v : u)
-                                expected.append(pixels[(channel * side + sy) * side + sx])
-                            }
-                        }
-                    }
+        XCTAssertThrowsError(try ClassifierField(file: file, minimum: 2048))
+        let original = try ClassifierField(file: file, minimum: 1024)
+        let side = 1024, area = side * side
+        for orientation in 0..<8 {
+            let view = try ClassifierField(file: file, minimum: side, orientation: orientation)
+            XCTAssertEqual(view.rgb.count, 3 * area)
+            for y in [0, 1, 41, 1023] {
+                for x in [0, 8, 47, 1023] {
+                    let u = orientation & 1 == 0 ? x : side - 1 - x
+                    let v = orientation & 2 == 0 ? y : side - 1 - y
+                    let index = orientation & 4 == 0 ? v * side + u : u * side + v
+                    for c in 0..<3 { XCTAssertEqual(view.rgb[c * area + y * side + x], original.rgb[c * area + index]) }
                 }
             }
-            XCTAssertTrue(inputs == expected)
-            seen += batch.count
         }
-        XCTAssertEqual(orientations.count, 8)
-        XCTAssertEqual(seen, examples.count)
-        XCTAssertEqual(actual.state, reference.state)
     }
 
     func testTrainTextureCNNRestoreChoiceCategorizeAndPackage() async throws {
@@ -146,8 +257,15 @@ final class ClassifierTrainingTests: XCTestCase {
         XCTAssertEqual(latest?.id, second.id)
         try await reopened.selectClassifierVersion(runID: trained.id)
         let unknown = try fixture.add(folder: "Unknown", category: nil, red: true)
+        let small = fixture.root.appendingPathComponent("Small/color_diff.png")
+        try FileManager.default.createDirectory(at: small.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try ModelTestImage.writePNG(Array(repeating: 0.5, count: 3 * 64 * 64), channels: 3, width: 64, height: 64, to: small)
+        try ImageMetadataStore.write(.init(pairingKey: "Small", role: .diffuse), to: small)
         let summary = try await reopened.categorize(using: trained.directory.appendingPathComponent("model.mlmodel")) { _, _ in }
         XCTAssertEqual(summary.predictionCount, 1)
+        XCTAssertEqual(summary.unsupportedSizeFolders.map(\.lastPathComponent), ["Small"])
+        XCTAssertNil(try ImageMetadataStore.read(small)?.category)
+        try FileManager.default.removeItem(at: small)
         let category = try XCTUnwrap(ImageMetadataStore.read(unknown)?.category)
         XCTAssertTrue(["Brick", "Water"].contains(category))
         XCTAssertEqual(try Data(contentsOf: fixture.first), data)
@@ -169,7 +287,7 @@ final class ClassifierTrainingTests: XCTestCase {
             destination.appendingPathComponent("manifest.json"))) as? [String: Any])
         let classifier = try XCTUnwrap(manifest["classifier"] as? [String: Any])
         XCTAssertEqual(classifier["architecture"] as? String, trained.architecture)
-        XCTAssertEqual(classifier["inputType"] as? String, "image")
+        XCTAssertEqual(classifier["inputType"] as? String, "multiArray")
         XCTAssertEqual(classifier["inputWidth"] as? Int, settings.imageSize)
         let packaged = destination.appendingPathComponent(try XCTUnwrap(classifier["weightsPath"] as? String))
         XCTAssertEqual(try NativeWeights.read(from: packaged), weights)
@@ -186,18 +304,40 @@ final class ClassifierTrainingTests: XCTestCase {
         } catch { XCTAssertTrue(error.localizedDescription.contains("weights")) }
     }
 
+    func testConflictingDuplicateIsRejectedEvenWithoutValidation() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let other = fixture.root.appendingPathComponent("Water-0/color_diff.png")
+        let metadata = try XCTUnwrap(ImageMetadataStore.read(other))
+        try Data(contentsOf: fixture.first).write(to: other)
+        try ImageMetadataStore.write(metadata, to: other)
+        var settings = fixture.settings
+        settings.validationPercent = 0
+        do {
+            _ = try await fixture.project.trainClassifier(settings: settings) { _ in }
+            XCTFail("An identical source cannot teach two conflicting labels")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("conflicting categories"), error.localizedDescription) }
+    }
+
     func testStopAndRetagDuringTrainingLeaveNoPartialCandidate() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
         let project = fixture.project
         var settings = fixture.settings
         settings.epochs = 500
+        settings.seed = -1
         do {
             _ = try await project.trainClassifier(settings: settings) { event in
                 if event.update == 1 { Task { await project.cancelTraining() } }
             }
             XCTFail("Stop failed to interrupt the run")
         } catch is CancellationError {}
+        let root = project.projectFolder.appendingPathComponent("classifier-checkpoints")
+        let files = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+        let saved = try XCTUnwrap(files.first)
+        let state = try NativeWeights.read(from: saved.appendingPathComponent("last.safetensors"))
+        XCTAssertNotNil(state["stage0.weight"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: saved.appendingPathComponent("last.mlmodel").path))
         settings.epochs = 1
         let file = fixture.first
         do {
@@ -224,8 +364,9 @@ final class ClassifierTrainingTests: XCTestCase {
             value.epochs = 2
             value.batchSize = 4
             value.width = 8
-            value.imageSize = 64
-            value.views = 2
+            value.imageSize = 1024
+            value.validationPercent = 50
+            value.views = 1
             return value
         }
 
@@ -245,11 +386,11 @@ final class ClassifierTrainingTests: XCTestCase {
         func add(folder: String, category: String?, red: Bool, depth: Bool = false, pattern: Bool = false) throws -> URL {
             let file = root.appendingPathComponent(folder + (depth ? "/color_disp.png" : "/color_diff.png"))
             try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let context = try XCTUnwrap(CGContext(data: nil, width: 64, height: 64, bitsPerComponent: 8, bytesPerRow: 256,
+            let context = try XCTUnwrap(CGContext(data: nil, width: 1024, height: 1024, bitsPerComponent: 8, bytesPerRow: 4096,
                 space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
-            context.setFillColor(red: red ? 1 : 0, green: 0.1, blue: red ? 0 : 1, alpha: 1)
+            context.setFillColor(red: red ? 1 : 0, green: folder.hasSuffix("1") ? 0.2 : 0.1, blue: red ? 0 : 1, alpha: 1)
             if depth { context.setFillColor(red: 0.5, green: 0.5, blue: 0.5, alpha: 1) }
-            context.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+            context.fill(CGRect(x: 0, y: 0, width: 1024, height: 1024))
             if pattern {
                 for i in 0..<64 {
                     context.setFillColor(red: CGFloat(i) / 64, green: CGFloat(63 - i) / 64, blue: 0.5, alpha: 1)

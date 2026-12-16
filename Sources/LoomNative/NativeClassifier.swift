@@ -2,43 +2,40 @@ import Foundation
 import Metal
 import MetalPerformanceShadersGraph
 
-/// Stored identifiers also recognize old artifacts for checksum and package validation.
+/// Keep stored architecture IDs distinct. Only V2 is trained.
 public enum ClassifierNetwork: String, Codable, Sendable {
-    case textureCNN = "loom-factory-texture-cnn-v1"
+    case textureCNN = "loom-factory-texture-cnn-v2"
+    case textureV1 = "loom-factory-texture-cnn-v1"
     case legacy = "loom-factory-vision-mlp-v1"
 }
 
-/// Texture statistics at five receptive fields, with no position-dependent
-/// dense layer. Training and Core ML share the parameter order and image grid.
+/// A bounded local texture encoder with one response per input pixel at every
+/// layer. Centered RGB moments plus per-layer signed mean and mean-absolute
+/// contrast energy keep every pixel's contribution strictly bounded across
+/// native tile passes.
 public struct NativeClassifier: Sendable {
     public var identifier: String { ClassifierNetwork.textureCNN.rawValue }
-    public var inputCount: Int { size * size * 3 }
     public let size: Int
     public let width: Int
     public let labels: [String]
-    let channels: [Int]
+    public static let dilations = [1, 1, 2, 4, 8]
     let shapes: [String: [Int]]
-    static let epsilon = 0.00001
 
     public init(size: Int, width: Int, labels: [String]) throws {
-        guard [64, 128, 192, 256].contains(size), [8, 16, 32].contains(width),
+        guard [1024, 2048].contains(size), [8, 16, 32].contains(width),
               labels.count >= 2, Set(labels).count == labels.count, !labels.contains("") else {
-            throw NativeTrainingError.invalid("Choose a supported classifier size, width and at least two distinct categories.")
+            throw NativeTrainingError.invalid("Choose a 1K or 2K minimum, a supported width and at least two distinct categories.")
         }
         self.size = size
         self.width = width
         self.labels = labels
-        channels = [1, 2, 3, 4, 6].map { width * $0 }
         var shapes = [String: [Int]]()
-        var previous = 3
-        for (i, count) in channels.enumerated() {
-            shapes["stage\(i).weight"] = [count, previous, 3, 3]
-            shapes["stage\(i).bias"] = [count]
-            shapes["stage\(i).mean"] = [count]
-            shapes["stage\(i).variance"] = [count]
-            previous = count
+        for i in Self.dilations.indices {
+            shapes["stage\(i).weight"] = [width, i == 0 ? 3 : width, 3, 3]
+            shapes["stage\(i).bias"] = [width]
         }
-        shapes["head.weight"] = [labels.count, channels.reduce(0, +), 1, 1]
+        let featureCount = 6 + width * Self.dilations.count * 2
+        shapes["head.weight"] = [labels.count, featureCount, 1, 1]
         shapes["head.bias"] = [labels.count]
         self.shapes = shapes
     }
@@ -48,86 +45,86 @@ public struct NativeClassifier: Sendable {
         var result = [String: NativeTensor]()
         for key in shapes.keys.sorted() {
             let shape = shapes[key]!, count = shape.reduce(1, *)
-            let values = key.hasSuffix(".weight")
-                ? random.values(count: count, bound: sqrt(6 / Float(shape.dropFirst().reduce(1, *))))
-                : [Float](repeating: key.hasSuffix(".variance") ? 1 : 0, count: count)
+            let values: [Float]
+            if key == "head.weight" {
+                values = random.values(count: count, bound: 0.01)
+            } else if key.hasSuffix(".weight") {
+                var weights = random.values(count: count, bound: sqrt(6 / Float(shape.dropFirst().reduce(1, *))))
+                // Start three quarters of the first filters as local contrast
+                // detectors. Keep color filters too. All coefficients can learn.
+                if key == "stage0.weight" {
+                    for start in stride(from: 0, to: 27 * (3 * width / 4), by: 9) {
+                        let mean = weights[start..<(start + 9)].reduce(0, +) / 9
+                        for i in start..<(start + 9) { weights[i] = (weights[i] - mean) * 3 }
+                    }
+                }
+                values = weights
+            } else {
+                values = [Float](repeating: 0, count: count)
+            }
             result[key] = NativeTensor(shape: shape, values: values)
         }
         return result
     }
 }
 
-/// One graph per actual batch size. A short final batch never introduces
-/// padding examples into the batch statistics or the loss.
+private struct ClassifierGrid: Hashable {
+    let height: Int
+    let width: Int
+}
+
+/// A tile contributes a weighted sum to the whole image's logits. Replaying
+/// the graph with dL/dlogits keeps only one tile's activations resident.
 private final class ClassifierGraph {
     let graph = MPSGraph()
     let storage = NativeGraphStorage()
     var inputs = [String: MPSGraphTensor]()
-    var outputs = [String: MPSGraphTensor]()
+    var gradients = [String: MPSGraphTensor]()
+    let logits: MPSGraphTensor
 
-    init(model: NativeClassifier, batch: Int, training: Bool, options: NativeTrainingOptions) {
+    init(model: NativeClassifier, grid: ClassifierGrid) {
         let g = graph
+        var placeholders = [String: MPSGraphTensor]()
         func input(_ name: String, _ shape: [Int]) -> MPSGraphTensor {
             let tensor = g.placeholder(shape: shape.map(NSNumber.init(value:)), dataType: .float32, name: name)
-            inputs[name] = tensor
+            placeholders[name] = tensor
             return tensor
         }
-        var parameters = [String: MPSGraphTensor]()
-        for key in model.shapes.keys.sorted() {
-            parameters[key] = input(key, model.shapes[key]!)
-        }
-        let rgb = input("input", [batch, 3, model.size, model.size])
-        let momentum = training ? input("momentum", []) : nil
+        let names = model.shapes.keys.sorted()
+        for key in names { _ = input(key, model.shapes[key]!) }
+        let rgb = input("rgb", [1, 3, grid.height, grid.width])
+        let mask = input("mask", [1, grid.height, grid.width, 1])
         var value = g.transpose(g.subtraction(g.scaled(rgb, 2), g.scalar(1), name: nil),
                                 permutation: [0, 2, 3, 1], name: nil)
         var features = [MPSGraphTensor]()
-        for i in model.channels.indices {
+        features.append(g.reductionSum(with: g.multiplication(value, mask, name: nil), axes: [1, 2], name: nil))
+        features.append(g.reductionSum(with: g.multiplication(g.square(with: value, name: nil), mask, name: nil),
+                                       axes: [1, 2], name: nil))
+        for (i, d) in NativeClassifier.dilations.enumerated() {
             let key = "stage\(i)"
-            let convolution = g.convolution(value, weight: parameters[key + ".weight"]!,
-                                              kernel: 3, stride: 2, channelsLast: true)
-            let axes: [NSNumber] = [0, 1, 2]
-            let mean = training ? g.mean(of: convolution, axes: axes, name: nil) : parameters[key + ".mean"]!
-            let centered = g.subtraction(convolution, mean, name: nil)
-            let variance = training ? g.mean(of: g.square(with: centered, name: nil), axes: axes, name: nil)
-                                    : parameters[key + ".variance"]!
-            if let momentum {
-                for (suffix, statistic) in [(".mean", mean), (".variance", variance)] {
-                    let old = parameters[key + suffix]!
-                    let delta = g.subtraction(g.reshape(statistic, shape: [-1], name: nil), old, name: nil)
-                    outputs[key + suffix] = g.addition(old, g.multiplication(momentum, delta, name: nil), name: nil)
-                }
-            }
-            let scale = g.squareRoot(with: g.addition(variance, g.scalar(NativeClassifier.epsilon), name: nil), name: nil)
-            let normalized = g.division(centered, scale, name: nil)
-            value = g.leakyReLU(with: g.addition(normalized, parameters[key + ".bias"]!, name: nil), alpha: 0.1, name: nil)
-            features.append(g.mean(of: value, axes: [1, 2], name: nil))
+            let descriptor = MPSGraphConvolution2DOpDescriptor(strideInX: 1, strideInY: 1,
+                dilationRateInX: d, dilationRateInY: d, groups: 1,
+                paddingLeft: d, paddingRight: d, paddingTop: d, paddingBottom: d,
+                paddingStyle: .explicit, dataLayout: .NHWC, weightsLayout: .HWIO)!
+            let kernel = g.transpose(placeholders[key + ".weight"]!, permutation: [2, 3, 1, 0], name: nil)
+            let conv = g.convolution2D(value, weights: kernel, descriptor: descriptor, name: nil)
+            value = g.tanh(with: g.addition(conv, placeholders[key + ".bias"]!, name: nil), name: nil)
+            features.append(g.reductionSum(with: g.multiplication(value, mask, name: nil), axes: [1, 2], name: nil))
+            features.append(g.reductionSum(with: g.multiplication(g.absolute(with: value, name: nil), mask, name: nil),
+                                           axes: [1, 2], name: nil))
         }
         let pooled = g.concatTensors(features, dimension: 3, name: nil)
-        let scores = g.convolution(pooled, weight: parameters["head.weight"]!, kernel: 1, channelsLast: true)
-        let logits = g.reshape(g.addition(scores, parameters["head.bias"]!, name: nil),
-                               shape: [NSNumber(value: batch), -1], name: nil)
-        outputs["probabilities"] = g.softMax(with: logits, axis: 1, name: nil)
-        guard training else { return }
-
-        let targets = input("targets", [batch, model.labels.count])
-        let loss = g.softMaxCrossEntropy(logits, labels: targets, axis: 1, reuctionType: .mean, name: nil)
-        outputs["loss"] = loss
-        let names = parameters.keys.filter { $0.hasSuffix(".weight") || $0.hasSuffix(".bias") }.sorted()
-        let gradients = g.gradients(of: loss, with: names.map { parameters[$0]! }, name: nil)
-        func moments(_ prefix: String) -> [String: MPSGraphTensor] {
-            Dictionary(uniqueKeysWithValues: names.map { ($0, input(prefix + $0, model.shapes[$0]!)) })
-        }
-        let step = g.buildOptimizerSubgraph(sortedNames: names, parameters: parameters,
-            gradients: parameters.compactMapValues { gradients[$0] },
-            first: moments("first."), second: moments("second."), ema: [:],
-            rate: input("rate", []), firstCorrection: input("correction1", []), secondCorrection: input("correction2", []),
-            clipThreshold: g.scalar(options.gradientClipNorm), emaDecayRate: nil, options: options)
-        outputs["invalid"] = step.valid
+        let scores = g.convolution(pooled, weight: placeholders["head.weight"]!, kernel: 1, channelsLast: true)
+        let bias = g.multiplication(placeholders["head.bias"]!, input("fraction", []), name: nil)
+        logits = g.reshape(g.addition(scores, bias, name: nil), shape: [NSNumber(value: model.labels.count)], name: nil)
+        let derivative = input("derivative", [model.labels.count])
+        let product = g.reductionSum(with: g.multiplication(logits, derivative, name: nil), axes: nil, name: nil)
+        let backward = g.gradients(of: product, with: names.map { placeholders[$0]! }, name: nil)
         for name in names {
-            outputs[name] = step.updated[name]
-            outputs["first." + name] = step.updatedFirst[name]
-            outputs["second." + name] = step.updatedSecond[name]
+            let previous = input("sum." + name, model.shapes[name]!)
+            gradients[name] = g.addition(previous, backward[placeholders[name]!]!, name: nil)
         }
+        inputs = placeholders
     }
 }
 
@@ -135,8 +132,14 @@ public final class NativeClassifierSession {
     private let queue: MTLCommandQueue
     private let model: NativeClassifier
     private let options: NativeTrainingOptions
+    private let optimizer: NativeOptimizerGraph
+    private let optimizerStorage = NativeGraphStorage()
     private var state = [String: NativeTensorStorage]()
-    private var graphs = [Int: ClassifierGraph]()
+    private var sums = [String: NativeTensorStorage]()
+    private var zeros = [String: NativeTensorStorage]()
+    private var graphs = [ClassifierGrid: ClassifierGraph]()
+    private var pending = 0
+    private var batchSize = 0
     public private(set) var updates = 0
 
     public init(model: NativeClassifier, seed: UInt64, weightDecay: Double) throws {
@@ -145,17 +148,18 @@ public final class NativeClassifierSession {
         }
         self.queue = queue
         self.model = model
-        options = try NativeTrainingOptions(weightDecay: weightDecay, gradientClipNorm: 5,
+        options = try NativeTrainingOptions(weightDecay: weightDecay, gradientClipNorm: 0, gradientClipPolicy: "off",
                                             excludeNormAndBiasFromWeightDecay: true)
+        optimizer = NativeOptimizerGraph(shapes: model.shapes, options: options)
         for (name, tensor) in model.initialWeights(seed: seed) {
             let shape = tensor.shape.map(NSNumber.init(value:))
             state[name] = try storage(tensor.values, shape)
-            if name.hasSuffix(".weight") || name.hasSuffix(".bias") {
-                let zeros = [Float](repeating: 0, count: tensor.values.count)
-                state["first." + name] = try storage(zeros, shape)
-                state["second." + name] = try storage(zeros, shape)
-            }
+            let zero = try storage([Float](repeating: 0, count: tensor.values.count), shape)
+            zeros[name] = zero
+            state["first." + name] = zero
+            state["second." + name] = zero
         }
+        sums = zeros
     }
 
     private func storage(_ values: [Float], _ shape: [NSNumber], reusing existing: MTLBuffer? = nil) throws -> NativeTensorStorage {
@@ -180,56 +184,131 @@ public final class NativeClassifierSession {
         }
     }
 
-    /// Pass one-hot targets and a learning rate for an update.
-    /// Omitting both evaluates with frozen statistics and does no optimization.
-    public func run(inputs: [Float], targets: [Float]? = nil, learningRate: Double? = nil) throws
+    /// The training unit is one complete native RGB field. Tiles are an
+    /// execution detail. Every original pixel owns one term in the readout.
+    public func run(rgb: [Float], width: Int, height: Int, label: Int? = nil, batchCount: Int = 1,
+                    cancellation: NativeCancellation = NativeCancellation()) throws
         -> (probabilities: [Float], loss: Double?) {
-        let stride = model.inputCount
-        let batch = inputs.count / stride
-        guard (1...128).contains(batch), batch * stride == inputs.count,
-              (targets == nil) == (learningRate == nil),
-              targets.map({ $0.count == batch * model.labels.count }) ?? true,
-              learningRate.map({ $0 > 0 && $0 <= 1 }) ?? true else {
-            throw NativeTrainingError.invalid("Invalid classifier batch or learning rate.")
+        try cancellation.check()
+        guard (model.size...8192).contains(width), (model.size...8192).contains(height),
+              rgb.count == 3 * width * height, label.map(model.labels.indices.contains) ?? true else {
+            throw NativeTrainingError.invalid("Classifier V2 needs a complete native RGB grid at least \(model.size) pixels on each side.")
         }
-        return try autoreleasepool {
-            let key = targets == nil ? -batch : batch
-            let net = graphs[key] ?? ClassifierGraph(model: model, batch: batch, training: targets != nil, options: options)
-            graphs[key] = net
-            var input = ["input": inputs]
-            if let targets, let learningRate {
-                input["targets"] = targets
-                input["rate"] = [Float(learningRate)]
-                input["correction1"] = [Float(1 - pow(options.beta1, Double(updates + 1)))]
-                input["correction2"] = [Float(1 - pow(options.beta2, Double(updates + 1)))]
-                input["momentum"] = [max(0.1, 1 / Float(updates + 1))]
-            }
-            var feeds = [MPSGraphTensor: NativeTensorStorage]()
-            for (name, tensor) in net.inputs {
-                if let data = state[name] {
-                    feeds[tensor] = data
-                } else {
-                    // Each fixed batch shape owns its input buffers. The previous
-                    // synchronous graph call has completed before we refill them.
-                    let feed = try storage(input[name]!, tensor.shape!, reusing: net.storage.feeds[tensor])
-                    net.storage.feeds[tensor] = feed.backingBuffer
-                    feeds[tensor] = feed
+        // Bound individual backward passes on a shared display GPU.
+        let side = model.width == 8 ? 1024 : 512
+        let halo = NativeClassifier.dilations.reduce(0, +)
+        let grid = ClassifierGrid(height: min(height, side + 2 * halo), width: min(width, side + 2 * halo))
+        let net: ClassifierGraph
+        if let cached = graphs[grid] { net = cached } else {
+            if graphs.count >= 2 { graphs.removeAll() }
+            net = ClassifierGraph(model: model, grid: grid)
+            graphs[grid] = net
+        }
+        var logits = [Double](repeating: 0, count: model.labels.count)
+        func pass(_ derivative: [Float]?) throws {
+            for y in stride(from: 0, to: height, by: side) {
+                for x in stride(from: 0, to: width, by: side) {
+                    try autoreleasepool {
+                        try cancellation.check()
+                        let top = max(0, min(y - halo, height - grid.height))
+                        let left = max(0, min(x - halo, width - grid.width))
+                        let area = grid.height * grid.width
+                        var pixels = [Float]()
+                        if width == grid.width && height == grid.height { pixels = rgb }
+                        else {
+                            pixels.reserveCapacity(3 * area)
+                            for channel in 0..<3 {
+                                for row in top..<(top + grid.height) {
+                                    let start = (channel * height + row) * width + left
+                                    pixels.append(contentsOf: rgb[start..<(start + grid.width)])
+                                }
+                            }
+                        }
+                        let rows = min(side, height - y), columns = min(side, width - x)
+                        let scale = 1 / Float(height * width)
+                        var mask = [Float](repeating: 0, count: area)
+                        for row in y..<(y + rows) {
+                            let start = (row - top) * grid.width + x - left
+                            for index in start..<(start + columns) { mask[index] = scale }
+                        }
+                        var feeds = [MPSGraphTensor: NativeTensorStorage]()
+                        func bind(_ name: String, _ values: [Float]) throws {
+                            let tensor = net.inputs[name]!
+                            let data = try storage(values, tensor.shape!, reusing: net.storage.feeds[tensor])
+                            net.storage.feeds[tensor] = data.backingBuffer
+                            feeds[tensor] = data
+                        }
+                        for key in model.shapes.keys { feeds[net.inputs[key]!] = state[key] }
+                        try bind("rgb", pixels)
+                        try bind("mask", mask)
+                        try bind("fraction", [Float(rows * columns) * scale])
+                        if let derivative {
+                            try bind("derivative", derivative)
+                            for key in model.shapes.keys { feeds[net.inputs["sum." + key]!] = sums[key] }
+                        }
+                        let targets = derivative == nil ? [net.logits] : Array(net.gradients.values)
+                        let (out, _) = try NativeTrainingSession.executeGraph(net.graph, storage: net.storage,
+                            feeds: feeds, targets: targets, queue: queue)
+                        try cancellation.check()
+                        if let scores = out[net.logits] {
+                            for (i, score) in floats(scores).enumerated() { logits[i] += Double(score) }
+                        } else {
+                            for (key, tensor) in net.gradients { sums[key] = out[tensor] }
+                        }
+                    }
                 }
             }
-            let (results, _) = try NativeTrainingSession.executeGraph(net.graph, storage: net.storage, feeds: feeds,
-                targets: Array(net.outputs.values), queue: queue)
-            func result(_ name: String) -> [Float] { floats(results[net.outputs[name]!]!) }
-            let probabilities = result("probabilities")
-            let loss = targets == nil ? nil : Double(result("loss")[0])
-            guard probabilities.allSatisfy(\.isFinite), loss?.isFinite != false,
-                  targets == nil || result("invalid")[0] == 0 else {
-                throw NativeTrainingError.nonFinite("The classifier produced non-finite values. Try a lower learning rate.")
-            }
-            if targets != nil {
-                for (name, tensor) in net.outputs where state[name] != nil { state[name] = results[tensor] }
-                updates += 1
-            }
-            return (probabilities, loss)
         }
+        try pass(nil)
+        guard logits.allSatisfy(\.isFinite) else { throw NativeTrainingError.nonFinite("Classifier scores are not finite.") }
+        let maximum = logits.max()!
+        let exponents = logits.map { exp($0 - maximum) }
+        let denominator = exponents.reduce(0, +)
+        let probabilities = exponents.map { Float($0 / denominator) }
+        guard let label else { return (probabilities, nil) }
+        guard (1...128).contains(batchCount), pending == 0 || (batchCount == batchSize && pending < batchSize) else {
+            throw NativeTrainingError.invalid("Classifier batch size changed before the update.")
+        }
+        batchSize = batchCount
+        var derivative = probabilities
+        derivative[label] -= 1
+        do { try pass(derivative.map { $0 / Float(batchCount) }) }
+        catch { sums = zeros; pending = 0; throw error }
+        pending += 1
+        return (probabilities, log(denominator) + maximum - logits[label])
+    }
+
+    /// One AdamW update per logical batch, including a short final batch.
+    public func apply(learningRate: Double, cancellation: NativeCancellation = NativeCancellation()) throws {
+        try cancellation.check()
+        guard pending > 0, pending == batchSize, learningRate > 0, learningRate <= 1 else {
+            throw NativeTrainingError.invalid("A classifier update requires a batch and a positive learning rate.")
+        }
+        let opt = optimizer
+        var feeds = [MPSGraphTensor: NativeTensorStorage]()
+        for key in model.shapes.keys {
+            feeds[opt.parameters[key]!] = state[key]
+            feeds[opt.first[key]!] = state["first." + key]
+            feeds[opt.second[key]!] = state["second." + key]
+            feeds[opt.gradients[key]!] = sums[key]
+        }
+        feeds[opt.rate] = try storage([Float(learningRate)], [])
+        feeds[opt.firstCorrection] = try storage([Float(1 - pow(options.beta1, Double(updates + 1)))], [])
+        feeds[opt.secondCorrection] = try storage([Float(1 - pow(options.beta2, Double(updates + 1)))], [])
+        feeds[opt.clipThreshold] = try storage([0], [])
+        let (out, _) = try NativeTrainingSession.executeGraph(opt.graph, storage: optimizerStorage, feeds: feeds,
+            targets: opt.targets, queue: queue)
+        guard floats(out[opt.valid]!)[0] == 0, floats(out[opt.norm]!)[0].isFinite else {
+            throw NativeTrainingError.nonFinite("The classifier produced a non-finite update. Try a lower learning rate.")
+        }
+        try cancellation.check()
+        for key in model.shapes.keys {
+            state[key] = out[opt.updated[key]!]
+            state["first." + key] = out[opt.updatedFirst[key]!]
+            state["second." + key] = out[opt.updatedSecond[key]!]
+        }
+        pending = 0
+        sums = zeros
+        updates += 1
     }
 }

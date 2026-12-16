@@ -31,21 +31,22 @@ private struct ClassifierTrainingPanel: View {
 
     var body: some View {
         let plan = model.classifierPlan
-        FactoryPanel("Train Texture CNN", subtitle: "Use the tagged diffuse images in this folder. Each run saves a new model.") {
-            HStack(spacing: 28) {
+        FactoryPanel("Loom Classifier V2", subtitle: "Learn surface detail from native diffuse maps in this source folder.") {
+            HStack(spacing: 18) {
                 metric("Categories", plan.categories.count)
-                metric("Training materials", plan.trainingCount)
-                metric("Validation materials", plan.validationCount)
-                metric("Views per epoch", plan.examplesPerEpoch)
+                metric("Materials", plan.materialCount)
+                metric("Training", plan.trainingCount)
+                metric("Validation", plan.validationCount)
+                metric("Views / epoch", plan.examplesPerEpoch)
             }
             Divider()
-            Text("Train five convolution stages from scratch. Each epoch samples fresh crops.")
+            Text("All five convolution layers keep the original pixel grid across 3–31 px texture scales, pooling centered RGB first and second moments plus each layer’s mean and mean-absolute contrast energy. Every pixel contributes, including the edges of rectangular maps.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 12) {
                 GridRow {
-                    Text("RGB input")
-                    Picker("RGB input", selection: $settings.imageSize) {
-                        ForEach([64, 128, 192, 256], id: \.self) { Text("\($0) × \($0)") }
+                    Text("Minimum side")
+                    Picker("Minimum side", selection: $settings.imageSize) {
+                        ForEach([1024, 2048], id: \.self) { Text("\($0) px").tag($0) }
                     }.labelsHidden()
                     Text("Model width")
                     Picker("Model width", selection: $settings.width) {
@@ -76,8 +77,20 @@ private struct ClassifierTrainingPanel: View {
                     .help("Repeat materials from smaller categories up to eight times to even out the training set.")
                 Toggle("Random flips and rotations", isOn: $settings.transform)
             }.disabled(model.busy)
-            Text("AdamW with cosine decay. Each material contributes one full view plus any extra crops. Validation uses whole materials held out before cropping.")
+            Text("AdamW with cosine decay and no gradient clipping. Use seed −1 for a fresh random seed each run. Each view covers the whole material.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if settings.views > 1 && !settings.transform {
+                Text("With transforms off, extra views repeat the same pixels. Use one view for a single pass.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if settings.validationPercent > 0 {
+                HStack {
+                    Text("Reserve about \(settings.validationPercent)% for validation. Identical files stay together in training.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Train on all \(plan.materialCount)") { settings.validationPercent = 0 }.disabled(model.busy)
+                }
+            }
             if let issue = settings.validationIssue {
                 warning(issue)
             } else if plan.categories.count < 2 {
@@ -86,9 +99,17 @@ private struct ClassifierTrainingPanel: View {
                 warning("No held-out materials. The last epoch will be saved without a validation score.")
             } else {
                 Text(settings.patience == 0
-                    ? "Save the most accurate epoch after all epochs finish."
-                    : "Save the most accurate epoch. Stop after \(settings.patience) epochs without improvement. Set patience to 0 to run all epochs.")
+                    ? "Save both the best and final epochs."
+                    : "Save the best and final epochs. Stop after \(settings.patience) epochs without improvement. Set patience to 0 to run all epochs.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            if let folder = model.sourceFolder?.appendingPathComponent(".loom-factory/classifier-checkpoints") {
+                HStack {
+                    Text("The last completed update is saved even if you stop.").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Show Checkpoints") { model.reveal(folder) }
+                        .disabled(!FileManager.default.fileExists(atPath: folder.path))
+                }
             }
             FactoryActionButton(title: "Train Classifier", symbol: "play.fill", prominent: true) { model.trainClassifier() }
                 .disabled(model.busy || settings.validationIssue != nil || plan.categories.count < 2)
@@ -125,19 +146,19 @@ private struct ClassifierDatasetPanel: View {
     var body: some View {
         let plan = model.classifierPlan
         let missing = (model.snapshot?.datasets ?? []).filter { dataset in !plan.categories.contains { $0.id == dataset.id } }
-        FactoryPanel("Classifier dataset", subtitle: "One tagged diffuse image per material folder. Training prefers 1K and can use another resolution.") {
+        FactoryPanel("Classifier dataset", subtitle: "One original per folder. Choose the smallest tagged diffuse that meets the minimum on both sides.") {
             HStack {
                 Button("Export Dataset…", systemImage: "square.and.arrow.up") { model.exportClassifierData() }
                     .disabled(model.busy || plan.exportCount == 0)
                     .accessibilityIdentifier("classifier.exportDataset")
-                Text(plan.exportCount == 0 ? "No tagged 1K images to link." : "\(plan.exportCount) native 1K links by category.").font(.caption).foregroundStyle(.secondary)
+                Text(plan.exportCount == 0 ? "No eligible images." : "\(plan.exportCount) native links by category.").font(.caption).foregroundStyle(.secondary)
             }
             if !missing.isEmpty {
                 Text("Missing training data for \(missing.map(\.name).joined(separator: ", ")). A package needs every category.")
                     .font(.callout).foregroundStyle(.orange)
             }
             if !plan.skippedFolders.isEmpty {
-                DisclosureGroup("\(plan.skippedFolders.count) folders without a consistently tagged diffuse image") {
+                DisclosureGroup("\(plan.skippedFolders.count) folders with missing, conflicting or undersized data") {
                     ForEach(plan.skippedFolders, id: \.self) { folder in
                         Button(folder.lastPathComponent) { model.reveal(folder) }.buttonStyle(.link).help(folder.path)
                     }
@@ -215,7 +236,13 @@ struct ClassifierModelPanel: View {
     private func title(_ artifact: ModelArtifact) -> String {
         let date = artifact.createdAt.formatted(.dateTime.month(.abbreviated).day().hour().minute())
         let score = artifact.classifierReport?.validationAccuracy.map { " · \($0.formatted(.percent.precision(.fractionLength(1))))" } ?? ""
-        let name = artifact.classifierReport.map { $0.settings.network == .textureCNN ? "Texture CNN" : "Legacy" } ?? "Imported"
+        let name = artifact.classifierReport.map { report in
+            switch report.settings.network {
+            case .textureCNN: "V2 · " + (report.savedEpoch == report.completedEpochs ? "Final" : "Best")
+            case .textureV1: "Texture CNN V1"
+            case .legacy: "Legacy"
+            }
+        } ?? "Imported"
         return "\(name)\(score) · \(artifact.id.prefix(6)) · \(date)"
     }
 
@@ -223,10 +250,14 @@ struct ClassifierModelPanel: View {
         let total = report.categories.reduce(0) { $0 + $1.validation }
         let correct = report.correctByCategory.values.reduce(0, +)
         let size = report.settings.imageSize
-        let details = report.settings.network == .textureCNN ? "\(size) × \(size) · \(report.settings.width) channels" : "Legacy model"
+        let details = report.settings.network == .textureCNN ? "\(size) px min · \(report.settings.width) channels" : "Legacy model"
         VStack(alignment: .leading, spacing: 8) {
             Text("\(details) · epoch \(report.savedEpoch) of \(report.completedEpochs)")
                 .foregroundStyle(.secondary)
+            if report.settings.network == .textureCNN {
+                let seedLabel = report.requestedSeed == -1 ? "\(report.settings.seed) (from −1)" : String(report.settings.seed)
+                LabeledContent("Run seed", value: seedLabel).textSelection(.enabled)
+            }
             LabeledContent("Training accuracy", value: report.trainingAccuracy.formatted(.percent.precision(.fractionLength(1))))
             if let score = report.validationAccuracy {
                 LabeledContent("Validation accuracy", value: "\(score.formatted(.percent.precision(.fractionLength(1)))) (\(correct)/\(total))")
