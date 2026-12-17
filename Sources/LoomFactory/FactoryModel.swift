@@ -1782,6 +1782,19 @@ final class FactoryModel {
         }
     }
 
+    func applyRecommendedGeneratorSettings() {
+        guard !busy else { return }
+        let configured = effectiveGeneratorSettings
+        let plan = generatorPlan(for: generatorCategory)
+        let currentVisits = plan.visitsPerEpoch > 0 ? plan.visitsPerEpoch : plan.trainingCount
+        generatorSettings = DiffuseGeneratorSettings.recommendedFlowPreset(
+            architectureMode: configured.architectureMode,
+            targetMode: configured.targetMode,
+            visitsPerEpoch: currentVisits,
+            base: generatorSettings
+        )
+    }
+
     func trainGenerator() {
         let dataset = generatorCategory, options = effectiveGeneratorSettings, value = settings, handler = progressHandler()
         let start = generatorStart ?? .fresh

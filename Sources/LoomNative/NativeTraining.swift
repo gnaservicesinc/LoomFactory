@@ -77,6 +77,10 @@ extension MPSGraph {
                            architecture: NativeArchitecture, scalarLoss: NativeScalarLoss,
                            tile: NativeTileLoss? = nil) -> MPSGraphTensor {
         if architecture.isFlowV2 {
+            if architecture.isFlowV23, let spec = architecture.flowSpec {
+                return flowEDMVelocityMSELoss(input: input, prediction: prediction, target: target,
+                                              spatialChannels: spec.spatialInputChannels, sigmaData: spec.edmSigmaData)
+            }
             return flowVelocityMSELoss(prediction: prediction, target: target)
         }
         if architecture.isGenerator {

@@ -243,3 +243,45 @@ constructors immutable:
   training batches draw $u$ via logit-normal quantiles passed through a moderate
   resolution shift ($\alpha = 2.0$ at `1024×1024` single-step, $\alpha = 1.5$ at
   `256` base / `1024` refiner) and sample smoothly across $(0, 1)$.
+
+### Flow U-Net v2.3 (EDM velocity preconditioning & toroidal `AxialContext`)
+
+Fresh Flow training defaults to six immutable `v2.3` constructors
+(`loom-factory-diffuse-flow-unet-v2.3`,
+`loom-factory-diffuse-cascade-base-v2.3`,
+`loom-factory-diffuse-cascade-refiner-v2.3`,
+`loom-factory-pbr-flow-unet-v2.3`, `loom-factory-pbr-cascade-base-v2.3`,
+and `loom-factory-pbr-cascade-refiner-v2.3`) while keeping saved `v2`, `v2.1`,
+and `v2.2` constructors immutable:
+
+- **Toroidal `AxialContext` (`toroidal-row-col-global-v1`)**: Deep bottleneck
+  and coarse spatial scales (`axialContextMinLevel = 3` for 7-stage
+  single-step, `2` for 5-stage cascade base and refiner) apply GroupNorm(8),
+  row-wise circular 3×1 convolution, column-wise circular 1×3 convolution, and
+  global 1×1 pooled context summed and activated with SiLU through a
+  zero-initialized 1×1 `.axial.out` residual projection. This spreads global
+  masonry course/joint consensus across the entire toroidal tile without losing
+  translation equivariance or step-0 identity initialization.
+- **EDM velocity preconditioning (`edm-velocity-v1` /
+  `edm-velocity-cond-residual-v1`)**: Inside both MPSGraph and Core ML Spec v7,
+  noisy data is rescaled by $1 / \sqrt{(1 - t)^2 + t^2 \sigma^2}$ with
+  $\sigma = 0.5$ (`edm_sigma_data: 0.5`) so network inputs maintain $O(1)$
+  variance across $t \in [0, 1]$, and velocity is formed via analytic skip
+  $c_{\text{skip}}(t) = (t\sigma^2 - (1-t)) / \bigl((1-t)^2 + t^2\sigma^2\bigr)$
+  plus $c_{\text{out}}(t) = \sigma / \sqrt{(1-t)^2 + t^2\sigma^2}$.
+- **EDM SNR velocity objective (`flowEDMVelocityMSELoss`,
+  `edm-velocity-snr-v1`)**: Multiplies per-sample velocity MSE by
+  $\bigl((1 - t)^2 + t^2\sigma^2\bigr) / \sigma^2$, algebraically equal to
+  unit-variance $\|F(x_{\text{in}}, t) - y_{\text{target}}\|^2$ at all $t \in
+  [0, 1]$.
+- **Cascaded refiner residual & Stage 1 conditioning alignment**: `v2.3`
+  cascade refiners restore `usesConditioningResidual: true` (adding Stage 1
+  conditioning `c` analytically to velocity so step-0 starts near `cond`), augment
+  training conditioning with random circular 3×3 binomial blur
+  (`circularBlur3x3`), and clamp Stage 1 inference outputs to `[-1, 1]` before
+  4× circular bilinear upsampling.
+- **Tail-balanced shifted schedule (`rectified-flow-heun-v2.3`)**: Allocates
+  10% linearly to low-SNR layout inception `[0.001, 0.15]`, 80% to
+  resolution-shifted logit-normal quantiles (`alpha = 2.0` single-step `1024`,
+  `1.5` base `256`, `1.25` refiner `1024`), and 10% linearly to fine-detail
+  sharpening `[0.85, 0.999]`.

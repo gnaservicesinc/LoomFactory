@@ -523,8 +523,8 @@ final class DiffuseGeneratorTests: XCTestCase {
         XCTAssertEqual(run.resolvedArchitectureMode, .singleStep)
         XCTAssertEqual(run.resolvedTargetMode, .diffuseOnly)
         XCTAssertEqual(run.product, NativeModelProduct.diffuseFlowV2.rawValue)
-        XCTAssertEqual(run.architecture, NativeArchitecture.diffuseFlowUNetV22Identifier)
-        XCTAssertEqual(run.sampler, DiffuseFlowV2.v22Identifier)
+        XCTAssertEqual(run.architecture, NativeArchitecture.diffuseFlowUNetV23Identifier)
+        XCTAssertEqual(run.sampler, DiffuseFlowV2.v23Identifier)
         XCTAssertEqual(run.updates, 1)
 
         let withEXR = try await project.generateMaterial(
@@ -606,8 +606,8 @@ final class DiffuseGeneratorTests: XCTestCase {
         let run = try await project.trainDiffuseGenerator(datasetID: datasetID, settings: settings) { _ in }
         XCTAssertEqual(run.resolvedTargetMode, .jointPBR)
         XCTAssertEqual(run.product, NativeModelProduct.pbrFlowV2.rawValue)
-        XCTAssertEqual(run.architecture, NativeArchitecture.pbrFlowUNetV22Identifier)
-        XCTAssertEqual(run.sampler, DiffuseFlowV2.v22Identifier)
+        XCTAssertEqual(run.architecture, NativeArchitecture.pbrFlowUNetV23Identifier)
+        XCTAssertEqual(run.sampler, DiffuseFlowV2.v23Identifier)
 
         let result = try await project.generateMaterial(
             runID: run.id, source: .model, seed: 55, size: 1024, steps: 2, exportLinearEXR: true
@@ -704,9 +704,9 @@ final class DiffuseGeneratorTests: XCTestCase {
         ) { _ in }
         XCTAssertEqual(resumed.resolvedArchitectureMode, .cascaded)
         XCTAssertEqual(resumed.product, NativeModelProduct.diffuseCascadeRefinerV2.rawValue)
-        XCTAssertEqual(resumed.architecture, NativeArchitecture.diffuseCascadeRefinerV22Identifier)
-        XCTAssertEqual(resumed.baseArchitecture, NativeArchitecture.diffuseCascadeBaseV22Identifier)
-        XCTAssertEqual(resumed.sampler, DiffuseFlowV2.v22Identifier)
+        XCTAssertEqual(resumed.architecture, NativeArchitecture.diffuseCascadeRefinerV23Identifier)
+        XCTAssertEqual(resumed.baseArchitecture, NativeArchitecture.diffuseCascadeBaseV23Identifier)
+        XCTAssertEqual(resumed.sampler, DiffuseFlowV2.v23Identifier)
         XCTAssertNotNil(resumed.baseWeightsSHA256)
         XCTAssertNotNil(resumed.baseCoreMLSHA256)
         XCTAssertGreaterThan(resumed.updates, stopReceipt.completedUpdates)
@@ -729,6 +729,9 @@ final class DiffuseGeneratorTests: XCTestCase {
         XCTAssertEqual(DiffuseFlowV2.shiftAlpha(side: 1024, isRefiner: false, isCascadeBase: false, version: .v22), 2.0, accuracy: 1e-6)
         XCTAssertEqual(DiffuseFlowV2.shiftAlpha(side: 256, isRefiner: false, isCascadeBase: true, version: .v22), 1.5, accuracy: 1e-6)
         XCTAssertEqual(DiffuseFlowV2.shiftAlpha(side: 1024, isRefiner: true, isCascadeBase: false, version: .v22), 1.5, accuracy: 1e-6)
+        XCTAssertEqual(DiffuseFlowV2.shiftAlpha(side: 1024, isRefiner: false, isCascadeBase: false, version: .v23), 2.0, accuracy: 1e-6)
+        XCTAssertEqual(DiffuseFlowV2.shiftAlpha(side: 256, isRefiner: false, isCascadeBase: true, version: .v23), 1.5, accuracy: 1e-6)
+        XCTAssertEqual(DiffuseFlowV2.shiftAlpha(side: 1024, isRefiner: true, isCascadeBase: false, version: .v23), 1.25, accuracy: 1e-6)
 
         let times = DiffuseFlowV2.stratifiedWindowTimes(count: 64, alpha: 3.0, seed: 17, maxTime: 0.95)
         XCTAssertEqual(times.count, 64)
@@ -743,6 +746,16 @@ final class DiffuseGeneratorTests: XCTestCase {
         XCTAssertTrue(lnTimes.allSatisfy { $0 >= 0.001 && $0 <= 0.999 })
         XCTAssertTrue(lnTimes.contains { $0 < 0.2 })
         XCTAssertTrue(lnTimes.contains { $0 > 0.7 })
+
+        let tbSingle = DiffuseFlowV2.stratifiedWindowTimes(count: 1, alpha: 2.0, seed: 17, maxTime: 0.999, useTailBalanced: true)
+        XCTAssertEqual(tbSingle.count, 1)
+        XCTAssertTrue(tbSingle[0] >= 0.001 && tbSingle[0] <= 0.999)
+
+        let tbTimes = DiffuseFlowV2.stratifiedWindowTimes(count: 100, alpha: 2.0, seed: 17, maxTime: 0.999, useTailBalanced: true)
+        XCTAssertEqual(tbTimes.count, 100)
+        XCTAssertTrue(tbTimes.allSatisfy { $0 >= 0.001 && $0 <= 0.999 })
+        XCTAssertGreaterThanOrEqual(tbTimes.filter { $0 < 0.15 }.count, 10)
+        XCTAssertGreaterThanOrEqual(tbTimes.filter { $0 > 0.85 }.count, 10)
 
         for steps in [2, 32, 64, 100, 128] {
             let grid = DiffuseFlowV2.samplingGrid(steps: steps, alpha: 3.0, version: .v21, velocityDenomMin: 0.05)
@@ -764,6 +777,9 @@ final class DiffuseGeneratorTests: XCTestCase {
             for idx in 0..<steps {
                 XCTAssertLessThan(grid22[idx], grid22[idx + 1], "v2.2 sampling grid must be strictly increasing at step \(steps)")
             }
+
+            let grid23 = DiffuseFlowV2.samplingGrid(steps: steps, alpha: 2.0, version: .v23, velocityDenomMin: 0.05)
+            XCTAssertEqual(grid23, grid22)
         }
     }
 
@@ -784,6 +800,7 @@ final class DiffuseGeneratorTests: XCTestCase {
         for (legacyID, expectedSampler) in [
             (NativeArchitecture.diffuseFlowUNetV2Identifier, DiffuseFlowV2.identifier),
             (NativeArchitecture.diffuseFlowUNetV21Identifier, DiffuseFlowV2.v21Identifier),
+            (NativeArchitecture.diffuseFlowUNetV22Identifier, DiffuseFlowV2.v22Identifier),
         ] {
             var settings = DiffuseGeneratorSettings()
             settings.architectureMode = .singleStep
@@ -900,5 +917,86 @@ final class DiffuseGeneratorTests: XCTestCase {
             XCTAssertEqual(continuedModel.architecture, legacyID)
             XCTAssertEqual(continuedModel.sampler, expectedSampler)
         }
+    }
+
+    func testFlowV23CircularBlurPresetWarningsAndStage1FusedBatching() async throws {
+        // 1. Toroidal circular 3x3 binomial blur preserves wrap-around symmetry and identity at blend = 0
+        let side = 8
+        var img = [Float](repeating: 0, count: 3 * side * side)
+        img[0 * side + 0] = 1.0
+        img[side * side + (side - 1) * side + (side - 1)] = -1.0
+        let zeroBlend = DiffuseFlowV2.circularBlur3x3(nchw: img, channels: 3, size: side, blend: 0)
+        XCTAssertEqual(zeroBlend, img)
+        let fullBlend = DiffuseFlowV2.circularBlur3x3(nchw: img, channels: 3, size: side, blend: 1)
+        // Impulse at (0, 0) wraps equally to (7, 0), (0, 7), (7, 7)
+        XCTAssertEqual(fullBlend[0], 0.25, accuracy: 1e-6)
+        XCTAssertEqual(fullBlend[7], 0.125, accuracy: 1e-6)
+        XCTAssertEqual(fullBlend[7 * side], 0.125, accuracy: 1e-6)
+        XCTAssertEqual(fullBlend[7 * side + 7], 0.0625, accuracy: 1e-6)
+        XCTAssertEqual(fullBlend.reduce(0, +), img.reduce(0, +), accuracy: 1e-5)
+
+        // 2. Recommended flow preset + non-blocking configuration warnings
+        for mode in [DiffuseGeneratorArchitectureMode.singleStep, .cascaded] {
+            let preset = DiffuseGeneratorSettings.recommendedFlowPreset(
+                architectureMode: mode, targetMode: .diffuseOnly, visitsPerEpoch: 15
+            )
+            XCTAssertNil(preset.validationIssue)
+            XCTAssertTrue(preset.circularRoll)
+            XCTAssertEqual(preset.weightDecay, 0.01, accuracy: 1e-9)
+            XCTAssertTrue(preset.excludeNormAndBiasFromWeightDecay)
+            XCTAssertEqual(preset.gradientClipPolicy, .fixed)
+            XCTAssertEqual(preset.learningRateSchedule, .cosine)
+            XCTAssertEqual(preset.gradientAccumulationSteps, 8)
+            XCTAssertEqual(preset.flowConfigurationWarnings(visitsPerEpoch: 15), [])
+        }
+
+        var risky = DiffuseGeneratorSettings()
+        risky.architectureMode = .singleStep
+        risky.circularRoll = false
+        risky.weightDecay = 0.1
+        risky.gradientClipPolicy = .off
+        risky.gradientAccumulationSteps = 1
+        risky.learningRateSchedule = .constant
+        risky.epochs = 250
+        let warnings = risky.flowConfigurationWarnings(visitsPerEpoch: 15)
+        XCTAssertEqual(warnings.count, 5)
+        XCTAssertNil(risky.validationIssue) // Always non-blocking
+
+        // 3. Stage 1 fused batching (batchSize=1, gradAccum=2, 2 materials -> fused single trainStep per epoch)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("flowv23-fused-stage1-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for i in 0..<2 {
+            let folder = root.appendingPathComponent("Brick\(i)")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let url = folder.appendingPathComponent("brick\(i)_diff.png")
+            let rgb = (0..<(3 * 128 * 128)).map { Float((($0 + i * 23) * 19) % 89) / 89 }
+            try ModelTestImage.writePNG(rgb, channels: 3, width: 128, height: 128, to: url)
+            try ImageMetadataStore.write(.init(pairingKey: "brick\(i)", role: .diffuse, category: "Bricks"), to: url)
+        }
+        let project = try LoomProject(sourceFolder: root)
+        let datasetID = ImageMetadataStore.categoryID("Bricks")
+        var settings = DiffuseGeneratorSettings()
+        settings.architectureMode = .cascaded
+        settings.targetMode = .diffuseOnly
+        settings.imageSize = 128
+        settings.sourceResolutionLevels = 1
+        settings.cropsPerHighResImage = 1
+        settings.width = 8
+        settings.refinerWidth = 8
+        settings.batchSize = 1
+        settings.gradientAccumulationSteps = 2
+        settings.epochs = 2
+        settings.refinerEpochs = 1
+        settings.seed = 303
+
+        let run = try await project.trainDiffuseGenerator(datasetID: datasetID, settings: settings) { _ in }
+        XCTAssertEqual(run.architecture, NativeArchitecture.diffuseCascadeRefinerV23Identifier)
+        XCTAssertEqual(run.baseArchitecture, NativeArchitecture.diffuseCascadeBaseV23Identifier)
+        XCTAssertEqual(run.sampler, DiffuseFlowV2.v23Identifier)
+        XCTAssertEqual(run.updates, 3) // 2 base epochs * 1 fused step + 1 refiner epoch * 1 step
+        let draw = try await project.generateMaterial(
+            runID: run.id, source: .model, seed: 12, size: 1024, steps: 2, exportLinearEXR: false
+        ) { _ in }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: draw.diffusePNG.path))
     }
 }

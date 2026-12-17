@@ -76,11 +76,11 @@ struct DiffuseGeneratorWorkspace: View {
                 Text("Epochs train the \(configured.baseSize)×\(configured.baseSize) base model; Refiner epochs train the \(configured.imageSize)×\(configured.imageSize) detail refiner.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Text("Base \(configured.baseParameterCount().formatted()) + Refiner \(configured.refinerParameterCount().formatted()) = \(configured.parameterCount().formatted()) parameters")
+                Text("Base \(configured.baseParameterCount().formatted()) + Refiner \(configured.refinerParameterCount().formatted()) = \(configured.parameterCount().formatted()) parameters · Flow U-Net v2.3")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
-                Text("\(configured.parameterCount().formatted()) parameters · Full-res native Flow U-Net v2.2")
+                Text("\(configured.parameterCount().formatted()) parameters · Full-res native Flow U-Net v2.3")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -292,6 +292,16 @@ struct DiffuseGeneratorWorkspace: View {
                                 })
                         } else {
                             flowV2ArchitectureControls(configured: configured)
+                            if !model.continuingGenerator {
+                                Button {
+                                    model.applyRecommendedGeneratorSettings()
+                                } label: {
+                                    Label("Use Recommended Flow Settings", systemImage: "wand.and.stars")
+                                }
+                                .buttonStyle(.bordered)
+                                .disabled(model.busy)
+                                .accessibilityIdentifier("diffuse.recommendedDefaults")
+                            }
                         }
                     }
 
@@ -395,6 +405,19 @@ struct DiffuseGeneratorWorkspace: View {
                             showValidation: false,
                             batchItemSingular: configured.targetMode == .jointPBR ? "aligned PBR set" : "diffuse map",
                             batchItemPlural: configured.targetMode == .jointPBR ? "aligned PBR sets" : "diffuse maps")
+                    }
+
+                    let configWarnings = configured.flowConfigurationWarnings(visitsPerEpoch: plan?.visitsPerEpoch ?? 0)
+                    if !configWarnings.isEmpty && !model.continuingGenerator {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(Array(configWarnings.enumerated()), id: \.offset) { _, warning in
+                                Label(warning, systemImage: "exclamationmark.triangle")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .accessibilityIdentifier("diffuse.configWarnings")
                     }
 
                     if let issue {

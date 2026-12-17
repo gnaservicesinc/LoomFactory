@@ -98,6 +98,82 @@ public struct DiffuseGeneratorSettings: Codable, Equatable, Sendable {
     public var imageCacheLimitMB = TrainingSettings.recommendedImageCacheLimitMB
     public var seed = -1
 
+    public var isRecommendedFlowConfiguration: Bool {
+        architectureMode != .legacyCompact && circularRoll && weightDecay <= 0.02 && gradientClipPolicy != .off
+    }
+
+    /// Recommends Flow U-Net v2.3 training hyperparameters tailored to the
+    /// chosen architecture mode and dataset size while keeping existing data
+    /// preferences (image size, crops, cache, device, seed) intact.
+    public static func recommendedFlowPreset(
+        architectureMode: DiffuseGeneratorArchitectureMode,
+        targetMode: DiffuseGeneratorTargetMode,
+        visitsPerEpoch: Int,
+        base: DiffuseGeneratorSettings = DiffuseGeneratorSettings()
+    ) -> DiffuseGeneratorSettings {
+        var result = base
+        result.architectureMode = architectureMode == .legacyCompact ? .singleStep : architectureMode
+        result.targetMode = targetMode
+        result.width = 64
+        result.refinerWidth = 64
+        result.blocks = 1
+        result.batchSize = 1
+        let safeVisits = max(1, visitsPerEpoch)
+        result.gradientAccumulationSteps = max(1, min(8, visitsPerEpoch > 0 ? visitsPerEpoch : 8))
+        let stepsPerEpoch = max(1, result.optimizerStepsPerEpoch(pairCount: safeVisits))
+        if result.architectureMode == .cascaded {
+            result.epochs = max(100, min(600, 1_000 / stepsPerEpoch))
+            result.refinerEpochs = max(100, min(600, 1_000 / stepsPerEpoch))
+        } else {
+            result.epochs = max(100, min(1_000, 2_000 / stepsPerEpoch))
+        }
+        result.optimizer = .adamW
+        result.learningRate = 0.0002
+        result.weightDecay = 0.01
+        result.excludeNormAndBiasFromWeightDecay = true
+        result.beta1 = 0.9
+        result.beta2 = 0.999
+        result.gradientClipPolicy = .fixed
+        result.gradientClipNorm = 1.0
+        result.learningRateSchedule = .cosine
+        result.warmupEpochs = 0
+        result.warmupUpdates = 50
+        result.minimumLearningRateRatio = 0.05
+        result.shuffleEachEpoch = true
+        result.flipCrops = true
+        result.circularRoll = true
+        result.augmentationRefresh = .perEpoch
+        result.useEMA = true
+        result.emaDecay = 0.995
+        result.exportEMAWeights = true
+        return result
+    }
+
+    /// Non-blocking configuration advisories for common Flow U-Net v2 pitfalls
+    /// such as disabled circular roll, excessive weight decay, or unclipped
+    /// unaccumulated constant-LR updates.
+    public func flowConfigurationWarnings(visitsPerEpoch: Int) -> [String] {
+        guard architectureMode != .legacyCompact else { return [] }
+        var warnings: [String] = []
+        if !circularRoll {
+            warnings.append("Circular roll is off: tiling phase shifts are disabled, reducing effective diversity on small seamless sets.")
+        }
+        if weightDecay > 0.02 {
+            warnings.append("Weight decay above 0.02 shrinks weights on small datasets and washes out contrast (0.01 with norm & bias excluded is recommended).")
+        }
+        if gradientClipPolicy == .off {
+            warnings.append("Gradient clipping is off: high-resolution Flow training can spike; Fixed clipping (1.0) is recommended.")
+        }
+        if effectiveBatchSize == 1 && visitsPerEpoch > 1 {
+            warnings.append("Effective batch size is 1: single-sample updates are noisy and skip Stage 1 fused batching (4–8 accumulation steps recommended).")
+        }
+        let stepsPerEpoch = optimizerStepsPerEpoch(pairCount: max(1, visitsPerEpoch))
+        if learningRateSchedule == .constant && stepsPerEpoch * epochs >= 200 {
+            warnings.append("Constant learning rate prevents fine-detail settling late in long runs; Cosine decay with warmup is recommended.")
+        }
+        return warnings
+    }
+
     public init() {}
 
     /// Seeds Diffuse Generator defaults from data/hardware preferences on the
@@ -403,16 +479,16 @@ public struct DiffuseGeneratorSettings: Codable, Equatable, Sendable {
             defaultIdentifier = NativeArchitecture.diffuseFlowIdentifier
         case (.singleStep, .diffuseOnly):
             product = .diffuseFlowV2
-            defaultIdentifier = NativeArchitecture.diffuseFlowUNetV22Identifier
+            defaultIdentifier = NativeArchitecture.diffuseFlowUNetV23Identifier
         case (.singleStep, .jointPBR):
             product = .pbrFlowV2
-            defaultIdentifier = NativeArchitecture.pbrFlowUNetV22Identifier
+            defaultIdentifier = NativeArchitecture.pbrFlowUNetV23Identifier
         case (.cascaded, .diffuseOnly):
             product = .diffuseFlowV2
-            defaultIdentifier = NativeArchitecture.diffuseCascadeBaseV22Identifier
+            defaultIdentifier = NativeArchitecture.diffuseCascadeBaseV23Identifier
         case (.cascaded, .jointPBR):
             product = .pbrFlowV2
-            defaultIdentifier = NativeArchitecture.pbrCascadeBaseV22Identifier
+            defaultIdentifier = NativeArchitecture.pbrCascadeBaseV23Identifier
         }
         return try NativeArchitecture(mapKind: product.rawValue, width: width, blocks: blocks,
                                       identifier: recordedIdentifier ?? defaultIdentifier)
@@ -427,8 +503,8 @@ public struct DiffuseGeneratorSettings: Codable, Equatable, Sendable {
         guard architectureMode == .cascaded else { return nil }
         let product: NativeModelProduct = targetMode == .jointPBR ? .pbrCascadeRefinerV2 : .diffuseCascadeRefinerV2
         let defaultIdentifier = targetMode == .jointPBR
-            ? NativeArchitecture.pbrCascadeRefinerV22Identifier
-            : NativeArchitecture.diffuseCascadeRefinerV22Identifier
+            ? NativeArchitecture.pbrCascadeRefinerV23Identifier
+            : NativeArchitecture.diffuseCascadeRefinerV23Identifier
         return try NativeArchitecture(mapKind: product.rawValue, width: refinerWidth, blocks: blocks,
                                       identifier: recordedIdentifier ?? defaultIdentifier)
     }
@@ -447,6 +523,10 @@ public struct DiffuseGeneratorSettings: Codable, Equatable, Sendable {
             NativeArchitecture.diffuseCascadeRefinerV22Identifier
         case (NativeArchitecture.pbrCascadeBaseV22Identifier, .jointPBR):
             NativeArchitecture.pbrCascadeRefinerV22Identifier
+        case (NativeArchitecture.diffuseCascadeBaseV23Identifier, .diffuseOnly):
+            NativeArchitecture.diffuseCascadeRefinerV23Identifier
+        case (NativeArchitecture.pbrCascadeBaseV23Identifier, .jointPBR):
+            NativeArchitecture.pbrCascadeRefinerV23Identifier
         default:
             nil
         }
@@ -466,6 +546,10 @@ public struct DiffuseGeneratorSettings: Codable, Equatable, Sendable {
             NativeArchitecture.diffuseCascadeBaseV22Identifier
         case (NativeArchitecture.pbrCascadeRefinerV22Identifier, .jointPBR):
             NativeArchitecture.pbrCascadeBaseV22Identifier
+        case (NativeArchitecture.diffuseCascadeRefinerV23Identifier, .diffuseOnly):
+            NativeArchitecture.diffuseCascadeBaseV23Identifier
+        case (NativeArchitecture.pbrCascadeRefinerV23Identifier, .jointPBR):
+            NativeArchitecture.pbrCascadeBaseV23Identifier
         default:
             nil
         }
@@ -667,14 +751,21 @@ public struct DiffuseGeneratorRun: Codable, Identifiable, Sendable, Equatable {
         NativeArchitecture.diffuseCascadeRefinerV22Identifier,
         NativeArchitecture.pbrFlowUNetV22Identifier,
         NativeArchitecture.pbrCascadeBaseV22Identifier,
-        NativeArchitecture.pbrCascadeRefinerV22Identifier
+        NativeArchitecture.pbrCascadeRefinerV22Identifier,
+        NativeArchitecture.diffuseFlowUNetV23Identifier,
+        NativeArchitecture.diffuseCascadeBaseV23Identifier,
+        NativeArchitecture.diffuseCascadeRefinerV23Identifier,
+        NativeArchitecture.pbrFlowUNetV23Identifier,
+        NativeArchitecture.pbrCascadeBaseV23Identifier,
+        NativeArchitecture.pbrCascadeRefinerV23Identifier
     ]
 
     static let validSamplers: Set<String> = [
         DiffuseFlow.identifier,
         DiffuseFlowV2.identifier,
         DiffuseFlowV2.v21Identifier,
-        DiffuseFlowV2.v22Identifier
+        DiffuseFlowV2.v22Identifier,
+        DiffuseFlowV2.v23Identifier
     ]
 
     public var resolvedArchitectureMode: DiffuseGeneratorArchitectureMode {
@@ -683,9 +774,11 @@ public struct DiffuseGeneratorRun: Codable, Identifiable, Sendable, Equatable {
         if architecture == NativeArchitecture.diffuseCascadeRefinerV2Identifier
             || architecture == NativeArchitecture.diffuseCascadeRefinerV21Identifier
             || architecture == NativeArchitecture.diffuseCascadeRefinerV22Identifier
+            || architecture == NativeArchitecture.diffuseCascadeRefinerV23Identifier
             || architecture == NativeArchitecture.pbrCascadeRefinerV2Identifier
             || architecture == NativeArchitecture.pbrCascadeRefinerV21Identifier
             || architecture == NativeArchitecture.pbrCascadeRefinerV22Identifier
+            || architecture == NativeArchitecture.pbrCascadeRefinerV23Identifier
             || baseArchitecture != nil {
             return .cascaded
         }
@@ -1021,20 +1114,24 @@ enum DiffuseFlowV2 {
     static let identifier = "rectified-flow-heun-v2"
     static let v21Identifier = "rectified-flow-heun-v2.1"
     static let v22Identifier = "rectified-flow-heun-v2.2"
+    static let v23Identifier = "rectified-flow-heun-v2.3"
 
     enum ScheduleVersion: Sendable, Equatable {
         case v2
         case v21
         case v22
+        case v23
     }
 
     static func scheduleVersion(for architecture: NativeArchitecture) -> ScheduleVersion {
+        if architecture.isFlowV23 { return .v23 }
         if architecture.isFlowV22 { return .v22 }
         if architecture.isFlowV21 { return .v21 }
         return .v2
     }
 
     static func samplerIdentifier(for architecture: NativeArchitecture) -> String {
+        if architecture.isFlowV23 { return v23Identifier }
         if architecture.isFlowV22 { return v22Identifier }
         if architecture.isFlowV21 { return v21Identifier }
         if architecture.isFlowV2 { return identifier }
@@ -1064,6 +1161,14 @@ enum DiffuseFlowV2 {
                 return Float(max(1.0, min(2.0, 1.5 * sqrt(Double(side) / 256.0))))
             }
             return Float(max(1.0, min(2.5, 2.0 * sqrt(Double(side) / 1024.0))))
+        case .v23:
+            if isRefiner {
+                return Float(max(1.0, min(1.5, 1.25 * sqrt(Double(side) / 1024.0))))
+            }
+            if isCascadeBase {
+                return Float(max(1.0, min(2.0, 1.5 * sqrt(Double(side) / 256.0))))
+            }
+            return Float(max(1.5, min(2.5, 2.0 * sqrt(Double(side) / 1024.0))))
         }
     }
 
@@ -1103,12 +1208,42 @@ enum DiffuseFlowV2 {
         return -(num / den)
     }
 
+    /// Tail-balanced Flow v2.3 timestep mapping: allocates 10% linearly to
+    /// low-SNR layout inception `[0.001, 0.15]`, 80% to resolution-shifted
+    /// logit-normal, and 10% linearly to high-SNR crisp sharpening `[0.85, maxTime]`.
+    static func tailBalancedShiftedTime(fraction: Double, alpha: Float, maxTime: Float) -> Float {
+        let clampedMax = max(0.001, min(0.999, maxTime))
+        let f = max(0.0, min(1.0 - 1e-12, fraction))
+        if f < 0.10 {
+            let local = Float(f / 0.10)
+            return max(0.001, min(clampedMax, 0.001 + local * (0.15 - 0.001)))
+        }
+        if f >= 0.90 {
+            let local = Float((f - 0.90) / 0.10)
+            return max(0.001, min(clampedMax, 0.85 + local * max(0.001, clampedMax - 0.85)))
+        }
+        let coreP = max(1e-6, min(1.0 - 1e-6, (f - 0.10) / 0.80))
+        let z = inverseNormalCDF(coreP)
+        let u = max(0.001, min(0.999, Float(1.0 / (1.0 + exp(-z)))))
+        return max(0.001, min(clampedMax, shiftedTime(u: u, alpha: alpha)))
+    }
+
     static func stratifiedWindowTimes(count: Int, alpha: Float, seed: UInt64,
-                                      maxTime: Float = 0.999, useLogitNormal: Bool = false) -> [Float] {
+                                      maxTime: Float = 0.999, useLogitNormal: Bool = false,
+                                      useTailBalanced: Bool = false) -> [Float] {
         guard count > 0 else { return [] }
         var rng = FactoryRandom(seed: seed ^ 0x9e3779b97f4a7c15)
         var times = [Float](repeating: 0, count: count)
         let clampedMax = max(0.001, min(0.999, maxTime))
+        if useTailBalanced {
+            for k in 0..<count {
+                let jitter = Float(rng.next() >> 40) / 16_777_216
+                let frac = (Double(k) + Double(jitter)) / Double(count)
+                times[k] = tailBalancedShiftedTime(fraction: frac, alpha: alpha, maxTime: clampedMax)
+            }
+            times.shuffle(using: &rng)
+            return times
+        }
         if useLogitNormal {
             for k in 0..<count {
                 let jitter = Float(rng.next() >> 40) / 16_777_216
@@ -1226,6 +1361,37 @@ enum DiffuseFlowV2 {
         return out
     }
 
+    /// Circular 3×3 binomial blur (`[1, 2, 1]/4` separable kernel) blended at
+    /// `blend` in `[0, 1]` to simulate soft Stage 1 outputs for Stage 2 refiner
+    /// sharpening without losing seam continuity.
+    static func circularBlur3x3(nchw: [Float], channels: Int, size: Int, blend: Float) -> [Float] {
+        let b = max(0, min(1, blend))
+        guard size > 0, b > 0 else { return nchw }
+        let area = size * size
+        var out = nchw
+        let inv = 1 - b
+        for c in 0..<channels {
+            let cBase = c * area
+            for y in 0..<size {
+                let ym = (y + size - 1) % size
+                let yp = (y + 1) % size
+                let rM = cBase + ym * size
+                let r0 = cBase + y * size
+                let rP = cBase + yp * size
+                for x in 0..<size {
+                    let xm = (x + size - 1) % size
+                    let xp = (x + 1) % size
+                    let corners = nchw[rM + xm] + nchw[rM + xp] + nchw[rP + xm] + nchw[rP + xp]
+                    let edges = nchw[rM + x] + nchw[rP + x] + nchw[r0 + xm] + nchw[r0 + xp]
+                    let center = nchw[r0 + x]
+                    let blurred = 0.25 * center + 0.125 * edges + 0.0625 * corners
+                    out[r0 + x] = inv * center + b * blurred
+                }
+            }
+        }
+        return out
+    }
+
     static func loadCleanSignedCrop(_ sample: DiffuseGeneratorSample, crop: NativeCropTransform,
                                     targetMode: DiffuseGeneratorTargetMode, circularRoll: Bool,
                                     cache: NativeImageCache, rollSeed: UInt64,
@@ -1303,7 +1469,8 @@ enum DiffuseFlowV2 {
     static func trainingPair(_ sample: DiffuseGeneratorSample, crop: NativeCropTransform,
                              targetMode: DiffuseGeneratorTargetMode, isCascadeBase: Bool, isRefiner: Bool,
                              circularRoll: Bool, time: Float, cache: NativeImageCache,
-                             random: inout FactoryRandom, cancellation: NativeCancellation) throws -> ([Float], [Float]) {
+                             random: inout FactoryRandom, cancellation: NativeCancellation,
+                             blurConditioning: Bool = false) throws -> ([Float], [Float]) {
         let rollSeed = random.next()
         let fullClean = try loadCleanSignedCrop(sample, crop: crop, targetMode: targetMode, circularRoll: circularRoll,
                                                 cache: cache, rollSeed: rollSeed, cancellation: cancellation)
@@ -1319,6 +1486,13 @@ enum DiffuseFlowV2 {
         if isRefiner {
             let baseSide = fullSide / 4
             var condBase = downsample4x(nchw: fullClean, channels: channels, size: fullSide)
+            if blurConditioning {
+                let blurProb = Float(random.next() >> 40) / 16_777_216
+                if blurProb < 0.5 {
+                    let blurBlend = 0.15 + 0.60 * (Float(random.next() >> 40) / 16_777_216)
+                    condBase = circularBlur3x3(nchw: condBase, channels: channels, size: baseSide, blend: blurBlend)
+                }
+            }
             let sigma = 0.04 * (Float(random.next() >> 40) / 16_777_216)
             if sigma > 0 {
                 let condEps = DiffuseFlow.gaussianNoise(count: condBase.count, random: &random)
@@ -1454,7 +1628,7 @@ private struct DiffusePreparedBatch: Sendable {
 
     static func prepareFlowV2(items: [DiffusePreparedBatchItem], sampleIndices: [Int],
                               targetMode: DiffuseGeneratorTargetMode, isCascadeBase: Bool, isRefiner: Bool,
-                              circularRoll: Bool, targetSize: Int,
+                              circularRoll: Bool, blurConditioning: Bool = false, targetSize: Int,
                               inputChannels: Int, outputChannels: Int,
                               cache: NativeImageCache, cancellation: NativeCancellation) throws -> Self {
         let start = ProcessInfo.processInfo.systemUptime
@@ -1468,7 +1642,8 @@ private struct DiffusePreparedBatch: Sendable {
             let pair = try DiffuseFlowV2.trainingPair(item.sample, crop: item.crop,
                 targetMode: targetMode, isCascadeBase: isCascadeBase, isRefiner: isRefiner,
                 circularRoll: circularRoll, time: item.stratifiedTime,
-                cache: cache, random: &random, cancellation: cancellation)
+                cache: cache, random: &random, cancellation: cancellation,
+                blurConditioning: blurConditioning)
             input.append(contentsOf: pair.0)
             target.append(contentsOf: pair.1)
         }
@@ -2307,7 +2482,11 @@ extension LoomProject {
                             optimizerState: initialOptimizer, initialUpdateCount: initialOptUpdateCount,
                             device: settings.device.rawValue, cancellation: token, emaWeights: initialEMA)
 
-                        let sampleBytes = max(1, settings.batchSize * targetOutputSize * targetOutputSize
+                        let fuseBaseWindow = isCascadeBase && targetOutputSize <= 512
+                            && settings.batchSize == 1 && settings.gradientAccumulationSteps > 1
+                            && effectiveBatch <= 8
+                        let stageBatchSize = fuseBaseWindow ? effectiveBatch : settings.batchSize
+                        let sampleBytes = max(1, stageBatchSize * targetOutputSize * targetOutputSize
                                               * (architecture.product.inputChannels + architecture.outputChannels) * 4)
                         let prepDepth = min(12, max(2, (256 * 1024 * 1024) / sampleBytes))
                         let preparation = NativePreparationPipeline<DiffusePreparedBatch>(cancellation: token, capacity: prepDepth)
@@ -2338,6 +2517,8 @@ extension LoomProject {
                             ? max(0.001, 1.0 - (architecture.flowSpec?.velocityDenomMin ?? 0.05))
                             : 0.999
                         let useLogitNormalTime = flowVersion == .v22
+                        let useTailBalancedTime = flowVersion == .v23
+                        let blurConditioning = isRefiner && flowVersion == .v23
 
                         func selectedStageWeights() throws -> [String: NativeTensor] {
                             if useEMAWeights, let ema = try session.emaWeights() { return ema }
@@ -2505,10 +2686,11 @@ extension LoomProject {
                                     let windowCount = end - window
                                     let windowTimes = DiffuseFlowV2.stratifiedWindowTimes(
                                         count: windowCount, alpha: alpha, seed: epochSampleSeeds[window],
-                                        maxTime: maxFlowTime, useLogitNormal: useLogitNormalTime
+                                        maxTime: maxFlowTime, useLogitNormal: useLogitNormalTime,
+                                        useTailBalanced: useTailBalancedTime
                                     )
-                                    for offset in stride(from: window, to: end, by: settings.batchSize) {
-                                        let sliceEnd = min(offset + settings.batchSize, end)
+                                    for offset in stride(from: window, to: end, by: stageBatchSize) {
+                                        let sliceEnd = min(offset + stageBatchSize, end)
                                         let items: [DiffusePreparedBatchItem] = (offset..<sliceEnd).map { globalIdx in
                                             let visit = order[globalIdx]
                                             return DiffusePreparedBatchItem(
@@ -2584,7 +2766,8 @@ extension LoomProject {
                                         return try DiffusePreparedBatch.prepareFlowV2(
                                             items: items, sampleIndices: indices,
                                             targetMode: targetMode, isCascadeBase: isCascadeBase, isRefiner: isRefiner,
-                                            circularRoll: circularRoll, targetSize: targetOutputSize,
+                                            circularRoll: circularRoll, blurConditioning: blurConditioning,
+                                            targetSize: targetOutputSize,
                                             inputChannels: inCh, outputChannels: outCh,
                                             cache: cache, cancellation: workerCancel
                                         )
@@ -2606,7 +2789,7 @@ extension LoomProject {
                                     let norm: Double
                                     let completedImagesBase = (epochOffset + stageEpoch) * order.count
 
-                                    if settings.gradientAccumulationSteps == 1 {
+                                    if settings.gradientAccumulationSteps == 1 || fuseBaseWindow {
                                         tracker.begin(stage: .preparingImage, index: window + 1,
                                             completedImages: completedImagesBase + processedCount, now: clock())
                                         let wStart = clock()
@@ -3107,13 +3290,16 @@ extension LoomProject {
                 let baseSession = try NativeTrainingSession(architecture: primaryArch, options: options, seed: 0,
                     weights: NativeWeights.read(from: baseWeightsURL), cancellation: cancellation)
                 let baseSide = size / 4
-                let baseSigned = try DiffuseFlowV2.generateSigned(
+                let rawBaseSigned = try DiffuseFlowV2.generateSigned(
                     session: baseSession, seed: number, side: baseSide, steps: steps,
                     dataChannels: settings.targetMode.dataChannels, conditioning: nil, isRefiner: false,
                     isCascadeBase: true, version: DiffuseFlowV2.scheduleVersion(for: primaryArch),
                     velocityDenomMin: primaryArch.flowSpec?.velocityDenomMin ?? 0.05,
                     progressPrefix: "Stage 1 base", progressRange: 0.0...0.45,
                     cancellation: cancellation, progress: progress)
+                let baseSigned = primaryArch.isFlowV23
+                    ? rawBaseSigned.map { min(1, max(-1, $0)) }
+                    : rawBaseSigned
                 let condUp = DiffuseFlowV2.upsampleBilinearCircular4x(
                     nchw: baseSigned, channels: settings.targetMode.dataChannels, baseSize: baseSide
                 )

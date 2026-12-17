@@ -553,29 +553,44 @@ public enum NativeCoreML {
             params.integers(6, [0, 0, 0, 0])
             return operation(name, [input], 995, params)
         }
-        func circularPad1(_ name: String, _ input: String) -> String {
+        enum CircularPadMode {
+            case none, both, heightOnly, widthOnly
+        }
+        func circularPadH1(_ name: String, _ input: String) -> String {
             let top = sliceStatic(name + ".top", input,
                                   beginIds: [0, 0, -1, 0], beginMasks: [1, 1, 0, 1],
                                   endIds: [0, 0, 0, 0], endMasks: [1, 1, 1, 1])
             let bottom = sliceStatic(name + ".bottom", input,
                                      beginIds: [0, 0, 0, 0], beginMasks: [1, 1, 0, 1],
                                      endIds: [0, 0, 1, 0], endMasks: [1, 1, 0, 1])
-            let paddedH = concat(name + ".pad_h", [top, input, bottom], axis: 2)
-            let left = sliceStatic(name + ".left", paddedH,
+            return concat(name + ".pad_h", [top, input, bottom], axis: 2)
+        }
+        func circularPadW1(_ name: String, _ input: String) -> String {
+            let left = sliceStatic(name + ".left", input,
                                    beginIds: [0, 0, 0, -1], beginMasks: [1, 1, 1, 0],
                                    endIds: [0, 0, 0, 0], endMasks: [1, 1, 1, 1])
-            let right = sliceStatic(name + ".right", paddedH,
+            let right = sliceStatic(name + ".right", input,
                                     beginIds: [0, 0, 0, 0], beginMasks: [1, 1, 1, 0],
                                     endIds: [0, 0, 0, 1], endMasks: [1, 1, 1, 0])
-            return concat(name + ".pad_hw", [left, paddedH, right], axis: 3)
+            return concat(name + ".pad_w", [left, input, right], axis: 3)
         }
-        func conv(_ name: String, _ input: String, stride: Int = 1, circularPad: Bool = false) -> String {
+        func circularPad1(_ name: String, _ input: String) -> String {
+            circularPadW1(name + ".w", circularPadH1(name + ".h", input))
+        }
+        func conv(_ name: String, _ input: String, stride: Int = 1,
+                  circularPad: Bool = false, pad: CircularPadMode? = nil) -> String {
             let weight = weights[name + ".weight"]!, bias = weights[name + ".bias"]!
-            let kernel = weight.shape[2]
-            let source = circularPad ? circularPad1(name + ".circ", input) : input
+            let kernelH = weight.shape[2], kernelW = weight.shape[3]
+            let padMode = pad ?? (circularPad ? .both : .none)
+            let source = switch padMode {
+            case .none: input
+            case .both: circularPad1(name + ".circ", input)
+            case .heightOnly: circularPadH1(name + ".circh", input)
+            case .widthOnly: circularPadW1(name + ".circw", input)
+            }
             var params = CoreMLWire()
             params.integer(1, weight.shape[0]); params.integer(2, weight.shape[1]); params.integer(10, 1)
-            params.integers(20, [kernel, kernel]); params.integers(30, [stride, stride]); params.integers(40, [1, 1])
+            params.integers(20, [kernelH, kernelW]); params.integers(30, [stride, stride]); params.integers(40, [1, 1])
             params.message(50, CoreMLWire()) // VALID
             params.integer(70, 1)
             var values = CoreMLWire(); values.floats(1, weight.values); params.message(90, values)
@@ -633,6 +648,20 @@ public enum NativeCoreML {
             }
             return residual
         }
+        func axialContext(_ name: String, _ input: String, channels: Int) -> String {
+            let normed = groupNorm(name + ".norm", input, channels: channels)
+            let rowAvg = mean(name + ".row_avg", normed, axes: [3])
+            let rowFeat = conv(name + ".row", rowAvg, pad: .heightOnly)
+            let colAvg = mean(name + ".col_avg", normed, axes: [2])
+            let colFeat = conv(name + ".col", colAvg, pad: .widthOnly)
+            let globalAvg = mean(name + ".global_avg", normed, axes: [2, 3])
+            let globalFeat = conv(name + ".global", globalAvg)
+            let rowCol = operation(name + ".row_col", [rowFeat, colFeat], 880)
+            let combined = operation(name + ".combined", [rowCol, globalFeat], 880)
+            let activated = silu(name + ".act", combined)
+            let proj = conv(name + ".out", activated)
+            return operation(name + ".output", [input, proj], 880)
+        }
         func selfAttention(_ name: String, _ input: String, channels: Int) -> String {
             let heads = spec.attentionHeads
             let headDim = channels / heads
@@ -672,7 +701,56 @@ public enum NativeCoreML {
         let sinCos = concat("time.sincos", [sinVal, cosVal], axis: 1)
         let timeEmbed = silu("time.fc2.act", conv("time.fc2", silu("time.fc1.act", conv("time.fc1", sinCos))))
 
-        let patched = reorganize("stem.s2d", spatial, mode: 0, blockSize: spec.patchSize)
+        struct CoreMLEDMState {
+            let residual: String
+            let condData: String?
+            let oneMinusT: String
+            let sigmaScalar: String
+            let sigmaSqScalar: String
+            let denomSq: String
+            let denom: String
+        }
+        let edmState: CoreMLEDMState?
+        let unetSpatialInput: String
+        if spec.usesEDMPreconditioning {
+            let noisyData: String
+            let condData: String?
+            if spec.conditioningChannels > 0 {
+                noisyData = sliceStatic("edm.noisy_data", spatial,
+                                        beginIds: [0, 0, 0, 0], beginMasks: [1, 0, 1, 1],
+                                        endIds: [0, spec.dataChannels, 0, 0], endMasks: [1, 0, 1, 1])
+                condData = sliceStatic("edm.cond_data", spatial,
+                                       beginIds: [0, spec.dataChannels, 0, 0], beginMasks: [1, 0, 1, 1],
+                                       endIds: [0, spec.spatialInputChannels, 0, 0], endMasks: [1, 0, 1, 1])
+            } else {
+                noisyData = spatial
+                condData = nil
+            }
+            let residualState: String = if spec.usesConditioningResidual, let condData {
+                operation("edm.residual_state", [noisyData, operation("edm.t_cond", [tScalar, condData], 900)], 905)
+            } else {
+                noisyData
+            }
+            let sigmaScalar = constant("edm.sigma", [spec.edmSigmaData], shape: [1, 1, 1, 1])
+            let sigmaSqScalar = constant("edm.sigma_sq", [spec.edmSigmaData * spec.edmSigmaData], shape: [1, 1, 1, 1])
+            let oneMinusT = operation("edm.one_minus_t", [oneScalar, tScalar], 905)
+            let oneMinusTSq = operation("edm.one_minus_t_sq", [oneMinusT, oneMinusT], 900)
+            let tSq = operation("edm.t_sq", [tScalar, tScalar], 900)
+            let tSqSigmaSq = operation("edm.t_sq_sigma_sq", [tSq, sigmaSqScalar], 900)
+            let denomSq = operation("edm.denom_sq", [oneMinusTSq, tSqSigmaSq], 880)
+            var squareRoot = CoreMLWire(); squareRoot.integer(1, 0)
+            let denom = operation("edm.denom", [denomSq], 220, squareRoot)
+            let scaledNoisy = operation("edm.x_in", [residualState, denom], 890)
+            unetSpatialInput = condData.map { concat("edm.spatial_in", [scaledNoisy, $0], axis: 1) } ?? scaledNoisy
+            edmState = CoreMLEDMState(residual: residualState, condData: condData, oneMinusT: oneMinusT,
+                                      sigmaScalar: sigmaScalar, sigmaSqScalar: sigmaSqScalar,
+                                      denomSq: denomSq, denom: denom)
+        } else {
+            unetSpatialInput = spatial
+            edmState = nil
+        }
+
+        let patched = reorganize("stem.s2d", unetSpatialInput, mode: 0, blockSize: spec.patchSize)
         var h = conv("input", patched, circularPad: true)
         var currentC = architecture.width
         var skips: [String] = []
@@ -681,6 +759,9 @@ public enum NativeCoreML {
         for level in 0..<levelCount {
             let outC = architecture.width * spec.channelMultipliers[level]
             h = resBlock("encoder.\(level)", h, timeEmbed: timeEmbed, inC: currentC, outC: outC)
+            if spec.hasAxialContext(atLevel: level) {
+                h = axialContext("encoder.\(level).axial", h, channels: outC)
+            }
             currentC = outC
             skips.append(h)
             if level < levelCount - 1 {
@@ -689,10 +770,16 @@ public enum NativeCoreML {
         }
 
         h = resBlock("middle.0", h, timeEmbed: timeEmbed, inC: currentC, outC: currentC)
+        if spec.hasBottleneckAxialContext {
+            h = axialContext("middle.0.axial", h, channels: currentC)
+        }
         if spec.useBottleneckAttention {
             h = selfAttention("middle.attn", h, channels: currentC)
         }
         h = resBlock("middle.1", h, timeEmbed: timeEmbed, inC: currentC, outC: currentC)
+        if spec.hasBottleneckAxialContext {
+            h = axialContext("middle.1.axial", h, channels: currentC)
+        }
 
         for level in (0..<levelCount).reversed() {
             let levelC = architecture.width * spec.channelMultipliers[level]
@@ -704,12 +791,26 @@ public enum NativeCoreML {
             let skipInput = invSqrt2Scalar.map { operation("decoder.\(level).skip_scale", [skips[level], $0], 900) } ?? skips[level]
             h = concat("decoder.\(level).concat", [h, skipInput], axis: 1)
             h = resBlock("decoder.\(level)", h, timeEmbed: timeEmbed, inC: 2 * levelC, outC: levelC)
+            if spec.hasAxialContext(atLevel: level) {
+                h = axialContext("decoder.\(level).axial", h, channels: levelC)
+            }
         }
 
         h = silu("output.act", groupNorm("output.norm", h, channels: architecture.width))
         h = conv("output", h, circularPad: true)
         h = reorganize("output.d2s", h, mode: 1, blockSize: spec.patchSize)
-        if spec.usesXPrediction {
+        if let edmState {
+            let tSigmaSq = operation("edm.t_sigma_sq", [tScalar, edmState.sigmaSqScalar], 900)
+            let cSkipNum = operation("edm.c_skip_num", [tSigmaSq, edmState.oneMinusT], 905)
+            let cSkipR = operation("edm.c_skip_r", [cSkipNum, edmState.denomSq], 890)
+            let skipTerm = operation("edm.skip_term", [cSkipR, edmState.residual], 900)
+            let cOut = operation("edm.c_out", [edmState.sigmaScalar, edmState.denom], 890)
+            let outTerm = operation("edm.out_term", [cOut, h], 900)
+            h = operation("edm.velocity", [skipTerm, outTerm], 880)
+            if spec.usesConditioningResidual, let condData = edmState.condData {
+                h = operation("edm.velocity_cond_residual", [condData, h], 880)
+            }
+        } else if spec.usesXPrediction {
             let noisyData: String
             if spec.conditioningChannels > 0 {
                 noisyData = sliceStatic("output.noisy_data", spatial,

@@ -32,6 +32,12 @@ public struct NativeArchitecture: Sendable, Equatable {
     public static let pbrFlowUNetV22Identifier = "loom-factory-pbr-flow-unet-v2.2"
     public static let pbrCascadeBaseV22Identifier = "loom-factory-pbr-cascade-base-v2.2"
     public static let pbrCascadeRefinerV22Identifier = "loom-factory-pbr-cascade-refiner-v2.2"
+    public static let diffuseFlowUNetV23Identifier = "loom-factory-diffuse-flow-unet-v2.3"
+    public static let diffuseCascadeBaseV23Identifier = "loom-factory-diffuse-cascade-base-v2.3"
+    public static let diffuseCascadeRefinerV23Identifier = "loom-factory-diffuse-cascade-refiner-v2.3"
+    public static let pbrFlowUNetV23Identifier = "loom-factory-pbr-flow-unet-v2.3"
+    public static let pbrCascadeBaseV23Identifier = "loom-factory-pbr-cascade-base-v2.3"
+    public static let pbrCascadeRefinerV23Identifier = "loom-factory-pbr-cascade-refiner-v2.3"
     public static let missingMapsCompactIdentifier = "loom-factory-missing-maps-compact-v1"
     public static let identifier = "loom-factory-material-residual-v1"
     /// A distinct inference identity: negative hidden features retain a 0.1
@@ -55,8 +61,9 @@ public struct NativeArchitecture: Sendable, Equatable {
     public var isFlowV21: Bool { flowSpec?.usesXPrediction == true }
     public var isFlowV22: Bool {
         guard let flowSpec else { return false }
-        return !flowSpec.usesXPrediction && flowSpec.usesVarianceScaling
+        return !flowSpec.usesXPrediction && flowSpec.usesVarianceScaling && !flowSpec.usesEDMPreconditioning
     }
+    public var isFlowV23: Bool { flowSpec?.usesEDMPreconditioning == true }
     public var isLegacyCompactGenerator: Bool { identifier == Self.diffuseFlowIdentifier }
     public var isMissingMaps: Bool { product == .missingMapsReplacer }
     public var isPhoto: Bool { product.isPhoto }
@@ -206,16 +213,28 @@ public struct NativeArchitecture: Sendable, Equatable {
             result["minimum_grid_size"] = flowSpec.minimumGridSize
             result["lora_scope"] = "unsupported-v1"
             result["product"] = mapKind
-            result["sampler"] = isFlowV22
-                ? "rectified-flow-heun-v2.2"
-                : (flowSpec.usesXPrediction ? "rectified-flow-heun-v2.1" : "rectified-flow-heun-v2")
-            result["prediction_parameterization"] = flowSpec.usesXPrediction
-                ? (flowSpec.usesConditioningResidual ? "x1-cond-residual-to-velocity-v1" : "x1-to-velocity-v1")
-                : "velocity-v1"
+            result["sampler"] = isFlowV23
+                ? "rectified-flow-heun-v2.3"
+                : (isFlowV22
+                    ? "rectified-flow-heun-v2.2"
+                    : (flowSpec.usesXPrediction ? "rectified-flow-heun-v2.1" : "rectified-flow-heun-v2"))
+            result["prediction_parameterization"] = flowSpec.usesEDMPreconditioning
+                ? (flowSpec.usesConditioningResidual ? "edm-velocity-cond-residual-v1" : "edm-velocity-v1")
+                : (flowSpec.usesXPrediction
+                    ? (flowSpec.usesConditioningResidual ? "x1-cond-residual-to-velocity-v1" : "x1-to-velocity-v1")
+                    : "velocity-v1")
             result["residual_scaling"] = flowSpec.usesVarianceScaling ? "inv-sqrt-2-v1" : "none"
             result["skip_projection"] = flowSpec.usesVarianceScaling ? "pre-norm1-v1" : "raw-v1"
             if flowSpec.usesXPrediction {
                 result["velocity_denom_min"] = Double(flowSpec.velocityDenomMin)
+            }
+            if flowSpec.usesEDMPreconditioning {
+                result["edm_sigma_data"] = Double(flowSpec.edmSigmaData)
+                result["loss_weighting"] = "edm-velocity-snr-v1"
+            }
+            if let minLevel = flowSpec.axialContextMinLevel {
+                result["axial_context"] = "toroidal-row-col-global-v1"
+                result["axial_context_min_level"] = minLevel
             }
             if product.isPBRGenerator {
                 result["input"] = product.isCascadeRefiner

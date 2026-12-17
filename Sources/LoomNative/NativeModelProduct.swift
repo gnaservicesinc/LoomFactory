@@ -77,17 +77,19 @@ public enum NativeModelProduct: String, Codable, CaseIterable, Sendable {
         case .diffuseFlowV2:
             [NativeArchitecture.diffuseFlowUNetV2Identifier, NativeArchitecture.diffuseCascadeBaseV2Identifier,
              NativeArchitecture.diffuseFlowUNetV21Identifier, NativeArchitecture.diffuseCascadeBaseV21Identifier,
-             NativeArchitecture.diffuseFlowUNetV22Identifier, NativeArchitecture.diffuseCascadeBaseV22Identifier]
+             NativeArchitecture.diffuseFlowUNetV22Identifier, NativeArchitecture.diffuseCascadeBaseV22Identifier,
+             NativeArchitecture.diffuseFlowUNetV23Identifier, NativeArchitecture.diffuseCascadeBaseV23Identifier]
         case .diffuseCascadeRefinerV2:
             [NativeArchitecture.diffuseCascadeRefinerV2Identifier, NativeArchitecture.diffuseCascadeRefinerV21Identifier,
-             NativeArchitecture.diffuseCascadeRefinerV22Identifier]
+             NativeArchitecture.diffuseCascadeRefinerV22Identifier, NativeArchitecture.diffuseCascadeRefinerV23Identifier]
         case .pbrFlowV2:
             [NativeArchitecture.pbrFlowUNetV2Identifier, NativeArchitecture.pbrCascadeBaseV2Identifier,
              NativeArchitecture.pbrFlowUNetV21Identifier, NativeArchitecture.pbrCascadeBaseV21Identifier,
-             NativeArchitecture.pbrFlowUNetV22Identifier, NativeArchitecture.pbrCascadeBaseV22Identifier]
+             NativeArchitecture.pbrFlowUNetV22Identifier, NativeArchitecture.pbrCascadeBaseV22Identifier,
+             NativeArchitecture.pbrFlowUNetV23Identifier, NativeArchitecture.pbrCascadeBaseV23Identifier]
         case .pbrCascadeRefinerV2:
             [NativeArchitecture.pbrCascadeRefinerV2Identifier, NativeArchitecture.pbrCascadeRefinerV21Identifier,
-             NativeArchitecture.pbrCascadeRefinerV22Identifier]
+             NativeArchitecture.pbrCascadeRefinerV22Identifier, NativeArchitecture.pbrCascadeRefinerV23Identifier]
         case .missingMapsReplacer:
             [NativeArchitecture.missingMapsCompactIdentifier]
         case .photoRepair, .photoLighting:
@@ -124,6 +126,12 @@ public struct NativeArchitectureConstructor: Sendable {
         .init(id: NativeArchitecture.pbrFlowUNetV22Identifier, photo: false, generator: true),
         .init(id: NativeArchitecture.pbrCascadeBaseV22Identifier, photo: false, generator: true),
         .init(id: NativeArchitecture.pbrCascadeRefinerV22Identifier, photo: false, generator: true),
+        .init(id: NativeArchitecture.diffuseFlowUNetV23Identifier, photo: false, generator: true),
+        .init(id: NativeArchitecture.diffuseCascadeBaseV23Identifier, photo: false, generator: true),
+        .init(id: NativeArchitecture.diffuseCascadeRefinerV23Identifier, photo: false, generator: true),
+        .init(id: NativeArchitecture.pbrFlowUNetV23Identifier, photo: false, generator: true),
+        .init(id: NativeArchitecture.pbrCascadeBaseV23Identifier, photo: false, generator: true),
+        .init(id: NativeArchitecture.pbrCascadeRefinerV23Identifier, photo: false, generator: true),
         .init(id: NativeArchitecture.missingMapsCompactIdentifier, photo: false, missingMaps: true),
         .init(id: NativeArchitecture.identifier, photo: false),
         .init(id: NativeArchitecture.residualV2Identifier, photo: false),

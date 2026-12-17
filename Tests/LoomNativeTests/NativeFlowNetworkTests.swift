@@ -30,33 +30,40 @@ final class NativeFlowNetworkTests: XCTestCase {
     }
 
     func testAllSixFlowV2ContractsShapesZeroInitAndRejections() throws {
-        let validPairs: [(NativeModelProduct, String, Int, Int, Bool, Bool)] = [
-            (.diffuseFlowV2, NativeArchitecture.diffuseFlowUNetV2Identifier, 4, 64, false, false),
-            (.diffuseFlowV2, NativeArchitecture.diffuseCascadeBaseV2Identifier, 4, 32, false, false),
-            (.diffuseCascadeRefinerV2, NativeArchitecture.diffuseCascadeRefinerV2Identifier, 7, 32, false, false),
-            (.pbrFlowV2, NativeArchitecture.pbrFlowUNetV2Identifier, 9, 64, false, false),
-            (.pbrFlowV2, NativeArchitecture.pbrCascadeBaseV2Identifier, 9, 32, false, false),
-            (.pbrCascadeRefinerV2, NativeArchitecture.pbrCascadeRefinerV2Identifier, 17, 32, false, false),
-            (.diffuseFlowV2, NativeArchitecture.diffuseFlowUNetV21Identifier, 4, 64, true, false),
-            (.diffuseFlowV2, NativeArchitecture.diffuseCascadeBaseV21Identifier, 4, 32, true, false),
-            (.diffuseCascadeRefinerV2, NativeArchitecture.diffuseCascadeRefinerV21Identifier, 7, 32, true, false),
-            (.pbrFlowV2, NativeArchitecture.pbrFlowUNetV21Identifier, 9, 64, true, false),
-            (.pbrFlowV2, NativeArchitecture.pbrCascadeBaseV21Identifier, 9, 32, true, false),
-            (.pbrCascadeRefinerV2, NativeArchitecture.pbrCascadeRefinerV21Identifier, 17, 32, true, false),
-            (.diffuseFlowV2, NativeArchitecture.diffuseFlowUNetV22Identifier, 4, 64, false, true),
-            (.diffuseFlowV2, NativeArchitecture.diffuseCascadeBaseV22Identifier, 4, 32, false, true),
-            (.diffuseCascadeRefinerV2, NativeArchitecture.diffuseCascadeRefinerV22Identifier, 7, 32, false, true),
-            (.pbrFlowV2, NativeArchitecture.pbrFlowUNetV22Identifier, 9, 64, false, true),
-            (.pbrFlowV2, NativeArchitecture.pbrCascadeBaseV22Identifier, 9, 32, false, true),
-            (.pbrCascadeRefinerV2, NativeArchitecture.pbrCascadeRefinerV22Identifier, 17, 32, false, true)
+        let validPairs: [(NativeModelProduct, String, Int, Int, Bool, Bool, Bool)] = [
+            (.diffuseFlowV2, NativeArchitecture.diffuseFlowUNetV2Identifier, 4, 64, false, false, false),
+            (.diffuseFlowV2, NativeArchitecture.diffuseCascadeBaseV2Identifier, 4, 32, false, false, false),
+            (.diffuseCascadeRefinerV2, NativeArchitecture.diffuseCascadeRefinerV2Identifier, 7, 32, false, false, false),
+            (.pbrFlowV2, NativeArchitecture.pbrFlowUNetV2Identifier, 9, 64, false, false, false),
+            (.pbrFlowV2, NativeArchitecture.pbrCascadeBaseV2Identifier, 9, 32, false, false, false),
+            (.pbrCascadeRefinerV2, NativeArchitecture.pbrCascadeRefinerV2Identifier, 17, 32, false, false, false),
+            (.diffuseFlowV2, NativeArchitecture.diffuseFlowUNetV21Identifier, 4, 64, true, false, false),
+            (.diffuseFlowV2, NativeArchitecture.diffuseCascadeBaseV21Identifier, 4, 32, true, false, false),
+            (.diffuseCascadeRefinerV2, NativeArchitecture.diffuseCascadeRefinerV21Identifier, 7, 32, true, false, false),
+            (.pbrFlowV2, NativeArchitecture.pbrFlowUNetV21Identifier, 9, 64, true, false, false),
+            (.pbrFlowV2, NativeArchitecture.pbrCascadeBaseV21Identifier, 9, 32, true, false, false),
+            (.pbrCascadeRefinerV2, NativeArchitecture.pbrCascadeRefinerV21Identifier, 17, 32, true, false, false),
+            (.diffuseFlowV2, NativeArchitecture.diffuseFlowUNetV22Identifier, 4, 64, false, true, false),
+            (.diffuseFlowV2, NativeArchitecture.diffuseCascadeBaseV22Identifier, 4, 32, false, true, false),
+            (.diffuseCascadeRefinerV2, NativeArchitecture.diffuseCascadeRefinerV22Identifier, 7, 32, false, true, false),
+            (.pbrFlowV2, NativeArchitecture.pbrFlowUNetV22Identifier, 9, 64, false, true, false),
+            (.pbrFlowV2, NativeArchitecture.pbrCascadeBaseV22Identifier, 9, 32, false, true, false),
+            (.pbrCascadeRefinerV2, NativeArchitecture.pbrCascadeRefinerV22Identifier, 17, 32, false, true, false),
+            (.diffuseFlowV2, NativeArchitecture.diffuseFlowUNetV23Identifier, 4, 64, false, false, true),
+            (.diffuseFlowV2, NativeArchitecture.diffuseCascadeBaseV23Identifier, 4, 32, false, false, true),
+            (.diffuseCascadeRefinerV2, NativeArchitecture.diffuseCascadeRefinerV23Identifier, 7, 32, false, false, true),
+            (.pbrFlowV2, NativeArchitecture.pbrFlowUNetV23Identifier, 9, 64, false, false, true),
+            (.pbrFlowV2, NativeArchitecture.pbrCascadeBaseV23Identifier, 9, 32, false, false, true),
+            (.pbrCascadeRefinerV2, NativeArchitecture.pbrCascadeRefinerV23Identifier, 17, 32, false, false, true)
         ]
 
-        for (product, id, expectedInputCh, expectedMinGrid, expectedV21, expectedV22) in validPairs {
+        for (product, id, expectedInputCh, expectedMinGrid, expectedV21, expectedV22, expectedV23) in validPairs {
             let arch = try NativeArchitecture(mapKind: product.rawValue, width: 16, blocks: 1, identifier: id)
             XCTAssertTrue(arch.isGenerator)
             XCTAssertTrue(arch.isFlowV2)
             XCTAssertEqual(arch.isFlowV21, expectedV21)
             XCTAssertEqual(arch.isFlowV22, expectedV22)
+            XCTAssertEqual(arch.isFlowV23, expectedV23)
             XCTAssertTrue(arch.usesLinearOutput)
             XCTAssertEqual(arch.product.inputChannels, expectedInputCh)
             XCTAssertEqual(arch.outputChannels, product.isPBRGenerator ? 8 : 3)
@@ -67,15 +74,27 @@ final class NativeFlowNetworkTests: XCTestCase {
             XCTAssertFalse(arch.supportsGrid(height: expectedMinGrid + 4, width: expectedMinGrid + 4))
 
             let descriptor = arch.descriptor
-            let expectedSampler = expectedV22
-                ? "rectified-flow-heun-v2.2"
-                : (expectedV21 ? "rectified-flow-heun-v2.1" : "rectified-flow-heun-v2")
-            let expectedVarianceScaling = expectedV21 || expectedV22
+            let expectedSampler = expectedV23
+                ? "rectified-flow-heun-v2.3"
+                : (expectedV22
+                    ? "rectified-flow-heun-v2.2"
+                    : (expectedV21 ? "rectified-flow-heun-v2.1" : "rectified-flow-heun-v2"))
+            let expectedVarianceScaling = expectedV21 || expectedV22 || expectedV23
             XCTAssertEqual(descriptor["sampler"] as? String, expectedSampler)
             XCTAssertEqual(descriptor["residual_scaling"] as? String, expectedVarianceScaling ? "inv-sqrt-2-v1" : "none")
             XCTAssertEqual(descriptor["skip_projection"] as? String, expectedVarianceScaling ? "pre-norm1-v1" : "raw-v1")
             XCTAssertNotEqual(descriptor["input"] as? String, "NCHW float32 noisy sRGB mixture plus time")
-            if expectedV22 {
+            if expectedV23 {
+                XCTAssertEqual(descriptor["patch_size"] as? Int, 1)
+                let expectedParam = arch.flowSpec?.usesConditioningResidual == true
+                    ? "edm-velocity-cond-residual-v1"
+                    : "edm-velocity-v1"
+                XCTAssertEqual(descriptor["prediction_parameterization"] as? String, expectedParam)
+                XCTAssertEqual(descriptor["edm_sigma_data"] as? Double ?? 0, 0.5, accuracy: 1e-6)
+                XCTAssertEqual(descriptor["loss_weighting"] as? String, "edm-velocity-snr-v1")
+                XCTAssertEqual(descriptor["axial_context"] as? String, "toroidal-row-col-global-v1")
+                XCTAssertNil(descriptor["velocity_denom_min"])
+            } else if expectedV22 {
                 XCTAssertEqual(descriptor["patch_size"] as? Int, 1)
                 XCTAssertEqual(descriptor["prediction_parameterization"] as? String, "velocity-v1")
                 XCTAssertNil(descriptor["velocity_denom_min"])
@@ -100,6 +119,14 @@ final class NativeFlowNetworkTests: XCTestCase {
                 XCTAssertTrue(weights["middle.0.time.weight"]!.values.allSatisfy { $0 == 0 })
             } else {
                 XCTAssertFalse(weights["middle.0.time.weight"]!.values.allSatisfy { $0 == 0 })
+            }
+            if expectedV23 {
+                XCTAssertTrue(weights["middle.0.axial.out.weight"]!.values.allSatisfy { $0 == 0 })
+                XCTAssertTrue(weights["middle.0.axial.out.bias"]!.values.allSatisfy { $0 == 0 })
+                XCTAssertTrue(weights["middle.0.axial.norm.weight"]!.values.allSatisfy { $0 == 1 })
+                XCTAssertTrue(weights["middle.0.axial.norm.bias"]!.values.allSatisfy { $0 == 0 })
+                XCTAssertEqual(Array(weights["middle.0.axial.row.weight"]?.shape.dropFirst(2) ?? []), [3, 1])
+                XCTAssertEqual(Array(weights["middle.0.axial.col.weight"]?.shape.dropFirst(2) ?? []), [1, 3])
             }
             XCTAssertTrue(weights["encoder.0.norm1.weight"]!.values.allSatisfy { $0 == 1 })
             XCTAssertTrue(weights["encoder.0.norm1.bias"]!.values.allSatisfy { $0 == 0 })
@@ -129,6 +156,8 @@ final class NativeFlowNetworkTests: XCTestCase {
             identifier: NativeArchitecture.pbrFlowUNetV21Identifier))
         XCTAssertThrowsError(try NativeArchitecture(mapKind: NativeModelProduct.diffuseFlowV2.rawValue, width: 16, blocks: 1,
             identifier: NativeArchitecture.pbrFlowUNetV22Identifier))
+        XCTAssertThrowsError(try NativeArchitecture(mapKind: NativeModelProduct.diffuseFlowV2.rawValue, width: 16, blocks: 1,
+            identifier: NativeArchitecture.pbrFlowUNetV23Identifier))
     }
 
     func testMPSGraphAndCoreMLParityAcrossAllSixFlowV2Architectures() throws {
@@ -151,7 +180,13 @@ final class NativeFlowNetworkTests: XCTestCase {
             (.diffuseCascadeRefinerV2, NativeArchitecture.diffuseCascadeRefinerV22Identifier, 32, 64),
             (.pbrFlowV2, NativeArchitecture.pbrFlowUNetV22Identifier, 64, 64),
             (.pbrFlowV2, NativeArchitecture.pbrCascadeBaseV22Identifier, 32, 64),
-            (.pbrCascadeRefinerV2, NativeArchitecture.pbrCascadeRefinerV22Identifier, 32, 64)
+            (.pbrCascadeRefinerV2, NativeArchitecture.pbrCascadeRefinerV22Identifier, 32, 64),
+            (.diffuseFlowV2, NativeArchitecture.diffuseFlowUNetV23Identifier, 64, 128),
+            (.diffuseFlowV2, NativeArchitecture.diffuseCascadeBaseV23Identifier, 32, 64),
+            (.diffuseCascadeRefinerV2, NativeArchitecture.diffuseCascadeRefinerV23Identifier, 32, 64),
+            (.pbrFlowV2, NativeArchitecture.pbrFlowUNetV23Identifier, 64, 64),
+            (.pbrFlowV2, NativeArchitecture.pbrCascadeBaseV23Identifier, 32, 64),
+            (.pbrCascadeRefinerV2, NativeArchitecture.pbrCascadeRefinerV23Identifier, 32, 64)
         ]
 
         let options = try NativeTrainingOptions(scalarLoss: .flowVelocityMSEV2)
@@ -179,7 +214,9 @@ final class NativeFlowNetworkTests: XCTestCase {
             config.computeUnits = .cpuOnly
             let mlModel = try MLModel(contentsOf: compiled, configuration: config)
 
-            let testTimes: [Float] = arch.isFlowV21 ? [0.37, 0.98] : [0.37]
+            let testTimes: [Float] = arch.isFlowV23
+                ? [0.0, 0.37, 0.98]
+                : (arch.isFlowV21 ? [0.37, 0.98] : [0.37])
             for timeValue in testTimes {
                 var input = baseInput
                 for p in 0..<area {
@@ -734,5 +771,181 @@ final class NativeFlowNetworkTests: XCTestCase {
         let mod4Means = (0..<4).map { mod4Sums[$0] / Double(mod4Counts[$0]) }
         let blockingRatio = (mod4Means.max() ?? 1) / max(1e-6, mod4Means.min() ?? 1)
         XCTAssertLessThan(blockingRatio, 1.5, "v2.2 must not exhibit 4px patch boundary blocking (mod4Means=\(mod4Means), ratio=\(blockingRatio))")
+    }
+
+    func testCircularWrapEquivarianceAndRefinerStep0IdentityForFlowV23() throws {
+        try requireGPU()
+        func rollNCHW(_ tensor: [Float], channels: Int, height: Int, width: Int, dx: Int, dy: Int) -> [Float] {
+            let area = height * width
+            var out = [Float](repeating: 0, count: channels * area)
+            for c in 0..<channels {
+                for y in 0..<height {
+                    let sy = (y - dy % height + height) % height
+                    for x in 0..<width {
+                        let sx = (x - dx % width + width) % width
+                        out[c * area + y * width + x] = tensor[c * area + sy * width + sx]
+                    }
+                }
+            }
+            return out
+        }
+        let options = try NativeTrainingOptions(scalarLoss: .flowVelocityMSEV2)
+        for (product, id, side, dx, dy) in [
+            (NativeModelProduct.diffuseFlowV2, NativeArchitecture.diffuseFlowUNetV23Identifier, 128, 64, 64),
+            (NativeModelProduct.diffuseFlowV2, NativeArchitecture.diffuseCascadeBaseV23Identifier, 32, 16, 16),
+            (NativeModelProduct.diffuseCascadeRefinerV2, NativeArchitecture.diffuseCascadeRefinerV23Identifier, 32, 16, 16)
+        ] {
+            let arch = try NativeArchitecture(mapKind: product.rawValue, width: 16, blocks: 1, identifier: id)
+            let weights = perturbedWeights(architecture: arch, seed: 707)
+            let session = try NativeTrainingSession(architecture: arch, options: options, seed: 1, weights: weights)
+
+            let inChannels = arch.product.inputChannels
+            let area = side * side
+            var input = [Float](repeating: 0, count: inChannels * area)
+            for c in 0..<(inChannels - 1) {
+                for p in 0..<area {
+                    input[c * area + p] = sin(Float(p * (c + 1)) * 0.05) * 0.8
+                }
+            }
+            for p in 0..<area {
+                input[(inChannels - 1) * area + p] = 0.41
+            }
+
+            let direct = try session.predict(input: input, batchSize: 1, height: side, width: side)
+            var rolledIn = rollNCHW(input, channels: inChannels - 1, height: side, width: side, dx: dx, dy: dy)
+            rolledIn.append(contentsOf: [Float](repeating: 0.41, count: area))
+            let fromRolled = try session.predict(input: rolledIn, batchSize: 1, height: side, width: side)
+            let expectedRolled = rollNCHW(direct, channels: arch.outputChannels, height: side, width: side, dx: dx, dy: dy)
+            let maxDiff = zip(fromRolled, expectedRolled).map { abs($0 - $1) }.max() ?? 1
+            XCTAssertLessThan(maxDiff, 1e-4, "Toroidal wrap equivariance failed for \(id) (maxDiff=\(maxDiff))")
+        }
+
+        // Verify v2.3 Refiner analytic step-0 identity: at F = 0 and t = 0, x0 + v_pred == cond
+        let refArch = try NativeArchitecture(mapKind: NativeModelProduct.diffuseCascadeRefinerV2.rawValue,
+                                             width: 16, blocks: 1,
+                                             identifier: NativeArchitecture.diffuseCascadeRefinerV23Identifier)
+        let refSession = try NativeTrainingSession(architecture: refArch, options: options, seed: 55)
+        let side = 32, area = side * side
+        var x0 = [Float](repeating: 0, count: 3 * area)
+        var cond = [Float](repeating: 0, count: 3 * area)
+        for i in 0..<(3 * area) {
+            x0[i] = sin(Float(i) * 0.13)
+            cond[i] = cos(Float(i) * 0.07) * 0.6
+        }
+        let refInput = x0 + cond + [Float](repeating: 0, count: area)
+        let vPred = try refSession.predict(input: refInput, batchSize: 1, height: side, width: side)
+        let reconstructed = zip(x0, vPred).map(+)
+        let condErr = zip(reconstructed, cond).map { abs($0 - $1) }.max() ?? 1
+        XCTAssertLessThan(condErr, 1e-5, "v2.3 Refiner step-0 identity x0 + v(t=0) must equal cond (err=\(condErr))")
+    }
+
+    func testFlowV23SingleStepUnclippedLearnsStructuredBricksAndRowCoherence() throws {
+        try requireGPU()
+        let arch = try NativeArchitecture(mapKind: NativeModelProduct.diffuseFlowV2.rawValue,
+                                          width: 16, blocks: 1,
+                                          identifier: NativeArchitecture.diffuseFlowUNetV23Identifier)
+        let options = try NativeTrainingOptions(
+            optimizer: "adamw", weightDecay: 0.01, beta1: 0.9, beta2: 0.999,
+            gradientClipNorm: 0, gradientClipPolicy: "off",
+            scalarLoss: .flowVelocityMSEV2, excludeNormAndBiasFromWeightDecay: true, emaDecay: 0.99
+        )
+        let session = try NativeTrainingSession(architecture: arch, options: options, seed: 101)
+
+        let side = 64
+        let area = side * side
+        // Running-bond masonry pattern (brick interior + horizontal/vertical mortar courses)
+        var clean = [Float](repeating: 0, count: 3 * area)
+        for y in 0..<side {
+            let course = y / 16
+            let yInCourse = y % 16
+            let shiftX = (course % 2 == 1) ? 16 : 0
+            for x in 0..<side {
+                let xInBrick = (x + shiftX) % 32
+                let isMortar = yInCourse < 2 || xInBrick < 2
+                let r: Float = isMortar ? 0.35 : 0.72
+                let g: Float = isMortar ? 0.30 : -0.32
+                let b: Float = isMortar ? 0.24 : -0.45
+                clean[0 * area + y * side + x] = r
+                clean[1 * area + y * side + x] = g
+                clean[2 * area + y * side + x] = b
+            }
+        }
+
+        var rng = NativeRandom(state: 9001)
+        func nextUnit() -> Float {
+            Float(rng.next() >> 40) / 16_777_216.0
+        }
+        func normalNoise(count: Int) -> [Float] {
+            var out = [Float](repeating: 0, count: count)
+            var idx = 0
+            while idx < count {
+                let u1 = max(1e-7, nextUnit())
+                let u2 = nextUnit()
+                let mag = sqrt(-2.0 * log(u1))
+                let z0 = mag * cos(2 * .pi * u2)
+                let z1 = mag * sin(2 * .pi * u2)
+                out[idx] = z0
+                if idx + 1 < count { out[idx + 1] = z1 }
+                idx += 2
+            }
+            return out
+        }
+
+        var initialLosses: [Double] = []
+        var finalLosses: [Double] = []
+        var maxGradNorm = 0.0
+        let totalSteps = 240
+        for step in 0..<totalSteps {
+            let u = max(0.01, min(0.99, (Float(step % 14) + nextUnit()) / 14.0))
+            let t = u / (u + 1.5 * (1 - u))
+            let x0 = normalNoise(count: 3 * area)
+            var xt = [Float](repeating: 0, count: 4 * area)
+            var vTarget = [Float](repeating: 0, count: 3 * area)
+            for i in 0..<(3 * area) {
+                xt[i] = x0[i] + t * (clean[i] - x0[i])
+                vTarget[i] = clean[i] - x0[i]
+            }
+            for p in 0..<area { xt[3 * area + p] = t }
+
+            let result = try session.trainStep(input: xt, target: vTarget,
+                                               batchSize: 1, height: side, width: side, learningRate: 1e-3)
+            XCTAssertTrue(result.loss.isFinite && result.gradientNorm.isFinite)
+            maxGradNorm = max(maxGradNorm, result.gradientNorm)
+            if step < 10 { initialLosses.append(result.loss) }
+            if step >= totalSteps - 20 { finalLosses.append(result.loss) }
+        }
+
+        let initialMean = initialLosses.reduce(0, +) / Double(initialLosses.count)
+        let finalMean = finalLosses.reduce(0, +) / Double(finalLosses.count)
+        XCTAssertLessThan(maxGradNorm, 25.0, "Unclipped v2.3 training must remain smooth (maxGradNorm=\(maxGradNorm))")
+        XCTAssertLessThan(finalMean, 0.35, "Flow v2.3 single-step loss must drop sharply (got \(finalMean))")
+        XCTAssertLessThan(finalMean, initialMean * 0.5, "Flow v2.3 loss must decrease sharply (init=\(initialMean), final=\(finalMean))")
+
+        // Generate 16-step Heun sample using EMA weights
+        var x = normalNoise(count: 3 * area)
+        let steps = 16
+        for i in 0..<steps {
+            let u0 = Float(i) / Float(steps)
+            let u1 = Float(i + 1) / Float(steps)
+            let t0 = u0 / (u0 + 1.5 * (1 - u0))
+            let t1 = i + 1 == steps ? 1.0 : u1 / (u1 + 1.5 * (1 - u1))
+            let dt = t1 - t0
+            let v0 = try session.predict(input: x + [Float](repeating: t0, count: area),
+                                         batchSize: 1, height: side, width: side, useEMA: true)
+            let xE = zip(x, v0).map { $0 + dt * $1 }
+            if i + 1 < steps {
+                let v1 = try session.predict(input: xE + [Float](repeating: t1, count: area),
+                                             batchSize: 1, height: side, width: side, useEMA: true)
+                for j in x.indices { x[j] += 0.5 * dt * (v0[j] + v1[j]) }
+            } else {
+                x = xE
+            }
+        }
+        XCTAssertTrue(x.allSatisfy(\.isFinite))
+        // Horizontal course signal vs vertical signal in red-green difference: bricks run horizontally
+        let rg = (0..<area).map { x[0 * area + $0] - x[1 * area + $0] }
+        let rgMin = rg.min() ?? 0
+        let rgMax = rg.max() ?? 0
+        XCTAssertGreaterThan(rgMax - rgMin, 0.25, "v2.3 sample must separate brick faces from mortar (span=\(rgMax - rgMin))")
     }
 }

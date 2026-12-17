@@ -8,6 +8,30 @@ extension MPSGraph {
         return mean(of: multiplication(residual, residual, name: nil), axes: [0, 1, 2, 3], name: nil)
     }
 
+    /// EDM-preconditioned velocity SNR loss: multiplies velocity MSE by
+    /// `((1 - t)^2 + t^2 * sigma_data^2) / sigma_data^2`, which is algebraically
+    /// identical to unit-variance `||F(x_in, t) - y_target||^2` across `t in [0, 1]`.
+    func flowEDMVelocityMSELoss(input: MPSGraphTensor, prediction: MPSGraphTensor, target: MPSGraphTensor,
+                                spatialChannels: Int, sigmaData: Float) -> MPSGraphTensor {
+        let shape = input.shape!.map(\.intValue)
+        let batch = shape[0], height = shape[2], width = shape[3]
+        let timePlane = sliceTensor(input, starts: [0, NSNumber(value: spatialChannels), 0, 0],
+                                    ends: [batch, spatialChannels + 1, height, width].map(NSNumber.init(value:)),
+                                    strides: [1, 1, 1, 1], name: nil)
+        let tScalar = mean(of: timePlane, axes: [2, 3], name: nil)
+        let oneMinusT = subtraction(scalar(1), tScalar, name: nil)
+        let sigmaSq = Double(sigmaData * sigmaData)
+        let denomSq = addition(
+            multiplication(oneMinusT, oneMinusT, name: nil),
+            scaled(multiplication(tScalar, tScalar, name: nil), sigmaSq),
+            name: nil
+        )
+        let weight = scaled(denomSq, 1.0 / sigmaSq)
+        let residual = subtraction(prediction, target, name: nil)
+        let squared = multiplication(residual, residual, name: nil)
+        return mean(of: multiplication(weight, squared, name: nil), axes: [0, 1, 2, 3], name: nil)
+    }
+
     /// Opt-in squared error for original pixels and signed differences across
     /// short and broad native offsets. No target resampling, normalization or
     /// variance/sharpness reward. Legacy linear-detail-v1 is unchanged.

@@ -15,6 +15,9 @@ public enum NativeFlowNetwork {
         public let usesVarianceScaling: Bool
         public let usesConditioningResidual: Bool
         public let velocityDenomMin: Float
+        public let usesEDMPreconditioning: Bool
+        public let edmSigmaData: Float
+        public let axialContextMinLevel: Int?
         public let groups: Int = 8
         public let attentionHeads: Int = 4
         public let timeFreqCount: Int = 32
@@ -23,11 +26,18 @@ public enum NativeFlowNetwork {
         public var downsampleCount: Int { max(0, channelMultipliers.count - 1) }
         public var gridMultiple: Int { patchSize * (1 << downsampleCount) }
         public var minimumGridSize: Int { max(32, gridMultiple) }
+        public func hasAxialContext(atLevel level: Int) -> Bool {
+            guard let minLevel = axialContextMinLevel else { return false }
+            return level >= minLevel
+        }
+        public var hasBottleneckAxialContext: Bool { axialContextMinLevel != nil }
 
         public init(dataChannels: Int, conditioningChannels: Int, patchSize: Int,
                     channelMultipliers: [Int], useBottleneckAttention: Bool,
                     usesXPrediction: Bool = false, usesVarianceScaling: Bool = false,
-                    usesConditioningResidual: Bool = false, velocityDenomMin: Float = 0.05) {
+                    usesConditioningResidual: Bool = false, velocityDenomMin: Float = 0.05,
+                    usesEDMPreconditioning: Bool = false, edmSigmaData: Float = 0.5,
+                    axialContextMinLevel: Int? = nil) {
             self.dataChannels = dataChannels
             self.conditioningChannels = conditioningChannels
             self.patchSize = patchSize
@@ -37,6 +47,9 @@ public enum NativeFlowNetwork {
             self.usesVarianceScaling = usesVarianceScaling
             self.usesConditioningResidual = usesConditioningResidual
             self.velocityDenomMin = velocityDenomMin
+            self.usesEDMPreconditioning = usesEDMPreconditioning
+            self.edmSigmaData = edmSigmaData
+            self.axialContextMinLevel = axialContextMinLevel
         }
     }
 
@@ -108,6 +121,36 @@ public enum NativeFlowNetwork {
             Spec(dataChannels: 8, conditioningChannels: 8, patchSize: 1,
                  channelMultipliers: [1, 1, 2, 3, 4], useBottleneckAttention: false,
                  usesXPrediction: false, usesVarianceScaling: true, usesConditioningResidual: false)
+        case NativeArchitecture.diffuseFlowUNetV23Identifier:
+            Spec(dataChannels: 3, conditioningChannels: 0, patchSize: 1,
+                 channelMultipliers: [1, 1, 2, 3, 4, 4, 4], useBottleneckAttention: true,
+                 usesXPrediction: false, usesVarianceScaling: true, usesConditioningResidual: false,
+                 usesEDMPreconditioning: true, edmSigmaData: 0.5, axialContextMinLevel: 3)
+        case NativeArchitecture.diffuseCascadeBaseV23Identifier:
+            Spec(dataChannels: 3, conditioningChannels: 0, patchSize: 1,
+                 channelMultipliers: [1, 2, 3, 4, 4], useBottleneckAttention: true,
+                 usesXPrediction: false, usesVarianceScaling: true, usesConditioningResidual: false,
+                 usesEDMPreconditioning: true, edmSigmaData: 0.5, axialContextMinLevel: 2)
+        case NativeArchitecture.diffuseCascadeRefinerV23Identifier:
+            Spec(dataChannels: 3, conditioningChannels: 3, patchSize: 1,
+                 channelMultipliers: [1, 1, 2, 3, 4], useBottleneckAttention: false,
+                 usesXPrediction: false, usesVarianceScaling: true, usesConditioningResidual: true,
+                 usesEDMPreconditioning: true, edmSigmaData: 0.5, axialContextMinLevel: 2)
+        case NativeArchitecture.pbrFlowUNetV23Identifier:
+            Spec(dataChannels: 8, conditioningChannels: 0, patchSize: 1,
+                 channelMultipliers: [1, 1, 2, 3, 4, 4, 4], useBottleneckAttention: true,
+                 usesXPrediction: false, usesVarianceScaling: true, usesConditioningResidual: false,
+                 usesEDMPreconditioning: true, edmSigmaData: 0.5, axialContextMinLevel: 3)
+        case NativeArchitecture.pbrCascadeBaseV23Identifier:
+            Spec(dataChannels: 8, conditioningChannels: 0, patchSize: 1,
+                 channelMultipliers: [1, 2, 3, 4, 4], useBottleneckAttention: true,
+                 usesXPrediction: false, usesVarianceScaling: true, usesConditioningResidual: false,
+                 usesEDMPreconditioning: true, edmSigmaData: 0.5, axialContextMinLevel: 2)
+        case NativeArchitecture.pbrCascadeRefinerV23Identifier:
+            Spec(dataChannels: 8, conditioningChannels: 8, patchSize: 1,
+                 channelMultipliers: [1, 1, 2, 3, 4], useBottleneckAttention: false,
+                 usesXPrediction: false, usesVarianceScaling: true, usesConditioningResidual: true,
+                 usesEDMPreconditioning: true, edmSigmaData: 0.5, axialContextMinLevel: 2)
         default:
             nil
         }
@@ -122,9 +165,12 @@ public enum NativeFlowNetwork {
         let tDim = width * 4
         let patchArea = spec.patchSize * spec.patchSize
 
-        func convolution(_ name: String, _ incoming: Int, _ outgoing: Int, kernel: Int = 1) {
-            shapes[name + ".weight"] = [outgoing, incoming, kernel, kernel]
+        func convolution(_ name: String, _ incoming: Int, _ outgoing: Int, kernelH: Int, kernelW: Int) {
+            shapes[name + ".weight"] = [outgoing, incoming, kernelH, kernelW]
             shapes[name + ".bias"] = [1, outgoing, 1, 1]
+        }
+        func convolution(_ name: String, _ incoming: Int, _ outgoing: Int, kernel: Int = 1) {
+            convolution(name, incoming, outgoing, kernelH: kernel, kernelW: kernel)
         }
         func norm(_ name: String, _ channels: Int) {
             shapes[name + ".weight"] = [1, channels, 1, 1]
@@ -140,6 +186,13 @@ public enum NativeFlowNetwork {
                 convolution(name + ".skip", inC, outC, kernel: 1)
             }
         }
+        func axialContext(_ prefix: String, _ channels: Int) {
+            norm(prefix + ".axial.norm", channels)
+            convolution(prefix + ".axial.row", channels, channels, kernelH: 3, kernelW: 1)
+            convolution(prefix + ".axial.col", channels, channels, kernelH: 1, kernelW: 3)
+            convolution(prefix + ".axial.global", channels, channels, kernel: 1)
+            convolution(prefix + ".axial.out", channels, channels, kernel: 1)
+        }
 
         convolution("time.fc1", spec.timeInputDim, tDim, kernel: 1)
         convolution("time.fc2", tDim, tDim, kernel: 1)
@@ -150,6 +203,9 @@ public enum NativeFlowNetwork {
         for level in 0..<levelCount {
             let outC = width * spec.channelMultipliers[level]
             resBlock("encoder.\(level)", currentC, outC)
+            if spec.hasAxialContext(atLevel: level) {
+                axialContext("encoder.\(level)", outC)
+            }
             currentC = outC
             if level < levelCount - 1 {
                 convolution("down.\(level)", outC, outC, kernel: 2)
@@ -158,12 +214,18 @@ public enum NativeFlowNetwork {
 
         let midC = currentC
         resBlock("middle.0", midC, midC)
+        if spec.hasBottleneckAxialContext {
+            axialContext("middle.0", midC)
+        }
         if spec.useBottleneckAttention {
             norm("middle.attn.norm", midC)
             convolution("middle.attn.qkv", midC, midC * 3, kernel: 1)
             convolution("middle.attn.proj", midC, midC, kernel: 1)
         }
         resBlock("middle.1", midC, midC)
+        if spec.hasBottleneckAxialContext {
+            axialContext("middle.1", midC)
+        }
 
         for level in (0..<levelCount).reversed() {
             let levelC = width * spec.channelMultipliers[level]
@@ -172,6 +234,9 @@ public enum NativeFlowNetwork {
                 convolution("up.\(level)", prevC, levelC, kernel: 3)
             }
             resBlock("decoder.\(level)", 2 * levelC, levelC)
+            if spec.hasAxialContext(atLevel: level) {
+                axialContext("decoder.\(level)", levelC)
+            }
         }
 
         norm("output.norm", width)
@@ -187,27 +252,45 @@ public enum NativeFlowNetwork {
             names.append(prefix + ".conv2")
             if hasSkip { names.append(prefix + ".skip") }
         }
+        func appendAxialContext(_ prefix: String) {
+            names.append(prefix + ".axial.row")
+            names.append(prefix + ".axial.col")
+            names.append(prefix + ".axial.global")
+            names.append(prefix + ".axial.out")
+        }
         let levelCount = spec.channelMultipliers.count
         var currentMult = 1
         for level in 0..<levelCount {
             let outMult = spec.channelMultipliers[level]
             appendResBlock("encoder.\(level)", hasSkip: currentMult != outMult)
+            if spec.hasAxialContext(atLevel: level) {
+                appendAxialContext("encoder.\(level)")
+            }
             currentMult = outMult
             if level < levelCount - 1 {
                 names.append("down.\(level)")
             }
         }
         appendResBlock("middle.0", hasSkip: false)
+        if spec.hasBottleneckAxialContext {
+            appendAxialContext("middle.0")
+        }
         if spec.useBottleneckAttention {
             names.append("middle.attn.qkv")
             names.append("middle.attn.proj")
         }
         appendResBlock("middle.1", hasSkip: false)
+        if spec.hasBottleneckAxialContext {
+            appendAxialContext("middle.1")
+        }
         for level in (0..<levelCount).reversed() {
             if level < levelCount - 1 {
                 names.append("up.\(level)")
             }
             appendResBlock("decoder.\(level)", hasSkip: true)
+            if spec.hasAxialContext(atLevel: level) {
+                appendAxialContext("decoder.\(level)")
+            }
         }
         names.append("output")
         return names
@@ -232,6 +315,7 @@ public enum NativeFlowNetwork {
         if name.contains(".norm"), name.hasSuffix(".bias") { return Array(repeating: 0, count: count) }
         if name.hasSuffix(".conv2.bias")
             || name.hasSuffix(".proj.weight") || name.hasSuffix(".proj.bias")
+            || name.hasSuffix(".axial.out.weight") || name.hasSuffix(".axial.out.bias")
             || name.hasSuffix(".time.bias")
             || (architecture.flowSpec?.usesVarianceScaling == true && name.hasSuffix(".time.weight"))
             || name == "output.weight" || name == "output.bias" {
@@ -276,7 +360,7 @@ extension MPSGraph {
             return addition(c, parameters[name + ".bias"]!, name: nil)
         }
 
-        func circularPad1(_ x: MPSGraphTensor) -> MPSGraphTensor {
+        func circularPadH1(_ x: MPSGraphTensor) -> MPSGraphTensor {
             let shape = x.shape!.map(\.intValue)
             let b = shape[0], c = shape[1], h = shape[2], w = shape[3]
             let top = sliceTensor(x, starts: [0, 0, NSNumber(value: h - 1), 0],
@@ -285,15 +369,23 @@ extension MPSGraph {
             let bottom = sliceTensor(x, starts: [0, 0, 0, 0],
                                      ends: [NSNumber(value: b), NSNumber(value: c), 1, NSNumber(value: w)],
                                      strides: [1, 1, 1, 1], name: nil)
-            let paddedH = concatTensors([top, x, bottom], dimension: 2, name: nil)
-            let h2 = h + 2
-            let left = sliceTensor(paddedH, starts: [0, 0, 0, NSNumber(value: w - 1)],
-                                   ends: [NSNumber(value: b), NSNumber(value: c), NSNumber(value: h2), NSNumber(value: w)],
+            return concatTensors([top, x, bottom], dimension: 2, name: nil)
+        }
+
+        func circularPadW1(_ x: MPSGraphTensor) -> MPSGraphTensor {
+            let shape = x.shape!.map(\.intValue)
+            let b = shape[0], c = shape[1], h = shape[2], w = shape[3]
+            let left = sliceTensor(x, starts: [0, 0, 0, NSNumber(value: w - 1)],
+                                   ends: [NSNumber(value: b), NSNumber(value: c), NSNumber(value: h), NSNumber(value: w)],
                                    strides: [1, 1, 1, 1], name: nil)
-            let right = sliceTensor(paddedH, starts: [0, 0, 0, 0],
-                                    ends: [NSNumber(value: b), NSNumber(value: c), NSNumber(value: h2), 1],
+            let right = sliceTensor(x, starts: [0, 0, 0, 0],
+                                    ends: [NSNumber(value: b), NSNumber(value: c), NSNumber(value: h), 1],
                                     strides: [1, 1, 1, 1], name: nil)
-            return concatTensors([left, paddedH, right], dimension: 3, name: nil)
+            return concatTensors([left, x, right], dimension: 3, name: nil)
+        }
+
+        func circularPad1(_ x: MPSGraphTensor) -> MPSGraphTensor {
+            circularPadW1(circularPadH1(x))
         }
 
         func circularConv3x3(_ x: MPSGraphTensor, _ name: String) -> MPSGraphTensor {
@@ -356,6 +448,18 @@ extension MPSGraph {
             return spec.usesVarianceScaling ? scaled(sum, invSqrt2) : sum
         }
 
+        func axialContext(_ x: MPSGraphTensor, _ prefix: String) -> MPSGraphTensor {
+            let normed = groupNorm(x, prefix + ".axial.norm")
+            let rowAvg = mean(of: normed, axes: [3], name: nil)
+            let rowFeat = conv(circularPadH1(rowAvg), prefix + ".axial.row")
+            let colAvg = mean(of: normed, axes: [2], name: nil)
+            let colFeat = conv(circularPadW1(colAvg), prefix + ".axial.col")
+            let globalAvg = mean(of: normed, axes: [2, 3], name: nil)
+            let globalFeat = conv(globalAvg, prefix + ".axial.global")
+            let combined = silu(addition(addition(rowFeat, colFeat, name: nil), globalFeat, name: nil))
+            return addition(x, conv(combined, prefix + ".axial.out"), name: nil)
+        }
+
         func selfAttention(_ x: MPSGraphTensor, _ name: String) -> MPSGraphTensor {
             let shape = x.shape!.map(\.intValue)
             let b = shape[0], c = shape[1], hb = shape[2], wb = shape[3]
@@ -394,8 +498,55 @@ extension MPSGraph {
         let sinCos = concatTensors([sin(with: angles, name: nil), cos(with: angles, name: nil)], dimension: 1, name: nil)
         let timeEmbed = silu(conv(silu(conv(sinCos, "time.fc1")), "time.fc2"))
 
+        // EDM preconditioning input scaling (preserves O(1) variance across t in [0, 1])
+        struct EDMState {
+            let residual: MPSGraphTensor
+            let condData: MPSGraphTensor?
+            let oneMinusT: MPSGraphTensor
+            let sigmaSq: Double
+            let denomSq: MPSGraphTensor
+            let denom: MPSGraphTensor
+        }
+        let edmState: EDMState?
+        let unetSpatialInput: MPSGraphTensor
+        if spec.usesEDMPreconditioning {
+            let noisyData: MPSGraphTensor
+            let condData: MPSGraphTensor?
+            if spec.conditioningChannels > 0 {
+                noisyData = sliceTensor(spatial, starts: [0, 0, 0, 0],
+                                        ends: [batch, spec.dataChannels, height, gridWidth].map(NSNumber.init(value:)),
+                                        strides: [1, 1, 1, 1], name: nil)
+                condData = sliceTensor(spatial, starts: [0, NSNumber(value: spec.dataChannels), 0, 0],
+                                       ends: [batch, spec.spatialInputChannels, height, gridWidth].map(NSNumber.init(value:)),
+                                       strides: [1, 1, 1, 1], name: nil)
+            } else {
+                noisyData = spatial
+                condData = nil
+            }
+            let residualState: MPSGraphTensor = if spec.usesConditioningResidual, let condData {
+                subtraction(noisyData, multiplication(tScalar, condData, name: nil), name: nil)
+            } else {
+                noisyData
+            }
+            let oneMinusT = subtraction(scalar(1), tScalar, name: nil)
+            let sigmaSq = Double(spec.edmSigmaData * spec.edmSigmaData)
+            let denomSq = addition(
+                multiplication(oneMinusT, oneMinusT, name: nil),
+                scaled(multiplication(tScalar, tScalar, name: nil), sigmaSq),
+                name: nil
+            )
+            let denom = squareRoot(with: denomSq, name: nil)
+            let scaledNoisy = division(residualState, denom, name: nil)
+            unetSpatialInput = condData.map { concatTensors([scaledNoisy, $0], dimension: 1, name: nil) } ?? scaledNoisy
+            edmState = EDMState(residual: residualState, condData: condData, oneMinusT: oneMinusT,
+                                sigmaSq: sigmaSq, denomSq: denomSq, denom: denom)
+        } else {
+            unetSpatialInput = spatial
+            edmState = nil
+        }
+
         // Stem
-        let patched = spaceToDepth(spatial, blockSize: spec.patchSize)
+        let patched = spaceToDepth(unetSpatialInput, blockSize: spec.patchSize)
         var h = circularConv3x3(patched, "input")
         var currentC = width
         var skips: [MPSGraphTensor] = []
@@ -405,6 +556,9 @@ extension MPSGraph {
         for level in 0..<levelCount {
             let outC = width * spec.channelMultipliers[level]
             h = resBlock(h, timeEmbed: timeEmbed, "encoder.\(level)", inC: currentC, outC: outC)
+            if spec.hasAxialContext(atLevel: level) {
+                h = axialContext(h, "encoder.\(level)")
+            }
             currentC = outC
             skips.append(h)
             if level < levelCount - 1 {
@@ -414,10 +568,16 @@ extension MPSGraph {
 
         // Bottleneck
         h = resBlock(h, timeEmbed: timeEmbed, "middle.0", inC: currentC, outC: currentC)
+        if spec.hasBottleneckAxialContext {
+            h = axialContext(h, "middle.0")
+        }
         if spec.useBottleneckAttention {
             h = selfAttention(h, "middle.attn")
         }
         h = resBlock(h, timeEmbed: timeEmbed, "middle.1", inC: currentC, outC: currentC)
+        if spec.hasBottleneckAxialContext {
+            h = axialContext(h, "middle.1")
+        }
 
         // Decoder
         for level in (0..<levelCount).reversed() {
@@ -428,12 +588,26 @@ extension MPSGraph {
             let skipTensor = spec.usesVarianceScaling ? scaled(skips[level], invSqrt2) : skips[level]
             h = concatTensors([h, skipTensor], dimension: 1, name: nil)
             h = resBlock(h, timeEmbed: timeEmbed, "decoder.\(level)", inC: 2 * levelC, outC: levelC)
+            if spec.hasAxialContext(atLevel: level) {
+                h = axialContext(h, "decoder.\(level)")
+            }
         }
 
         // Output head
         h = circularConv3x3(silu(groupNorm(h, "output.norm")), "output")
         var output = depthToSpace(h, blockSize: spec.patchSize)
-        if spec.usesXPrediction {
+        if let edmState {
+            let cSkipR = division(subtraction(scaled(tScalar, edmState.sigmaSq), edmState.oneMinusT, name: nil),
+                                  edmState.denomSq, name: nil)
+            let skipTerm = multiplication(cSkipR, edmState.residual, name: nil)
+            let outTerm = multiplication(division(scalar(Double(spec.edmSigmaData)), edmState.denom, name: nil),
+                                         output, name: nil)
+            var velocity = addition(skipTerm, outTerm, name: nil)
+            if spec.usesConditioningResidual, let condData = edmState.condData {
+                velocity = addition(condData, velocity, name: nil)
+            }
+            output = velocity
+        } else if spec.usesXPrediction {
             let noisyData: MPSGraphTensor
             if spec.conditioningChannels > 0 {
                 noisyData = sliceTensor(spatial, starts: [0, 0, 0, 0],
