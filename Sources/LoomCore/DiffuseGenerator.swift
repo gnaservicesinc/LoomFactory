@@ -390,40 +390,68 @@ public struct DiffuseGeneratorSettings: Codable, Equatable, Sendable {
     }
 
     var primaryArchitecture: NativeArchitecture {
-        get throws {
-            if let issue = validationIssue { throw LoomError(issue) }
-            let product: NativeModelProduct
-            let identifier: String
-            switch (architectureMode, targetMode) {
-            case (.legacyCompact, _):
-                product = .diffuseGenerator
-                identifier = NativeArchitecture.diffuseFlowIdentifier
-            case (.singleStep, .diffuseOnly):
-                product = .diffuseFlowV2
-                identifier = NativeArchitecture.diffuseFlowUNetV2Identifier
-            case (.singleStep, .jointPBR):
-                product = .pbrFlowV2
-                identifier = NativeArchitecture.pbrFlowUNetV2Identifier
-            case (.cascaded, .diffuseOnly):
-                product = .diffuseFlowV2
-                identifier = NativeArchitecture.diffuseCascadeBaseV2Identifier
-            case (.cascaded, .jointPBR):
-                product = .pbrFlowV2
-                identifier = NativeArchitecture.pbrCascadeBaseV2Identifier
-            }
-            return try NativeArchitecture(mapKind: product.rawValue, width: width, blocks: blocks, identifier: identifier)
+        get throws { try primaryArchitecture(recordedIdentifier: nil) }
+    }
+
+    func primaryArchitecture(recordedIdentifier: String?) throws -> NativeArchitecture {
+        if let issue = validationIssue { throw LoomError(issue) }
+        let product: NativeModelProduct
+        let defaultIdentifier: String
+        switch (architectureMode, targetMode) {
+        case (.legacyCompact, _):
+            product = .diffuseGenerator
+            defaultIdentifier = NativeArchitecture.diffuseFlowIdentifier
+        case (.singleStep, .diffuseOnly):
+            product = .diffuseFlowV2
+            defaultIdentifier = NativeArchitecture.diffuseFlowUNetV21Identifier
+        case (.singleStep, .jointPBR):
+            product = .pbrFlowV2
+            defaultIdentifier = NativeArchitecture.pbrFlowUNetV21Identifier
+        case (.cascaded, .diffuseOnly):
+            product = .diffuseFlowV2
+            defaultIdentifier = NativeArchitecture.diffuseCascadeBaseV21Identifier
+        case (.cascaded, .jointPBR):
+            product = .pbrFlowV2
+            defaultIdentifier = NativeArchitecture.pbrCascadeBaseV21Identifier
         }
+        return try NativeArchitecture(mapKind: product.rawValue, width: width, blocks: blocks,
+                                      identifier: recordedIdentifier ?? defaultIdentifier)
     }
 
     var refinerArchitecture: NativeArchitecture? {
-        get throws {
-            if let issue = validationIssue { throw LoomError(issue) }
-            guard architectureMode == .cascaded else { return nil }
-            let product: NativeModelProduct = targetMode == .jointPBR ? .pbrCascadeRefinerV2 : .diffuseCascadeRefinerV2
-            let identifier = targetMode == .jointPBR
-                ? NativeArchitecture.pbrCascadeRefinerV2Identifier
-                : NativeArchitecture.diffuseCascadeRefinerV2Identifier
-            return try NativeArchitecture(mapKind: product.rawValue, width: refinerWidth, blocks: blocks, identifier: identifier)
+        get throws { try refinerArchitecture(recordedIdentifier: nil) }
+    }
+
+    func refinerArchitecture(recordedIdentifier: String?) throws -> NativeArchitecture? {
+        if let issue = validationIssue { throw LoomError(issue) }
+        guard architectureMode == .cascaded else { return nil }
+        let product: NativeModelProduct = targetMode == .jointPBR ? .pbrCascadeRefinerV2 : .diffuseCascadeRefinerV2
+        let defaultIdentifier = targetMode == .jointPBR
+            ? NativeArchitecture.pbrCascadeRefinerV21Identifier
+            : NativeArchitecture.diffuseCascadeRefinerV21Identifier
+        return try NativeArchitecture(mapKind: product.rawValue, width: refinerWidth, blocks: blocks,
+                                      identifier: recordedIdentifier ?? defaultIdentifier)
+    }
+
+    static func matchingRefinerIdentifier(forBaseIdentifier baseID: String?, targetMode: DiffuseGeneratorTargetMode) -> String? {
+        switch (baseID, targetMode) {
+        case (NativeArchitecture.diffuseCascadeBaseV2Identifier, .diffuseOnly):
+            NativeArchitecture.diffuseCascadeRefinerV2Identifier
+        case (NativeArchitecture.pbrCascadeBaseV2Identifier, .jointPBR):
+            NativeArchitecture.pbrCascadeRefinerV2Identifier
+        default:
+            nil
+        }
+    }
+
+    static func matchingBaseIdentifier(forRefinerIdentifier refinerID: String?, targetMode: DiffuseGeneratorTargetMode) -> String? {
+        switch (refinerID, targetMode) {
+        case (NativeArchitecture.diffuseCascadeRefinerV2Identifier, .diffuseOnly):
+            NativeArchitecture.diffuseCascadeBaseV2Identifier
+        case (NativeArchitecture.pbrCascadeRefinerV2Identifier, .jointPBR):
+            NativeArchitecture.pbrCascadeBaseV2Identifier
+        default:
+            nil
         }
     }
 
@@ -611,19 +639,28 @@ public struct DiffuseGeneratorRun: Codable, Identifiable, Sendable, Equatable {
         NativeArchitecture.diffuseCascadeRefinerV2Identifier,
         NativeArchitecture.pbrFlowUNetV2Identifier,
         NativeArchitecture.pbrCascadeBaseV2Identifier,
-        NativeArchitecture.pbrCascadeRefinerV2Identifier
+        NativeArchitecture.pbrCascadeRefinerV2Identifier,
+        NativeArchitecture.diffuseFlowUNetV21Identifier,
+        NativeArchitecture.diffuseCascadeBaseV21Identifier,
+        NativeArchitecture.diffuseCascadeRefinerV21Identifier,
+        NativeArchitecture.pbrFlowUNetV21Identifier,
+        NativeArchitecture.pbrCascadeBaseV21Identifier,
+        NativeArchitecture.pbrCascadeRefinerV21Identifier
     ]
 
     static let validSamplers: Set<String> = [
         DiffuseFlow.identifier,
-        DiffuseFlowV2.identifier
+        DiffuseFlowV2.identifier,
+        DiffuseFlowV2.v21Identifier
     ]
 
     public var resolvedArchitectureMode: DiffuseGeneratorArchitectureMode {
         if let architectureMode { return architectureMode }
         if architecture == NativeArchitecture.diffuseFlowIdentifier { return .legacyCompact }
         if architecture == NativeArchitecture.diffuseCascadeRefinerV2Identifier
+            || architecture == NativeArchitecture.diffuseCascadeRefinerV21Identifier
             || architecture == NativeArchitecture.pbrCascadeRefinerV2Identifier
+            || architecture == NativeArchitecture.pbrCascadeRefinerV21Identifier
             || baseArchitecture != nil {
             return .cascaded
         }
@@ -957,12 +994,22 @@ enum DiffuseFlow {
 /// box-average downsampling + circular bilinear upsampling, and sRGB EOTF.
 enum DiffuseFlowV2 {
     static let identifier = "rectified-flow-heun-v2"
+    static let v21Identifier = "rectified-flow-heun-v2.1"
 
-    static func shiftAlpha(side: Int, isRefiner: Bool) -> Float {
-        if isRefiner {
-            return Float(max(1.0, min(3.0, Double(side) / 512.0)))
+    static func shiftAlpha(side: Int, isRefiner: Bool, isCascadeBase: Bool = false, isV21: Bool = false) -> Float {
+        if !isV21 {
+            if isRefiner {
+                return Float(max(1.0, min(3.0, Double(side) / 512.0)))
+            }
+            return Float(max(1.0, min(6.0, 3.0 * sqrt(Double(side) / 256.0))))
         }
-        return Float(max(1.0, min(6.0, 3.0 * sqrt(Double(side) / 256.0))))
+        if isRefiner {
+            return Float(max(1.0, min(2.5, Double(side) / 512.0)))
+        }
+        if isCascadeBase {
+            return Float(max(1.0, min(3.0, 2.5 * sqrt(Double(side) / 256.0))))
+        }
+        return Float(max(1.0, min(3.5, 3.0 * sqrt(Double(side) / 1024.0))))
     }
 
     static func shiftedTime(u: Float, alpha: Float) -> Float {
@@ -970,17 +1017,49 @@ enum DiffuseFlowV2 {
         return clamped / (clamped + alpha * (1 - clamped))
     }
 
-    static func stratifiedWindowTimes(count: Int, alpha: Float, seed: UInt64) -> [Float] {
+    static func stratifiedWindowTimes(count: Int, alpha: Float, seed: UInt64, maxTime: Float = 0.999) -> [Float] {
         guard count > 0 else { return [] }
         var rng = FactoryRandom(seed: seed ^ 0x9e3779b97f4a7c15)
         var times = [Float](repeating: 0, count: count)
+        let clampedMax = max(0.001, min(0.999, maxTime))
+        let uMax: Float
+        if clampedMax >= 0.999 {
+            uMax = 0.999
+        } else {
+            uMax = min(0.999, (alpha * clampedMax) / max(1e-6, 1.0 - clampedMax + alpha * clampedMax))
+        }
+        let uSpan = max(0, uMax - 0.001)
         for k in 0..<count {
             let jitter = Float(rng.next() >> 40) / 16_777_216
-            let u = max(0.001, min(0.999, (Float(k) + jitter) / Float(count)))
-            times[k] = max(0.001, min(0.999, shiftedTime(u: u, alpha: alpha)))
+            let frac = (Float(k) + jitter) / Float(count)
+            let u = clampedMax >= 0.999
+                ? max(0.001, min(0.999, frac))
+                : max(0.001, min(uMax, 0.001 + frac * uSpan))
+            times[k] = max(0.001, min(clampedMax, shiftedTime(u: u, alpha: alpha)))
         }
         times.shuffle(using: &rng)
         return times
+    }
+
+    static func samplingGrid(steps: Int, alpha: Float, isV21: Bool, velocityDenomMin: Float = 0.05) -> [Float] {
+        guard steps > 0 else { return [0, 1] }
+        var grid = [Float](repeating: 0, count: steps + 1)
+        grid[0] = 0
+        grid[steps] = 1
+        if steps > 1 {
+            let tMax = max(0.001, min(0.999, 1.0 - velocityDenomMin))
+            let uMax = (alpha * tMax) / max(1e-6, 1.0 - tMax + alpha * tMax)
+            let rawLastU = Float(steps - 1) / Float(steps)
+            let scaleToUMax = isV21 && rawLastU > uMax
+            for i in 1..<steps {
+                let u = scaleToUMax
+                    ? (Float(i) / Float(steps - 1)) * uMax
+                    : Float(i) / Float(steps)
+                let t = shiftedTime(u: u, alpha: alpha)
+                grid[i] = isV21 ? min(tMax, t) : t
+            }
+        }
+        return grid
     }
 
     static func sRGBToLinear(_ value: Float) -> Float {
@@ -1175,6 +1254,8 @@ enum DiffuseFlowV2 {
 
     static func generateSigned(session: NativeTrainingSession, seed: Int, side: Int, steps: Int,
                                dataChannels: Int, conditioning: [Float]?, isRefiner: Bool,
+                               isCascadeBase: Bool = false, isV21: Bool = false,
+                               velocityDenomMin: Float = 0.05,
                                useEMA: Bool = false,
                                progressPrefix: String, progressRange: ClosedRange<Double> = 0...1,
                                cancellation: NativeCancellation,
@@ -1193,13 +1274,14 @@ enum DiffuseFlowV2 {
             for idx in 0..<(dataChannels * area) { input[condOffset + idx] = conditioning[idx] }
         }
         let timeOffset = (dataChannels + condChannels) * area
-        let alpha = shiftAlpha(side: side, isRefiner: isRefiner)
+        let alpha = shiftAlpha(side: side, isRefiner: isRefiner, isCascadeBase: isCascadeBase, isV21: isV21)
+        let grid = samplingGrid(steps: steps, alpha: alpha, isV21: isV21, velocityDenomMin: velocityDenomMin)
         let span = progressRange.upperBound - progressRange.lowerBound
 
         for i in 0..<steps {
             try cancellation.check()
-            let t0 = i == 0 ? Float(0) : shiftedTime(u: Float(i) / Float(steps), alpha: alpha)
-            let t1 = (i + 1 == steps) ? Float(1) : shiftedTime(u: Float(i + 1) / Float(steps), alpha: alpha)
+            let t0 = grid[i]
+            let t1 = grid[i + 1]
             let dt = t1 - t0
             for pixel in 0..<(dataChannels * area) { input[pixel] = x[pixel] }
             for pixel in timeOffset..<(timeOffset + area) { input[pixel] = t0 }
@@ -1389,8 +1471,13 @@ extension LoomProject {
             throw LoomError("Stage 1 base checkpoints cannot be exported as a standalone cascaded generator until Stage 2 refiner training starts. You can generate Stage 1 base previews directly from this checkpoint.")
         }
 
-        let primaryArch = try settings.primaryArchitecture
-        let refinerArch = try settings.refinerArchitecture
+        let recordedBaseArch = descriptor["base_architecture"] as? String
+        let primaryArch = try settings.primaryArchitecture(
+            recordedIdentifier: isCascaded
+                ? (recordedBaseArch ?? DiffuseGeneratorSettings.matchingBaseIdentifier(forRefinerIdentifier: recordedArch, targetMode: settings.targetMode))
+                : recordedArch
+        )
+        let refinerArch = try settings.refinerArchitecture(recordedIdentifier: isCascaded ? recordedArch : nil)
         let exportedArchitecture = refinerArch ?? primaryArch
         let useEMA = settings.useEMA && settings.exportEMAWeights
         let selected = try ExperimentalRunFiles.selectWeights(from: original, descriptor: descriptor, useEMAWeights: useEMA)
@@ -1515,7 +1602,9 @@ extension LoomProject {
                     ]
                 ], to: staging.appendingPathComponent("request.json"))
 
-                let samplerID = exportedArchitecture.isFlowV2 ? DiffuseFlowV2.identifier : DiffuseFlow.identifier
+                let samplerID = exportedArchitecture.isFlowV21
+                    ? DiffuseFlowV2.v21Identifier
+                    : (exportedArchitecture.isFlowV2 ? DiffuseFlowV2.identifier : DiffuseFlow.identifier)
                 let run = DiffuseGeneratorRun(
                     id: newID, projectID: projectID, datasetID: datasetID, category: category,
                     settings: settings, createdAt: createdAt, materialCount: materialCount,
@@ -1581,6 +1670,8 @@ extension LoomProject {
         var sourceDescriptorSettings: [String: Any]? = nil
         var sourceCheckpointDescriptor: [String: Any]? = nil
         var verifiedBaseBundle: (weightsURL: URL, weightsSHA: String, coreMLURL: URL, coreMLSHA: String)? = nil
+        var recordedPrimaryArch: String? = nil
+        var recordedRefinerArch: String? = nil
 
         switch start {
         case .fresh:
@@ -1616,8 +1707,12 @@ extension LoomProject {
                 }
                 preparedStage1Weights = try NativeWeights.read(from: baseFile)
                 preparedStage2Weights = try NativeWeights.read(from: file)
+                recordedPrimaryArch = parentRun.baseArchitecture
+                    ?? DiffuseGeneratorSettings.matchingBaseIdentifier(forRefinerIdentifier: parentRun.architecture, targetMode: parentSettings.targetMode)
+                recordedRefinerArch = parentRun.architecture
             } else {
                 preparedStage1Weights = try NativeWeights.read(from: file)
+                recordedPrimaryArch = parentRun.architecture
             }
             preparedLineage = TrainingLineage(parentRunID: parentID, source: .model, weightsSHA256: hash)
             sourceKind = .model
@@ -1685,8 +1780,18 @@ extension LoomProject {
                 verifiedBaseBundle = (baseWURL, baseWeightsSHA, baseCURL, baseCoreMLSHA)
                 preparedStage1Weights = try NativeWeights.read(from: baseWURL)
                 preparedStage2Weights = try NativeWeights.read(from: weightsFile)
+                recordedPrimaryArch = (descriptor["base_architecture"] as? String)
+                    ?? DiffuseGeneratorSettings.matchingBaseIdentifier(forRefinerIdentifier: recordedArch, targetMode: savedSettings.targetMode)
+                recordedRefinerArch = recordedArch
+            } else if savedSettings.architectureMode == .cascaded {
+                preparedStage1Weights = try NativeWeights.read(from: weightsFile)
+                recordedPrimaryArch = recordedArch
+                recordedRefinerArch = DiffuseGeneratorSettings.matchingRefinerIdentifier(
+                    forBaseIdentifier: recordedArch, targetMode: savedSettings.targetMode
+                )
             } else {
                 preparedStage1Weights = try NativeWeights.read(from: weightsFile)
+                recordedPrimaryArch = recordedArch
             }
 
             preparedLineage = TrainingLineage(parentRunID: parentID, source: .checkpoint, weightsSHA256: actualHash)
@@ -1735,8 +1840,8 @@ extension LoomProject {
 
         if resolved.seed == -1 { resolved.seed = Int.random(in: 0...Int(Int32.max)) }
         let settings = resolved
-        let primaryArch = try settings.primaryArchitecture
-        let refinerArch = try settings.refinerArchitecture
+        let primaryArch = try settings.primaryArchitecture(recordedIdentifier: recordedPrimaryArch)
+        let refinerArch = try settings.refinerArchitecture(recordedIdentifier: recordedRefinerArch)
         let finalArch = refinerArch ?? primaryArch
         let settingsDict = try ExperimentalRunFiles.encodeDictionary(settings)
 
@@ -2128,7 +2233,13 @@ extension LoomProject {
                         }
                         if let savedState = restoringCursor?.randomState { random.state = savedState }
                         var cursor = restoringCursor
-                        let alpha = DiffuseFlowV2.shiftAlpha(side: targetOutputSize, isRefiner: isRefiner)
+                        let alpha = DiffuseFlowV2.shiftAlpha(
+                            side: targetOutputSize, isRefiner: isRefiner,
+                            isCascadeBase: isCascadeBase, isV21: architecture.isFlowV21
+                        )
+                        let maxFlowTime: Float = architecture.isFlowV21
+                            ? max(0.001, 1.0 - (architecture.flowSpec?.velocityDenomMin ?? 0.05))
+                            : 0.999
 
                         func selectedStageWeights() throws -> [String: NativeTensor] {
                             if useEMAWeights, let ema = try session.emaWeights() { return ema }
@@ -2295,7 +2406,7 @@ extension LoomProject {
                                     let end = min(window + effectiveBatch, order.count)
                                     let windowCount = end - window
                                     let windowTimes = DiffuseFlowV2.stratifiedWindowTimes(
-                                        count: windowCount, alpha: alpha, seed: epochSampleSeeds[window]
+                                        count: windowCount, alpha: alpha, seed: epochSampleSeeds[window], maxTime: maxFlowTime
                                     )
                                     for offset in stride(from: window, to: end, by: settings.batchSize) {
                                         let sliceEnd = min(offset + settings.batchSize, end)
@@ -2680,7 +2791,9 @@ extension LoomProject {
         }
         runMetadata.status = "completed"
         try? ExperimentalRunFiles.writeRunMetadata(runMetadata, to: folder)
-        let samplerID = finalArch.isFlowV2 ? DiffuseFlowV2.identifier : DiffuseFlow.identifier
+        let samplerID = finalArch.isFlowV21
+            ? DiffuseFlowV2.v21Identifier
+            : (finalArch.isFlowV2 ? DiffuseFlowV2.identifier : DiffuseFlow.identifier)
         let run = DiffuseGeneratorRun(id: runID, projectID: document.id, datasetID: datasetID, category: category,
             settings: settings, createdAt: runMetadata.createdAt, materialCount: plan.materialCount,
             sourceImageCount: plan.sourceImageCount, updates: result.updates + inherited.updates, loss: result.loss,
@@ -2727,6 +2840,8 @@ extension LoomProject {
         let settings: DiffuseGeneratorSettings
         let category: String
         let stage: String?
+        let recordedPrimaryArch: String?
+        let recordedRefinerArch: String?
 
         switch source {
         case .model:
@@ -2753,9 +2868,14 @@ extension LoomProject {
                 }
                 baseWeightsURL = baseW
                 stage = "refiner"
+                recordedPrimaryArch = run.baseArchitecture
+                    ?? DiffuseGeneratorSettings.matchingBaseIdentifier(forRefinerIdentifier: run.architecture, targetMode: run.resolvedTargetMode)
+                recordedRefinerArch = run.architecture
             } else {
                 baseWeightsURL = nil
                 stage = nil
+                recordedPrimaryArch = run.architecture
+                recordedRefinerArch = nil
             }
             selectedWeightsURL = weights
             settings = run.normalizedSettings
@@ -2788,8 +2908,19 @@ extension LoomProject {
                     throw LoomError("The Stage 1 base model checksum changed.")
                 }
                 baseWeightsURL = baseW
+                recordedPrimaryArch = (descriptor["base_architecture"] as? String)
+                    ?? DiffuseGeneratorSettings.matchingBaseIdentifier(forRefinerIdentifier: recordedArch, targetMode: normalizedSettings.targetMode)
+                recordedRefinerArch = recordedArch
+            } else if normalizedSettings.architectureMode == .cascaded {
+                baseWeightsURL = nil
+                recordedPrimaryArch = recordedArch
+                recordedRefinerArch = DiffuseGeneratorSettings.matchingRefinerIdentifier(
+                    forBaseIdentifier: recordedArch, targetMode: normalizedSettings.targetMode
+                )
             } else {
                 baseWeightsURL = nil
+                recordedPrimaryArch = recordedArch
+                recordedRefinerArch = nil
             }
             selectedWeightsURL = chosen.url
             settings = normalizedSettings
@@ -2802,8 +2933,8 @@ extension LoomProject {
         try FileManager.default.createDirectory(at: samplesRoot, withIntermediateDirectories: true)
         let tag = UUID().uuidString.prefix(6)
 
-        let primaryArch = try settings.primaryArchitecture
-        let refinerArch = try settings.refinerArchitecture
+        let primaryArch = try settings.primaryArchitecture(recordedIdentifier: recordedPrimaryArch)
+        let refinerArch = try settings.refinerArchitecture(recordedIdentifier: recordedRefinerArch)
         let isBasePreview = settings.architectureMode == .cascaded && stage != "refiner"
         let outSide = isBasePreview ? (size / 4) : size
         let cancellation = test.cancellation
@@ -2856,6 +2987,8 @@ extension LoomProject {
                 generatedChannels = try DiffuseFlowV2.generateSigned(
                     session: session, seed: number, side: size, steps: steps,
                     dataChannels: settings.targetMode.dataChannels, conditioning: nil, isRefiner: false,
+                    isCascadeBase: false, isV21: primaryArch.isFlowV21,
+                    velocityDenomMin: primaryArch.flowSpec?.velocityDenomMin ?? 0.05,
                     progressPrefix: isJointPBR ? "Generating PBR" : "Generating diffuse",
                     cancellation: cancellation, progress: progress)
             } else if isBasePreview {
@@ -2865,6 +2998,8 @@ extension LoomProject {
                 generatedChannels = try DiffuseFlowV2.generateSigned(
                     session: baseSession, seed: number, side: outSide, steps: steps,
                     dataChannels: settings.targetMode.dataChannels, conditioning: nil, isRefiner: false,
+                    isCascadeBase: true, isV21: primaryArch.isFlowV21,
+                    velocityDenomMin: primaryArch.flowSpec?.velocityDenomMin ?? 0.05,
                     progressPrefix: "Generating Stage 1 base preview",
                     cancellation: cancellation, progress: progress)
             } else {
@@ -2878,6 +3013,8 @@ extension LoomProject {
                 let baseSigned = try DiffuseFlowV2.generateSigned(
                     session: baseSession, seed: number, side: baseSide, steps: steps,
                     dataChannels: settings.targetMode.dataChannels, conditioning: nil, isRefiner: false,
+                    isCascadeBase: true, isV21: primaryArch.isFlowV21,
+                    velocityDenomMin: primaryArch.flowSpec?.velocityDenomMin ?? 0.05,
                     progressPrefix: "Stage 1 base", progressRange: 0.0...0.45,
                     cancellation: cancellation, progress: progress)
                 let condUp = DiffuseFlowV2.upsampleBilinearCircular4x(
@@ -2889,6 +3026,8 @@ extension LoomProject {
                 generatedChannels = try DiffuseFlowV2.generateSigned(
                     session: refinerSession, seed: refinerSeed, side: size, steps: steps,
                     dataChannels: settings.targetMode.dataChannels, conditioning: condUp, isRefiner: true,
+                    isCascadeBase: false, isV21: refinerArch.isFlowV21,
+                    velocityDenomMin: refinerArch.flowSpec?.velocityDenomMin ?? 0.05,
                     progressPrefix: "Stage 2 refiner", progressRange: 0.45...1.0,
                     cancellation: cancellation, progress: progress)
             }

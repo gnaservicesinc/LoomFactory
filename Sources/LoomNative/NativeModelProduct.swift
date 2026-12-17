@@ -75,13 +75,15 @@ public enum NativeModelProduct: String, Codable, CaseIterable, Sendable {
         case .diffuseGenerator:
             [NativeArchitecture.diffuseFlowIdentifier]
         case .diffuseFlowV2:
-            [NativeArchitecture.diffuseFlowUNetV2Identifier, NativeArchitecture.diffuseCascadeBaseV2Identifier]
+            [NativeArchitecture.diffuseFlowUNetV2Identifier, NativeArchitecture.diffuseCascadeBaseV2Identifier,
+             NativeArchitecture.diffuseFlowUNetV21Identifier, NativeArchitecture.diffuseCascadeBaseV21Identifier]
         case .diffuseCascadeRefinerV2:
-            [NativeArchitecture.diffuseCascadeRefinerV2Identifier]
+            [NativeArchitecture.diffuseCascadeRefinerV2Identifier, NativeArchitecture.diffuseCascadeRefinerV21Identifier]
         case .pbrFlowV2:
-            [NativeArchitecture.pbrFlowUNetV2Identifier, NativeArchitecture.pbrCascadeBaseV2Identifier]
+            [NativeArchitecture.pbrFlowUNetV2Identifier, NativeArchitecture.pbrCascadeBaseV2Identifier,
+             NativeArchitecture.pbrFlowUNetV21Identifier, NativeArchitecture.pbrCascadeBaseV21Identifier]
         case .pbrCascadeRefinerV2:
-            [NativeArchitecture.pbrCascadeRefinerV2Identifier]
+            [NativeArchitecture.pbrCascadeRefinerV2Identifier, NativeArchitecture.pbrCascadeRefinerV21Identifier]
         case .missingMapsReplacer:
             [NativeArchitecture.missingMapsCompactIdentifier]
         case .photoRepair, .photoLighting:
@@ -106,6 +108,12 @@ public struct NativeArchitectureConstructor: Sendable {
         .init(id: NativeArchitecture.pbrFlowUNetV2Identifier, photo: false, generator: true),
         .init(id: NativeArchitecture.pbrCascadeBaseV2Identifier, photo: false, generator: true),
         .init(id: NativeArchitecture.pbrCascadeRefinerV2Identifier, photo: false, generator: true),
+        .init(id: NativeArchitecture.diffuseFlowUNetV21Identifier, photo: false, generator: true),
+        .init(id: NativeArchitecture.diffuseCascadeBaseV21Identifier, photo: false, generator: true),
+        .init(id: NativeArchitecture.diffuseCascadeRefinerV21Identifier, photo: false, generator: true),
+        .init(id: NativeArchitecture.pbrFlowUNetV21Identifier, photo: false, generator: true),
+        .init(id: NativeArchitecture.pbrCascadeBaseV21Identifier, photo: false, generator: true),
+        .init(id: NativeArchitecture.pbrCascadeRefinerV21Identifier, photo: false, generator: true),
         .init(id: NativeArchitecture.missingMapsCompactIdentifier, photo: false, missingMaps: true),
         .init(id: NativeArchitecture.identifier, photo: false),
         .init(id: NativeArchitecture.residualV2Identifier, photo: false),

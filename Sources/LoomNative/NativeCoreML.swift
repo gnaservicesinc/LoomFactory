@@ -529,6 +529,9 @@ public enum NativeCoreML {
         }
         let epsilon = constant("normalization_epsilon", [1e-5], shape: [1, 1, 1, 1])
         let oneScalar = constant("adagn_one", [1.0], shape: [1, 1, 1, 1])
+        let invSqrt2Scalar = spec.usesVarianceScaling
+            ? constant("res_inv_sqrt2", [Float(1.0 / sqrt(2.0))], shape: [1, 1, 1, 1])
+            : nil
         let timeFreqs = constant("time.freqs", NativeFlowNetwork.sinusoidalFrequencies, shape: [1, 32, 1, 1])
 
         func mean(_ name: String, _ input: String, axes: [Int]) -> String {
@@ -611,7 +614,8 @@ public enum NativeCoreML {
             return operation(name, [input], 345, params)
         }
         func resBlock(_ name: String, _ input: String, timeEmbed: String, inC: Int, outC: Int) -> String {
-            var h = silu(name + ".act1", groupNorm(name + ".norm1", input, channels: inC))
+            let norm1 = groupNorm(name + ".norm1", input, channels: inC)
+            var h = silu(name + ".act1", norm1)
             h = conv(name + ".conv1", h, circularPad: true)
             let mod = conv(name + ".time", timeEmbed)
             var split = CoreMLWire(); split.integer(1, 1); split.integer(2, 2)
@@ -622,8 +626,12 @@ public enum NativeCoreML {
             let modulated = operation(name + ".modulated", [norm2, scale], 900)
             let shifted = operation(name + ".shifted", [modulated, shift], 880)
             h = conv(name + ".conv2", silu(name + ".act2", shifted), circularPad: true)
-            let skip = (inC == outC) ? input : conv(name + ".skip", input)
-            return operation(name + ".residual", [skip, h], 880)
+            let skip = (inC == outC) ? input : conv(name + ".skip", spec.usesVarianceScaling ? norm1 : input)
+            let residual = operation(name + ".residual", [skip, h], 880)
+            if let invSqrt2Scalar {
+                return operation(name + ".res_scale", [residual, invSqrt2Scalar], 900)
+            }
+            return residual
         }
         func selfAttention(_ name: String, _ input: String, channels: Int) -> String {
             let heads = spec.attentionHeads
@@ -693,13 +701,37 @@ public enum NativeCoreML {
                 let up = operation("up.\(level).nearest", [h], 210, upsample)
                 h = conv("up.\(level)", up, circularPad: true)
             }
-            h = concat("decoder.\(level).concat", [h, skips[level]], axis: 1)
+            let skipInput = invSqrt2Scalar.map { operation("decoder.\(level).skip_scale", [skips[level], $0], 900) } ?? skips[level]
+            h = concat("decoder.\(level).concat", [h, skipInput], axis: 1)
             h = resBlock("decoder.\(level)", h, timeEmbed: timeEmbed, inC: 2 * levelC, outC: levelC)
         }
 
         h = silu("output.act", groupNorm("output.norm", h, channels: architecture.width))
         h = conv("output", h, circularPad: true)
         h = reorganize("output.d2s", h, mode: 1, blockSize: spec.patchSize)
+        if spec.usesXPrediction {
+            let noisyData: String
+            if spec.conditioningChannels > 0 {
+                noisyData = sliceStatic("output.noisy_data", spatial,
+                                        beginIds: [0, 0, 0, 0], beginMasks: [1, 0, 1, 1],
+                                        endIds: [0, spec.dataChannels, 0, 0], endMasks: [1, 0, 1, 1])
+                if spec.usesConditioningResidual {
+                    let condData = sliceStatic("output.cond_data", spatial,
+                                               beginIds: [0, spec.dataChannels, 0, 0], beginMasks: [1, 0, 1, 1],
+                                               endIds: [0, spec.spatialInputChannels, 0, 0], endMasks: [1, 0, 1, 1])
+                    h = operation("output.x1_cond_residual", [h, condData], 880)
+                }
+            } else {
+                noisyData = spatial
+            }
+            let oneMinusT = operation("output.one_minus_t", [oneScalar, tScalar], 905)
+            var clamp = CoreMLWire()
+            clamp.float(1, spec.velocityDenomMin)
+            clamp.float(2, Float.greatestFiniteMagnitude)
+            let denom = operation("output.velocity_denom", [oneMinusT], 660, clamp)
+            let diff = operation("output.x1_minus_xt", [h, noisyData], 905)
+            h = operation("output.velocity", [diff, denom], 890)
+        }
         var outputShape = CoreMLWire(); outputShape.integers(1, [1, architecture.outputChannels, 0, 0])
         layer("output_nchw", [h], [architecture.outputName], 1150, outputShape)
 

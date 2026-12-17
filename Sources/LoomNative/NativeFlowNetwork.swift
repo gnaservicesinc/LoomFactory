@@ -11,6 +11,10 @@ public enum NativeFlowNetwork {
         public let patchSize: Int
         public let channelMultipliers: [Int]
         public let useBottleneckAttention: Bool
+        public let usesXPrediction: Bool
+        public let usesVarianceScaling: Bool
+        public let usesConditioningResidual: Bool
+        public let velocityDenomMin: Float
         public let groups: Int = 8
         public let attentionHeads: Int = 4
         public let timeFreqCount: Int = 32
@@ -19,6 +23,21 @@ public enum NativeFlowNetwork {
         public var downsampleCount: Int { max(0, channelMultipliers.count - 1) }
         public var gridMultiple: Int { patchSize * (1 << downsampleCount) }
         public var minimumGridSize: Int { max(32, gridMultiple) }
+
+        public init(dataChannels: Int, conditioningChannels: Int, patchSize: Int,
+                    channelMultipliers: [Int], useBottleneckAttention: Bool,
+                    usesXPrediction: Bool = false, usesVarianceScaling: Bool = false,
+                    usesConditioningResidual: Bool = false, velocityDenomMin: Float = 0.05) {
+            self.dataChannels = dataChannels
+            self.conditioningChannels = conditioningChannels
+            self.patchSize = patchSize
+            self.channelMultipliers = channelMultipliers
+            self.useBottleneckAttention = useBottleneckAttention
+            self.usesXPrediction = usesXPrediction
+            self.usesVarianceScaling = usesVarianceScaling
+            self.usesConditioningResidual = usesConditioningResidual
+            self.velocityDenomMin = velocityDenomMin
+        }
     }
 
     public static func spec(for identifier: String) -> Spec? {
@@ -41,6 +60,30 @@ public enum NativeFlowNetwork {
         case NativeArchitecture.pbrCascadeRefinerV2Identifier:
             Spec(dataChannels: 8, conditioningChannels: 8, patchSize: 2,
                  channelMultipliers: [1, 2, 3, 4], useBottleneckAttention: false)
+        case NativeArchitecture.diffuseFlowUNetV21Identifier:
+            Spec(dataChannels: 3, conditioningChannels: 0, patchSize: 4,
+                 channelMultipliers: [1, 2, 3, 4, 4], useBottleneckAttention: true,
+                 usesXPrediction: true, usesVarianceScaling: true, usesConditioningResidual: false, velocityDenomMin: 0.05)
+        case NativeArchitecture.diffuseCascadeBaseV21Identifier:
+            Spec(dataChannels: 3, conditioningChannels: 0, patchSize: 1,
+                 channelMultipliers: [1, 2, 3, 4, 4], useBottleneckAttention: true,
+                 usesXPrediction: true, usesVarianceScaling: true, usesConditioningResidual: false, velocityDenomMin: 0.05)
+        case NativeArchitecture.diffuseCascadeRefinerV21Identifier:
+            Spec(dataChannels: 3, conditioningChannels: 3, patchSize: 2,
+                 channelMultipliers: [1, 2, 3, 4], useBottleneckAttention: false,
+                 usesXPrediction: true, usesVarianceScaling: true, usesConditioningResidual: true, velocityDenomMin: 0.05)
+        case NativeArchitecture.pbrFlowUNetV21Identifier:
+            Spec(dataChannels: 8, conditioningChannels: 0, patchSize: 4,
+                 channelMultipliers: [1, 2, 3, 4, 4], useBottleneckAttention: true,
+                 usesXPrediction: true, usesVarianceScaling: true, usesConditioningResidual: false, velocityDenomMin: 0.05)
+        case NativeArchitecture.pbrCascadeBaseV21Identifier:
+            Spec(dataChannels: 8, conditioningChannels: 0, patchSize: 1,
+                 channelMultipliers: [1, 2, 3, 4, 4], useBottleneckAttention: true,
+                 usesXPrediction: true, usesVarianceScaling: true, usesConditioningResidual: false, velocityDenomMin: 0.05)
+        case NativeArchitecture.pbrCascadeRefinerV21Identifier:
+            Spec(dataChannels: 8, conditioningChannels: 8, patchSize: 2,
+                 channelMultipliers: [1, 2, 3, 4], useBottleneckAttention: false,
+                 usesXPrediction: true, usesVarianceScaling: true, usesConditioningResidual: true, velocityDenomMin: 0.05)
         default:
             nil
         }
@@ -166,6 +209,7 @@ public enum NativeFlowNetwork {
         if name.hasSuffix(".conv2.bias")
             || name.hasSuffix(".proj.weight") || name.hasSuffix(".proj.bias")
             || name.hasSuffix(".time.bias")
+            || (architecture.flowSpec?.usesVarianceScaling == true && name.hasSuffix(".time.weight"))
             || name == "output.weight" || name == "output.bias" {
             return Array(repeating: 0, count: count)
         }
@@ -272,16 +316,20 @@ extension MPSGraph {
                           mode: .nearest, centerResult: true, alignCorners: false, layout: .NCHW, name: nil)
         }
 
+        let invSqrt2 = 1.0 / sqrt(2.0)
+
         func resBlock(_ x: MPSGraphTensor, timeEmbed: MPSGraphTensor, _ name: String, inC: Int, outC: Int) -> MPSGraphTensor {
-            var h = circularConv3x3(silu(groupNorm(x, name + ".norm1")), name + ".conv1")
+            let norm1 = groupNorm(x, name + ".norm1")
+            var h = circularConv3x3(silu(norm1), name + ".conv1")
             let mod = conv(timeEmbed, name + ".time")
             let parts = split(mod, numSplits: 2, axis: 1, name: nil)
             let scale = addition(scalar(1), parts[0], name: nil)
             let shift = parts[1]
             h = addition(multiplication(groupNorm(h, name + ".norm2"), scale, name: nil), shift, name: nil)
             h = circularConv3x3(silu(h), name + ".conv2")
-            let skip = (inC == outC) ? x : conv(x, name + ".skip")
-            return addition(skip, h, name: nil)
+            let skip = (inC == outC) ? x : conv(spec.usesVarianceScaling ? norm1 : x, name + ".skip")
+            let sum = addition(skip, h, name: nil)
+            return spec.usesVarianceScaling ? scaled(sum, invSqrt2) : sum
         }
 
         func selfAttention(_ x: MPSGraphTensor, _ name: String) -> MPSGraphTensor {
@@ -353,12 +401,33 @@ extension MPSGraph {
             if level < levelCount - 1 {
                 h = circularConv3x3(nearestRepeat2x(h), "up.\(level)")
             }
-            h = concatTensors([h, skips[level]], dimension: 1, name: nil)
+            let skipTensor = spec.usesVarianceScaling ? scaled(skips[level], invSqrt2) : skips[level]
+            h = concatTensors([h, skipTensor], dimension: 1, name: nil)
             h = resBlock(h, timeEmbed: timeEmbed, "decoder.\(level)", inC: 2 * levelC, outC: levelC)
         }
 
         // Output head
         h = circularConv3x3(silu(groupNorm(h, "output.norm")), "output")
-        return depthToSpace(h, blockSize: spec.patchSize)
+        var output = depthToSpace(h, blockSize: spec.patchSize)
+        if spec.usesXPrediction {
+            let noisyData: MPSGraphTensor
+            if spec.conditioningChannels > 0 {
+                noisyData = sliceTensor(spatial, starts: [0, 0, 0, 0],
+                                        ends: [batch, spec.dataChannels, height, gridWidth].map(NSNumber.init(value:)),
+                                        strides: [1, 1, 1, 1], name: nil)
+                if spec.usesConditioningResidual {
+                    let condData = sliceTensor(spatial, starts: [0, NSNumber(value: spec.dataChannels), 0, 0],
+                                               ends: [batch, spec.spatialInputChannels, height, gridWidth].map(NSNumber.init(value:)),
+                                               strides: [1, 1, 1, 1], name: nil)
+                    output = addition(output, condData, name: nil)
+                }
+            } else {
+                noisyData = spatial
+            }
+            let oneMinusT = subtraction(scalar(1), tScalar, name: nil)
+            let denom = maximum(oneMinusT, scalar(Double(spec.velocityDenomMin)), name: nil)
+            output = division(subtraction(output, noisyData, name: nil), denom, name: nil)
+        }
+        return output
     }
 }

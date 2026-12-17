@@ -20,6 +20,12 @@ public struct NativeArchitecture: Sendable, Equatable {
     public static let pbrFlowUNetV2Identifier = "loom-factory-pbr-flow-unet-v2"
     public static let pbrCascadeBaseV2Identifier = "loom-factory-pbr-cascade-base-v2"
     public static let pbrCascadeRefinerV2Identifier = "loom-factory-pbr-cascade-refiner-v2"
+    public static let diffuseFlowUNetV21Identifier = "loom-factory-diffuse-flow-unet-v2.1"
+    public static let diffuseCascadeBaseV21Identifier = "loom-factory-diffuse-cascade-base-v2.1"
+    public static let diffuseCascadeRefinerV21Identifier = "loom-factory-diffuse-cascade-refiner-v2.1"
+    public static let pbrFlowUNetV21Identifier = "loom-factory-pbr-flow-unet-v2.1"
+    public static let pbrCascadeBaseV21Identifier = "loom-factory-pbr-cascade-base-v2.1"
+    public static let pbrCascadeRefinerV21Identifier = "loom-factory-pbr-cascade-refiner-v2.1"
     public static let missingMapsCompactIdentifier = "loom-factory-missing-maps-compact-v1"
     public static let identifier = "loom-factory-material-residual-v1"
     /// A distinct inference identity: negative hidden features retain a 0.1
@@ -40,6 +46,7 @@ public struct NativeArchitecture: Sendable, Equatable {
     public var product: NativeModelProduct { NativeModelProduct(rawValue: mapKind)! }
     public var isGenerator: Bool { product.isGenerator }
     public var isFlowV2: Bool { product.isFlowV2Generator }
+    public var isFlowV21: Bool { flowSpec?.usesXPrediction == true }
     public var isLegacyCompactGenerator: Bool { identifier == Self.diffuseFlowIdentifier }
     public var isMissingMaps: Bool { product == .missingMapsReplacer }
     public var isPhoto: Bool { product.isPhoto }
@@ -189,7 +196,15 @@ public struct NativeArchitecture: Sendable, Equatable {
             result["minimum_grid_size"] = flowSpec.minimumGridSize
             result["lora_scope"] = "unsupported-v1"
             result["product"] = mapKind
-            result["sampler"] = "rectified-flow-heun-v2"
+            result["sampler"] = flowSpec.usesXPrediction ? "rectified-flow-heun-v2.1" : "rectified-flow-heun-v2"
+            result["prediction_parameterization"] = flowSpec.usesXPrediction
+                ? (flowSpec.usesConditioningResidual ? "x1-cond-residual-to-velocity-v1" : "x1-to-velocity-v1")
+                : "velocity-v1"
+            result["residual_scaling"] = flowSpec.usesVarianceScaling ? "inv-sqrt-2-v1" : "none"
+            result["skip_projection"] = flowSpec.usesVarianceScaling ? "pre-norm1-v1" : "raw-v1"
+            if flowSpec.usesXPrediction {
+                result["velocity_denom_min"] = Double(flowSpec.velocityDenomMin)
+            }
             if product.isPBRGenerator {
                 result["input"] = product.isCascadeRefiner
                     ? "NCHW float32 [noisy_pbr(8), cond_pbr(8), time(1)]"
@@ -219,7 +234,7 @@ public struct NativeArchitecture: Sendable, Equatable {
             result["normal_output_transform"] = "none"
             result["lora_scope"] = "dense-convolutions-only"
         }
-        if isGenerator {
+        if isLegacyCompactGenerator {
             result["product"] = mapKind
             result["input"] = "NCHW float32 noisy sRGB mixture plus time"
             result["output"] = "NCHW float32 rectified-flow velocity"

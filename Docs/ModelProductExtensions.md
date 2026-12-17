@@ -185,3 +185,32 @@ by `NativeFlowNetwork` (`diffuse-flow-v2`, `diffuse-flow-refiner-v2`,
   targets are validated strictly per product (`4`-channel diffuse or
   `8`-channel diffuse + OpenGL normal + roughness + height); map training and
   checkpoints reject `flow-velocity-mse-v2` and all generator products.
+
+### Flow U-Net v2.1 (`x1`-to-velocity and variance-stabilized residuals)
+
+Fresh Flow training defaults to six immutable `v2.1` constructors
+(`loom-factory-diffuse-flow-unet-v2.1`,
+`loom-factory-diffuse-cascade-base-v2.1`,
+`loom-factory-diffuse-cascade-refiner-v2.1`,
+`loom-factory-pbr-flow-unet-v2.1`, `loom-factory-pbr-cascade-base-v2.1`,
+and `loom-factory-pbr-cascade-refiner-v2.1`) while preserving all saved `v2`
+constructors intact for existing runs and checkpoints:
+
+- **Clean-data parameterization (`x1-to-velocity-v1`)**: The U-Net predicts the
+  clean data tensor $\hat{x}_1$ (with the cascaded refiner predicting a residual
+  over bilinearly upsampled Stage 1 conditioning, `x1-cond-residual-to-velocity-v1`)
+  and derives velocity inside both the MPSGraph and Core ML Spec v7 graphs as
+  $v = (\hat{x}_1 - x_t) / \max(1 - t, 0.05)$ under `flow-velocity-mse-v2`. This
+  avoids passing full-rank i.i.d. noise $x_0$ through the `4×4` DCR stem and
+  low-width bottleneck.
+- **Variance-stabilized skip/residual scaling and zero-init AdaGN**: Every residual
+  block sum and decoder skip concatenation scales by $1/\sqrt{2}$
+  (`inv-sqrt-2-v1`), channel-changing residual skip projections consume `norm1`
+  (`skip_projection: pre-norm1-v1`) so decoder skip chains stay unit-variance
+  without adding parameters, and AdaGN `.time.weight` projections initialize to
+  zero.
+- **Bounded timestep schedule (`rectified-flow-heun-v2.1`)**: Training windows
+  and sampling queries stay within $t \le 0.95$ using resolution-matched shifts
+  ($\alpha = 3.0$ at `1024×1024` single-step, $\alpha = 2.5$ at `256×256` base,
+  $\alpha = 2.0$ at `1024×1024` refiner), landing directly on $\hat{x}_1$ on
+  the final Heun/Euler step to $t = 1$.
