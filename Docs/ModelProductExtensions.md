@@ -214,3 +214,32 @@ constructors intact for existing runs and checkpoints:
   ($\alpha = 3.0$ at `1024×1024` single-step, $\alpha = 2.5$ at `256×256` base,
   $\alpha = 2.0$ at `1024×1024` refiner), landing directly on $\hat{x}_1$ on
   the final Heun/Euler step to $t = 1$.
+
+### Flow U-Net v2.2 (full-resolution native direct-velocity flow)
+
+Fresh Flow training defaults to six immutable `v2.2` constructors
+(`loom-factory-diffuse-flow-unet-v2.2`,
+`loom-factory-diffuse-cascade-base-v2.2`,
+`loom-factory-diffuse-cascade-refiner-v2.2`,
+`loom-factory-pbr-flow-unet-v2.2`, `loom-factory-pbr-cascade-base-v2.2`,
+and `loom-factory-pbr-cascade-refiner-v2.2`) while keeping saved `v2` and `v2.1`
+constructors immutable:
+
+- **Full-resolution pixel graphs (`patch_size: 1`)**: Single-step models use a
+  7-stage `[1, 1, 2, 3, 4, 4, 4]` U-Net directly at full `1024×1024` pixel
+  resolution down to a `16×16` 4-head self-attention bottleneck (`gridMultiple =
+  64`); cascaded base uses `[1, 2, 3, 4, 4]` at `256×256`, and cascaded refiner
+  uses `[1, 1, 2, 3, 4]` at full `1024×1024` (`gridMultiple = 16`). This avoids
+  the 4×4 DCR Nyquist loss above `256×256` and eliminates 4-pixel boundary
+  blocking.
+- **Direct velocity prediction (`velocity-v1`)**: The network outputs velocity
+  $v = x_1 - x_0$ directly (`flow-velocity-mse-v2`, with no $1/(1-t)$ division),
+  eliminating $1/(1-t)^2$ gradient spikes at high $t$ so unclipped training
+  remains smooth.
+- **Variance stabilization & zero-init AdaGN**: Retains $1/\sqrt{2}$ residual/skip
+  scaling (`inv-sqrt-2-v1`), pre-`norm1` channel-changing skip projections
+  (`skip_projection: pre-norm1-v1`), and zero-initialized AdaGN `.time.weight`.
+- **Shifted logit-normal schedule (`rectified-flow-heun-v2.2`)**: Stratified
+  training batches draw $u$ via logit-normal quantiles passed through a moderate
+  resolution shift ($\alpha = 2.0$ at `1024×1024` single-step, $\alpha = 1.5$ at
+  `256` base / `1024` refiner) and sample smoothly across $(0, 1)$.

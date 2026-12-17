@@ -403,16 +403,16 @@ public struct DiffuseGeneratorSettings: Codable, Equatable, Sendable {
             defaultIdentifier = NativeArchitecture.diffuseFlowIdentifier
         case (.singleStep, .diffuseOnly):
             product = .diffuseFlowV2
-            defaultIdentifier = NativeArchitecture.diffuseFlowUNetV21Identifier
+            defaultIdentifier = NativeArchitecture.diffuseFlowUNetV22Identifier
         case (.singleStep, .jointPBR):
             product = .pbrFlowV2
-            defaultIdentifier = NativeArchitecture.pbrFlowUNetV21Identifier
+            defaultIdentifier = NativeArchitecture.pbrFlowUNetV22Identifier
         case (.cascaded, .diffuseOnly):
             product = .diffuseFlowV2
-            defaultIdentifier = NativeArchitecture.diffuseCascadeBaseV21Identifier
+            defaultIdentifier = NativeArchitecture.diffuseCascadeBaseV22Identifier
         case (.cascaded, .jointPBR):
             product = .pbrFlowV2
-            defaultIdentifier = NativeArchitecture.pbrCascadeBaseV21Identifier
+            defaultIdentifier = NativeArchitecture.pbrCascadeBaseV22Identifier
         }
         return try NativeArchitecture(mapKind: product.rawValue, width: width, blocks: blocks,
                                       identifier: recordedIdentifier ?? defaultIdentifier)
@@ -427,8 +427,8 @@ public struct DiffuseGeneratorSettings: Codable, Equatable, Sendable {
         guard architectureMode == .cascaded else { return nil }
         let product: NativeModelProduct = targetMode == .jointPBR ? .pbrCascadeRefinerV2 : .diffuseCascadeRefinerV2
         let defaultIdentifier = targetMode == .jointPBR
-            ? NativeArchitecture.pbrCascadeRefinerV21Identifier
-            : NativeArchitecture.diffuseCascadeRefinerV21Identifier
+            ? NativeArchitecture.pbrCascadeRefinerV22Identifier
+            : NativeArchitecture.diffuseCascadeRefinerV22Identifier
         return try NativeArchitecture(mapKind: product.rawValue, width: refinerWidth, blocks: blocks,
                                       identifier: recordedIdentifier ?? defaultIdentifier)
     }
@@ -439,6 +439,14 @@ public struct DiffuseGeneratorSettings: Codable, Equatable, Sendable {
             NativeArchitecture.diffuseCascadeRefinerV2Identifier
         case (NativeArchitecture.pbrCascadeBaseV2Identifier, .jointPBR):
             NativeArchitecture.pbrCascadeRefinerV2Identifier
+        case (NativeArchitecture.diffuseCascadeBaseV21Identifier, .diffuseOnly):
+            NativeArchitecture.diffuseCascadeRefinerV21Identifier
+        case (NativeArchitecture.pbrCascadeBaseV21Identifier, .jointPBR):
+            NativeArchitecture.pbrCascadeRefinerV21Identifier
+        case (NativeArchitecture.diffuseCascadeBaseV22Identifier, .diffuseOnly):
+            NativeArchitecture.diffuseCascadeRefinerV22Identifier
+        case (NativeArchitecture.pbrCascadeBaseV22Identifier, .jointPBR):
+            NativeArchitecture.pbrCascadeRefinerV22Identifier
         default:
             nil
         }
@@ -450,6 +458,14 @@ public struct DiffuseGeneratorSettings: Codable, Equatable, Sendable {
             NativeArchitecture.diffuseCascadeBaseV2Identifier
         case (NativeArchitecture.pbrCascadeRefinerV2Identifier, .jointPBR):
             NativeArchitecture.pbrCascadeBaseV2Identifier
+        case (NativeArchitecture.diffuseCascadeRefinerV21Identifier, .diffuseOnly):
+            NativeArchitecture.diffuseCascadeBaseV21Identifier
+        case (NativeArchitecture.pbrCascadeRefinerV21Identifier, .jointPBR):
+            NativeArchitecture.pbrCascadeBaseV21Identifier
+        case (NativeArchitecture.diffuseCascadeRefinerV22Identifier, .diffuseOnly):
+            NativeArchitecture.diffuseCascadeBaseV22Identifier
+        case (NativeArchitecture.pbrCascadeRefinerV22Identifier, .jointPBR):
+            NativeArchitecture.pbrCascadeBaseV22Identifier
         default:
             nil
         }
@@ -645,13 +661,20 @@ public struct DiffuseGeneratorRun: Codable, Identifiable, Sendable, Equatable {
         NativeArchitecture.diffuseCascadeRefinerV21Identifier,
         NativeArchitecture.pbrFlowUNetV21Identifier,
         NativeArchitecture.pbrCascadeBaseV21Identifier,
-        NativeArchitecture.pbrCascadeRefinerV21Identifier
+        NativeArchitecture.pbrCascadeRefinerV21Identifier,
+        NativeArchitecture.diffuseFlowUNetV22Identifier,
+        NativeArchitecture.diffuseCascadeBaseV22Identifier,
+        NativeArchitecture.diffuseCascadeRefinerV22Identifier,
+        NativeArchitecture.pbrFlowUNetV22Identifier,
+        NativeArchitecture.pbrCascadeBaseV22Identifier,
+        NativeArchitecture.pbrCascadeRefinerV22Identifier
     ]
 
     static let validSamplers: Set<String> = [
         DiffuseFlow.identifier,
         DiffuseFlowV2.identifier,
-        DiffuseFlowV2.v21Identifier
+        DiffuseFlowV2.v21Identifier,
+        DiffuseFlowV2.v22Identifier
     ]
 
     public var resolvedArchitectureMode: DiffuseGeneratorArchitectureMode {
@@ -659,8 +682,10 @@ public struct DiffuseGeneratorRun: Codable, Identifiable, Sendable, Equatable {
         if architecture == NativeArchitecture.diffuseFlowIdentifier { return .legacyCompact }
         if architecture == NativeArchitecture.diffuseCascadeRefinerV2Identifier
             || architecture == NativeArchitecture.diffuseCascadeRefinerV21Identifier
+            || architecture == NativeArchitecture.diffuseCascadeRefinerV22Identifier
             || architecture == NativeArchitecture.pbrCascadeRefinerV2Identifier
             || architecture == NativeArchitecture.pbrCascadeRefinerV21Identifier
+            || architecture == NativeArchitecture.pbrCascadeRefinerV22Identifier
             || baseArchitecture != nil {
             return .cascaded
         }
@@ -995,21 +1020,51 @@ enum DiffuseFlow {
 enum DiffuseFlowV2 {
     static let identifier = "rectified-flow-heun-v2"
     static let v21Identifier = "rectified-flow-heun-v2.1"
+    static let v22Identifier = "rectified-flow-heun-v2.2"
 
-    static func shiftAlpha(side: Int, isRefiner: Bool, isCascadeBase: Bool = false, isV21: Bool = false) -> Float {
-        if !isV21 {
+    enum ScheduleVersion: Sendable, Equatable {
+        case v2
+        case v21
+        case v22
+    }
+
+    static func scheduleVersion(for architecture: NativeArchitecture) -> ScheduleVersion {
+        if architecture.isFlowV22 { return .v22 }
+        if architecture.isFlowV21 { return .v21 }
+        return .v2
+    }
+
+    static func samplerIdentifier(for architecture: NativeArchitecture) -> String {
+        if architecture.isFlowV22 { return v22Identifier }
+        if architecture.isFlowV21 { return v21Identifier }
+        if architecture.isFlowV2 { return identifier }
+        return DiffuseFlow.identifier
+    }
+
+    static func shiftAlpha(side: Int, isRefiner: Bool, isCascadeBase: Bool = false, version: ScheduleVersion = .v2) -> Float {
+        switch version {
+        case .v2:
             if isRefiner {
                 return Float(max(1.0, min(3.0, Double(side) / 512.0)))
             }
             return Float(max(1.0, min(6.0, 3.0 * sqrt(Double(side) / 256.0))))
+        case .v21:
+            if isRefiner {
+                return Float(max(1.0, min(2.5, Double(side) / 512.0)))
+            }
+            if isCascadeBase {
+                return Float(max(1.0, min(3.0, 2.5 * sqrt(Double(side) / 256.0))))
+            }
+            return Float(max(1.0, min(3.5, 3.0 * sqrt(Double(side) / 1024.0))))
+        case .v22:
+            if isRefiner {
+                return Float(max(1.0, min(2.0, 1.5 * sqrt(Double(side) / 1024.0))))
+            }
+            if isCascadeBase {
+                return Float(max(1.0, min(2.0, 1.5 * sqrt(Double(side) / 256.0))))
+            }
+            return Float(max(1.0, min(2.5, 2.0 * sqrt(Double(side) / 1024.0))))
         }
-        if isRefiner {
-            return Float(max(1.0, min(2.5, Double(side) / 512.0)))
-        }
-        if isCascadeBase {
-            return Float(max(1.0, min(3.0, 2.5 * sqrt(Double(side) / 256.0))))
-        }
-        return Float(max(1.0, min(3.5, 3.0 * sqrt(Double(side) / 1024.0))))
     }
 
     static func shiftedTime(u: Float, alpha: Float) -> Float {
@@ -1017,11 +1072,54 @@ enum DiffuseFlowV2 {
         return clamped / (clamped + alpha * (1 - clamped))
     }
 
-    static func stratifiedWindowTimes(count: Int, alpha: Float, seed: UInt64, maxTime: Float = 0.999) -> [Float] {
+    /// Acklam's rational approximation to the standard normal inverse CDF (max error ~5e-9).
+    static func inverseNormalCDF(_ p: Double) -> Double {
+        let a = [-3.969683028665376e+01, 2.209460984245205e+02, -2.759285104469687e+02,
+                 1.383577518672690e+02, -3.066479806614716e+01, 2.506628277459239e+00]
+        let b = [-5.447609879822406e+01, 1.615858368580409e+02, -1.556989798598866e+02,
+                 6.680131188771972e+01, -1.328068155288572e+01]
+        let c = [-7.784894002430293e-03, -3.223964580411365e-01, -2.400758277161838e+00,
+                 -2.549732539343734e+00, 4.374664141464968e+00, 2.938163982698783e+00]
+        let d = [7.784695709041462e-03, 3.224671290700398e-01, 2.445134137142996e+00, 3.754408661907416e+00]
+        let pLow = 0.02425
+        let pHigh = 1.0 - pLow
+        let prob = max(1e-12, min(1.0 - 1e-12, p))
+        if prob < pLow {
+            let q = sqrt(-2.0 * log(prob))
+            let num = ((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]
+            let den = (((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0
+            return num / den
+        }
+        if prob <= pHigh {
+            let q = prob - 0.5
+            let r = q * q
+            let num = (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q
+            let den = ((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0
+            return num / den
+        }
+        let q = sqrt(-2.0 * log(1.0 - prob))
+        let num = ((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]
+        let den = (((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0
+        return -(num / den)
+    }
+
+    static func stratifiedWindowTimes(count: Int, alpha: Float, seed: UInt64,
+                                      maxTime: Float = 0.999, useLogitNormal: Bool = false) -> [Float] {
         guard count > 0 else { return [] }
         var rng = FactoryRandom(seed: seed ^ 0x9e3779b97f4a7c15)
         var times = [Float](repeating: 0, count: count)
         let clampedMax = max(0.001, min(0.999, maxTime))
+        if useLogitNormal {
+            for k in 0..<count {
+                let jitter = Float(rng.next() >> 40) / 16_777_216
+                let p = max(1e-6, min(1.0 - 1e-6, (Double(k) + Double(jitter)) / Double(count)))
+                let z = inverseNormalCDF(p)
+                let u = max(0.001, min(0.999, Float(1.0 / (1.0 + exp(-z)))))
+                times[k] = max(0.001, min(clampedMax, shiftedTime(u: u, alpha: alpha)))
+            }
+            times.shuffle(using: &rng)
+            return times
+        }
         let uMax: Float
         if clampedMax >= 0.999 {
             uMax = 0.999
@@ -1041,7 +1139,7 @@ enum DiffuseFlowV2 {
         return times
     }
 
-    static func samplingGrid(steps: Int, alpha: Float, isV21: Bool, velocityDenomMin: Float = 0.05) -> [Float] {
+    static func samplingGrid(steps: Int, alpha: Float, version: ScheduleVersion, velocityDenomMin: Float = 0.05) -> [Float] {
         guard steps > 0 else { return [0, 1] }
         var grid = [Float](repeating: 0, count: steps + 1)
         grid[0] = 0
@@ -1050,13 +1148,13 @@ enum DiffuseFlowV2 {
             let tMax = max(0.001, min(0.999, 1.0 - velocityDenomMin))
             let uMax = (alpha * tMax) / max(1e-6, 1.0 - tMax + alpha * tMax)
             let rawLastU = Float(steps - 1) / Float(steps)
-            let scaleToUMax = isV21 && rawLastU > uMax
+            let scaleToUMax = (version == .v21) && rawLastU > uMax
             for i in 1..<steps {
                 let u = scaleToUMax
                     ? (Float(i) / Float(steps - 1)) * uMax
                     : Float(i) / Float(steps)
                 let t = shiftedTime(u: u, alpha: alpha)
-                grid[i] = isV21 ? min(tMax, t) : t
+                grid[i] = (version == .v21) ? min(tMax, t) : t
             }
         }
         return grid
@@ -1254,7 +1352,7 @@ enum DiffuseFlowV2 {
 
     static func generateSigned(session: NativeTrainingSession, seed: Int, side: Int, steps: Int,
                                dataChannels: Int, conditioning: [Float]?, isRefiner: Bool,
-                               isCascadeBase: Bool = false, isV21: Bool = false,
+                               isCascadeBase: Bool = false, version: ScheduleVersion = .v2,
                                velocityDenomMin: Float = 0.05,
                                useEMA: Bool = false,
                                progressPrefix: String, progressRange: ClosedRange<Double> = 0...1,
@@ -1274,8 +1372,8 @@ enum DiffuseFlowV2 {
             for idx in 0..<(dataChannels * area) { input[condOffset + idx] = conditioning[idx] }
         }
         let timeOffset = (dataChannels + condChannels) * area
-        let alpha = shiftAlpha(side: side, isRefiner: isRefiner, isCascadeBase: isCascadeBase, isV21: isV21)
-        let grid = samplingGrid(steps: steps, alpha: alpha, isV21: isV21, velocityDenomMin: velocityDenomMin)
+        let alpha = shiftAlpha(side: side, isRefiner: isRefiner, isCascadeBase: isCascadeBase, version: version)
+        let grid = samplingGrid(steps: steps, alpha: alpha, version: version, velocityDenomMin: velocityDenomMin)
         let span = progressRange.upperBound - progressRange.lowerBound
 
         for i in 0..<steps {
@@ -1602,9 +1700,7 @@ extension LoomProject {
                     ]
                 ], to: staging.appendingPathComponent("request.json"))
 
-                let samplerID = exportedArchitecture.isFlowV21
-                    ? DiffuseFlowV2.v21Identifier
-                    : (exportedArchitecture.isFlowV2 ? DiffuseFlowV2.identifier : DiffuseFlow.identifier)
+                let samplerID = DiffuseFlowV2.samplerIdentifier(for: exportedArchitecture)
                 let run = DiffuseGeneratorRun(
                     id: newID, projectID: projectID, datasetID: datasetID, category: category,
                     settings: settings, createdAt: createdAt, materialCount: materialCount,
@@ -2233,13 +2329,15 @@ extension LoomProject {
                         }
                         if let savedState = restoringCursor?.randomState { random.state = savedState }
                         var cursor = restoringCursor
+                        let flowVersion = DiffuseFlowV2.scheduleVersion(for: architecture)
                         let alpha = DiffuseFlowV2.shiftAlpha(
                             side: targetOutputSize, isRefiner: isRefiner,
-                            isCascadeBase: isCascadeBase, isV21: architecture.isFlowV21
+                            isCascadeBase: isCascadeBase, version: flowVersion
                         )
-                        let maxFlowTime: Float = architecture.isFlowV21
+                        let maxFlowTime: Float = flowVersion == .v21
                             ? max(0.001, 1.0 - (architecture.flowSpec?.velocityDenomMin ?? 0.05))
                             : 0.999
+                        let useLogitNormalTime = flowVersion == .v22
 
                         func selectedStageWeights() throws -> [String: NativeTensor] {
                             if useEMAWeights, let ema = try session.emaWeights() { return ema }
@@ -2406,7 +2504,8 @@ extension LoomProject {
                                     let end = min(window + effectiveBatch, order.count)
                                     let windowCount = end - window
                                     let windowTimes = DiffuseFlowV2.stratifiedWindowTimes(
-                                        count: windowCount, alpha: alpha, seed: epochSampleSeeds[window], maxTime: maxFlowTime
+                                        count: windowCount, alpha: alpha, seed: epochSampleSeeds[window],
+                                        maxTime: maxFlowTime, useLogitNormal: useLogitNormalTime
                                     )
                                     for offset in stride(from: window, to: end, by: settings.batchSize) {
                                         let sliceEnd = min(offset + settings.batchSize, end)
@@ -2791,9 +2890,7 @@ extension LoomProject {
         }
         runMetadata.status = "completed"
         try? ExperimentalRunFiles.writeRunMetadata(runMetadata, to: folder)
-        let samplerID = finalArch.isFlowV21
-            ? DiffuseFlowV2.v21Identifier
-            : (finalArch.isFlowV2 ? DiffuseFlowV2.identifier : DiffuseFlow.identifier)
+        let samplerID = DiffuseFlowV2.samplerIdentifier(for: finalArch)
         let run = DiffuseGeneratorRun(id: runID, projectID: document.id, datasetID: datasetID, category: category,
             settings: settings, createdAt: runMetadata.createdAt, materialCount: plan.materialCount,
             sourceImageCount: plan.sourceImageCount, updates: result.updates + inherited.updates, loss: result.loss,
@@ -2987,7 +3084,7 @@ extension LoomProject {
                 generatedChannels = try DiffuseFlowV2.generateSigned(
                     session: session, seed: number, side: size, steps: steps,
                     dataChannels: settings.targetMode.dataChannels, conditioning: nil, isRefiner: false,
-                    isCascadeBase: false, isV21: primaryArch.isFlowV21,
+                    isCascadeBase: false, version: DiffuseFlowV2.scheduleVersion(for: primaryArch),
                     velocityDenomMin: primaryArch.flowSpec?.velocityDenomMin ?? 0.05,
                     progressPrefix: isJointPBR ? "Generating PBR" : "Generating diffuse",
                     cancellation: cancellation, progress: progress)
@@ -2998,7 +3095,7 @@ extension LoomProject {
                 generatedChannels = try DiffuseFlowV2.generateSigned(
                     session: baseSession, seed: number, side: outSide, steps: steps,
                     dataChannels: settings.targetMode.dataChannels, conditioning: nil, isRefiner: false,
-                    isCascadeBase: true, isV21: primaryArch.isFlowV21,
+                    isCascadeBase: true, version: DiffuseFlowV2.scheduleVersion(for: primaryArch),
                     velocityDenomMin: primaryArch.flowSpec?.velocityDenomMin ?? 0.05,
                     progressPrefix: "Generating Stage 1 base preview",
                     cancellation: cancellation, progress: progress)
@@ -3013,7 +3110,7 @@ extension LoomProject {
                 let baseSigned = try DiffuseFlowV2.generateSigned(
                     session: baseSession, seed: number, side: baseSide, steps: steps,
                     dataChannels: settings.targetMode.dataChannels, conditioning: nil, isRefiner: false,
-                    isCascadeBase: true, isV21: primaryArch.isFlowV21,
+                    isCascadeBase: true, version: DiffuseFlowV2.scheduleVersion(for: primaryArch),
                     velocityDenomMin: primaryArch.flowSpec?.velocityDenomMin ?? 0.05,
                     progressPrefix: "Stage 1 base", progressRange: 0.0...0.45,
                     cancellation: cancellation, progress: progress)
@@ -3026,7 +3123,7 @@ extension LoomProject {
                 generatedChannels = try DiffuseFlowV2.generateSigned(
                     session: refinerSession, seed: refinerSeed, side: size, steps: steps,
                     dataChannels: settings.targetMode.dataChannels, conditioning: condUp, isRefiner: true,
-                    isCascadeBase: false, isV21: refinerArch.isFlowV21,
+                    isCascadeBase: false, version: DiffuseFlowV2.scheduleVersion(for: refinerArch),
                     velocityDenomMin: refinerArch.flowSpec?.velocityDenomMin ?? 0.05,
                     progressPrefix: "Stage 2 refiner", progressRange: 0.45...1.0,
                     cancellation: cancellation, progress: progress)

@@ -80,7 +80,7 @@ struct DiffuseGeneratorWorkspace: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
-                Text("\(configured.parameterCount().formatted()) parameters · 4×4 DCR native Flow U-Net v2.1")
+                Text("\(configured.parameterCount().formatted()) parameters · Full-res native Flow U-Net v2.2")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

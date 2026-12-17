@@ -523,8 +523,8 @@ final class DiffuseGeneratorTests: XCTestCase {
         XCTAssertEqual(run.resolvedArchitectureMode, .singleStep)
         XCTAssertEqual(run.resolvedTargetMode, .diffuseOnly)
         XCTAssertEqual(run.product, NativeModelProduct.diffuseFlowV2.rawValue)
-        XCTAssertEqual(run.architecture, NativeArchitecture.diffuseFlowUNetV21Identifier)
-        XCTAssertEqual(run.sampler, DiffuseFlowV2.v21Identifier)
+        XCTAssertEqual(run.architecture, NativeArchitecture.diffuseFlowUNetV22Identifier)
+        XCTAssertEqual(run.sampler, DiffuseFlowV2.v22Identifier)
         XCTAssertEqual(run.updates, 1)
 
         let withEXR = try await project.generateMaterial(
@@ -606,8 +606,8 @@ final class DiffuseGeneratorTests: XCTestCase {
         let run = try await project.trainDiffuseGenerator(datasetID: datasetID, settings: settings) { _ in }
         XCTAssertEqual(run.resolvedTargetMode, .jointPBR)
         XCTAssertEqual(run.product, NativeModelProduct.pbrFlowV2.rawValue)
-        XCTAssertEqual(run.architecture, NativeArchitecture.pbrFlowUNetV21Identifier)
-        XCTAssertEqual(run.sampler, DiffuseFlowV2.v21Identifier)
+        XCTAssertEqual(run.architecture, NativeArchitecture.pbrFlowUNetV22Identifier)
+        XCTAssertEqual(run.sampler, DiffuseFlowV2.v22Identifier)
 
         let result = try await project.generateMaterial(
             runID: run.id, source: .model, seed: 55, size: 1024, steps: 2, exportLinearEXR: true
@@ -704,9 +704,9 @@ final class DiffuseGeneratorTests: XCTestCase {
         ) { _ in }
         XCTAssertEqual(resumed.resolvedArchitectureMode, .cascaded)
         XCTAssertEqual(resumed.product, NativeModelProduct.diffuseCascadeRefinerV2.rawValue)
-        XCTAssertEqual(resumed.architecture, NativeArchitecture.diffuseCascadeRefinerV21Identifier)
-        XCTAssertEqual(resumed.baseArchitecture, NativeArchitecture.diffuseCascadeBaseV21Identifier)
-        XCTAssertEqual(resumed.sampler, DiffuseFlowV2.v21Identifier)
+        XCTAssertEqual(resumed.architecture, NativeArchitecture.diffuseCascadeRefinerV22Identifier)
+        XCTAssertEqual(resumed.baseArchitecture, NativeArchitecture.diffuseCascadeBaseV22Identifier)
+        XCTAssertEqual(resumed.sampler, DiffuseFlowV2.v22Identifier)
         XCTAssertNotNil(resumed.baseWeightsSHA256)
         XCTAssertNotNil(resumed.baseCoreMLSHA256)
         XCTAssertGreaterThan(resumed.updates, stopReceipt.completedUpdates)
@@ -722,23 +722,47 @@ final class DiffuseGeneratorTests: XCTestCase {
     }
 
     func testFlowV21TimestepScheduleAndSamplingGridBounds() {
-        XCTAssertEqual(DiffuseFlowV2.shiftAlpha(side: 1024, isRefiner: false, isCascadeBase: false, isV21: true), 3.0, accuracy: 1e-6)
-        XCTAssertEqual(DiffuseFlowV2.shiftAlpha(side: 256, isRefiner: false, isCascadeBase: true, isV21: true), 2.5, accuracy: 1e-6)
-        XCTAssertEqual(DiffuseFlowV2.shiftAlpha(side: 1024, isRefiner: true, isCascadeBase: false, isV21: true), 2.0, accuracy: 1e-6)
-        XCTAssertEqual(DiffuseFlowV2.shiftAlpha(side: 1024, isRefiner: false, isCascadeBase: false, isV21: false), 6.0, accuracy: 1e-6)
+        XCTAssertEqual(DiffuseFlowV2.shiftAlpha(side: 1024, isRefiner: false, isCascadeBase: false, version: .v21), 3.0, accuracy: 1e-6)
+        XCTAssertEqual(DiffuseFlowV2.shiftAlpha(side: 256, isRefiner: false, isCascadeBase: true, version: .v21), 2.5, accuracy: 1e-6)
+        XCTAssertEqual(DiffuseFlowV2.shiftAlpha(side: 1024, isRefiner: true, isCascadeBase: false, version: .v21), 2.0, accuracy: 1e-6)
+        XCTAssertEqual(DiffuseFlowV2.shiftAlpha(side: 1024, isRefiner: false, isCascadeBase: false, version: .v2), 6.0, accuracy: 1e-6)
+        XCTAssertEqual(DiffuseFlowV2.shiftAlpha(side: 1024, isRefiner: false, isCascadeBase: false, version: .v22), 2.0, accuracy: 1e-6)
+        XCTAssertEqual(DiffuseFlowV2.shiftAlpha(side: 256, isRefiner: false, isCascadeBase: true, version: .v22), 1.5, accuracy: 1e-6)
+        XCTAssertEqual(DiffuseFlowV2.shiftAlpha(side: 1024, isRefiner: true, isCascadeBase: false, version: .v22), 1.5, accuracy: 1e-6)
 
         let times = DiffuseFlowV2.stratifiedWindowTimes(count: 64, alpha: 3.0, seed: 17, maxTime: 0.95)
         XCTAssertEqual(times.count, 64)
         XCTAssertTrue(times.allSatisfy { $0 >= 0.001 && $0 <= 0.95 + 1e-6 })
 
+        let lnSingle = DiffuseFlowV2.stratifiedWindowTimes(count: 1, alpha: 2.0, seed: 17, maxTime: 0.999, useLogitNormal: true)
+        XCTAssertEqual(lnSingle.count, 1)
+        XCTAssertTrue(lnSingle[0] >= 0.001 && lnSingle[0] <= 0.999)
+
+        let lnTimes = DiffuseFlowV2.stratifiedWindowTimes(count: 64, alpha: 2.0, seed: 17, maxTime: 0.999, useLogitNormal: true)
+        XCTAssertEqual(lnTimes.count, 64)
+        XCTAssertTrue(lnTimes.allSatisfy { $0 >= 0.001 && $0 <= 0.999 })
+        XCTAssertTrue(lnTimes.contains { $0 < 0.2 })
+        XCTAssertTrue(lnTimes.contains { $0 > 0.7 })
+
         for steps in [2, 32, 64, 100, 128] {
-            let grid = DiffuseFlowV2.samplingGrid(steps: steps, alpha: 3.0, isV21: true, velocityDenomMin: 0.05)
+            let grid = DiffuseFlowV2.samplingGrid(steps: steps, alpha: 3.0, version: .v21, velocityDenomMin: 0.05)
             XCTAssertEqual(grid.count, steps + 1)
             XCTAssertEqual(grid.first ?? -1, 0, accuracy: 1e-6)
             XCTAssertEqual(grid.last ?? -1, 1, accuracy: 1e-6)
             XCTAssertLessThanOrEqual(grid[steps - 1], 0.95 + 1e-6)
             for idx in 0..<steps {
                 XCTAssertLessThan(grid[idx], grid[idx + 1], "Sampling grid must be strictly increasing at step \(steps)")
+            }
+
+            let grid22 = DiffuseFlowV2.samplingGrid(steps: steps, alpha: 2.0, version: .v22, velocityDenomMin: 0.05)
+            XCTAssertEqual(grid22.count, steps + 1)
+            XCTAssertEqual(grid22.first ?? -1, 0, accuracy: 1e-6)
+            XCTAssertEqual(grid22.last ?? -1, 1, accuracy: 1e-6)
+            if steps == 100 {
+                XCTAssertGreaterThan(grid22[steps - 1], 0.95)
+            }
+            for idx in 0..<steps {
+                XCTAssertLessThan(grid22[idx], grid22[idx + 1], "v2.2 sampling grid must be strictly increasing at step \(steps)")
             }
         }
     }
@@ -757,119 +781,124 @@ final class DiffuseGeneratorTests: XCTestCase {
         let projectID = await project.document.id
         let datasetID = ImageMetadataStore.categoryID("Bricks")
 
-        var settings = DiffuseGeneratorSettings()
-        settings.architectureMode = .singleStep
-        settings.targetMode = .diffuseOnly
-        settings.imageSize = 128
-        settings.sourceResolutionLevels = 1
-        settings.cropsPerHighResImage = 1
-        settings.width = 8
-        settings.gradientAccumulationSteps = 1
-        settings.epochs = 1
-        settings.seed = 42
+        for (legacyID, expectedSampler) in [
+            (NativeArchitecture.diffuseFlowUNetV2Identifier, DiffuseFlowV2.identifier),
+            (NativeArchitecture.diffuseFlowUNetV21Identifier, DiffuseFlowV2.v21Identifier),
+        ] {
+            var settings = DiffuseGeneratorSettings()
+            settings.architectureMode = .singleStep
+            settings.targetMode = .diffuseOnly
+            settings.imageSize = 128
+            settings.sourceResolutionLevels = 1
+            settings.cropsPerHighResImage = 1
+            settings.width = 8
+            settings.gradientAccumulationSteps = 1
+            settings.epochs = 1
+            settings.seed = 42
 
-        let legacyV2Arch = try NativeArchitecture(
-            mapKind: NativeModelProduct.diffuseFlowV2.rawValue,
-            width: 8, blocks: 1,
-            identifier: NativeArchitecture.diffuseFlowUNetV2Identifier
-        )
-        let session = try NativeTrainingSession(
-            architecture: legacyV2Arch,
-            options: try NativeTrainingOptions(scalarLoss: .flowVelocityMSEV2, emaDecay: settings.emaDecay),
-            seed: 42
-        )
-        let legacyRunID = UUID().uuidString.lowercased()
-        let runDir = project.projectFolder.appendingPathComponent("diffuse-generators/\(legacyRunID)", isDirectory: true)
-        try FileManager.default.createDirectory(at: runDir, withIntermediateDirectories: true)
+            let legacyArch = try NativeArchitecture(
+                mapKind: NativeModelProduct.diffuseFlowV2.rawValue,
+                width: 8, blocks: 1,
+                identifier: legacyID
+            )
+            let session = try NativeTrainingSession(
+                architecture: legacyArch,
+                options: try NativeTrainingOptions(scalarLoss: .flowVelocityMSEV2, emaDecay: settings.emaDecay),
+                seed: 42
+            )
+            let legacyRunID = UUID().uuidString.lowercased()
+            let runDir = project.projectFolder.appendingPathComponent("diffuse-generators/\(legacyRunID)", isDirectory: true)
+            try FileManager.default.createDirectory(at: runDir, withIntermediateDirectories: true)
 
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(settings).write(to: runDir.appendingPathComponent("settings.json"), options: .atomic)
-        let runMeta = ExperimentalRunMetadataFile(
-            projectID: projectID, runID: legacyRunID, product: legacyV2Arch.mapKind,
-            datasetID: datasetID, category: "Bricks", label: "Legacy v2",
-            createdAt: .now, settings: settings, requestedSeed: 42,
-            lineage: nil, status: "completed"
-        )
-        try ExperimentalRunFiles.writeRunMetadata(runMeta, to: runDir)
-        let settingsDict = try ExperimentalRunFiles.encodeDictionary(settings)
-        let weights = try session.weights()
-        let emaWeights = try session.emaWeights()
-        let optState = try session.optimizerState()
-        let weightsURL = runDir.appendingPathComponent("weights.safetensors")
-        let coreMLURL = runDir.appendingPathComponent("generator.mlmodel")
-        try NativeWeights.write(emaWeights ?? weights, to: weightsURL)
-        let compiled = try NativeCoreML.export(weights: emaWeights ?? weights, architecture: legacyV2Arch, imageSize: 128, to: coreMLURL)
-        try? FileManager.default.removeItem(at: compiled)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try encoder.encode(settings).write(to: runDir.appendingPathComponent("settings.json"), options: .atomic)
+            let runMeta = ExperimentalRunMetadataFile(
+                projectID: projectID, runID: legacyRunID, product: legacyArch.mapKind,
+                datasetID: datasetID, category: "Bricks", label: "Legacy \(legacyID)",
+                createdAt: .now, settings: settings, requestedSeed: 42,
+                lineage: nil, status: "completed"
+            )
+            try ExperimentalRunFiles.writeRunMetadata(runMeta, to: runDir)
+            let settingsDict = try ExperimentalRunFiles.encodeDictionary(settings)
+            let weights = try session.weights()
+            let emaWeights = try session.emaWeights()
+            let optState = try session.optimizerState()
+            let weightsURL = runDir.appendingPathComponent("weights.safetensors")
+            let coreMLURL = runDir.appendingPathComponent("generator.mlmodel")
+            try NativeWeights.write(emaWeights ?? weights, to: weightsURL)
+            let compiled = try NativeCoreML.export(weights: emaWeights ?? weights, architecture: legacyArch, imageSize: 128, to: coreMLURL)
+            try? FileManager.default.removeItem(at: compiled)
 
-        let descriptor: [String: Any] = [
-            "schema": "loom-factory-checkpoint-v1",
-            "status": "completed",
-            "project_id": projectID,
-            "dataset_id": datasetID,
-            "dataset_name": "Bricks",
-            "kind": "experimental",
-            "product": legacyV2Arch.mapKind,
-            "architecture": legacyV2Arch.identifier,
-            "architecture_config": legacyV2Arch.descriptor,
-            "settings": settingsDict,
-            "requested_seed": 42,
-            "material_count": 1,
-            "source_image_count": 1,
-            "epochs_completed": 1,
-            "updates": 1,
-            "history": [[
-                "epoch": 1, "loss": 1.1, "learning_rate": 0.0002,
-                "update": 1, "mean_gradient_norm": 0.5, "peak_gradient_norm": 0.5,
-                "clipped_updates": 0, "optimizer_updates": 1, "gradient_clip_threshold": 1.0
-            ]],
-            "optimizer_updates": 0,
-            "backend": "swift-mpsgraph-metal",
-            "saved_at": ISO8601DateFormatter().string(from: .now)
-        ]
-        try TrainingCheckpointFiles.write(
-            weights: weights, optimizer: optState, bestWeights: nil, emaWeights: emaWeights,
-            descriptor: descriptor, directory: runDir
-        )
-        let legacyRun = DiffuseGeneratorRun(
-            id: legacyRunID, projectID: projectID, datasetID: datasetID, category: "Bricks",
-            settings: settings, createdAt: runMeta.createdAt, materialCount: 1, sourceImageCount: 1,
-            updates: 1, loss: 1.1,
-            weightsSHA256: try NativeFileHash.sha256(weightsURL),
-            coreMLSHA256: try NativeFileHash.sha256(coreMLURL),
-            architecture: legacyV2Arch.identifier, product: legacyV2Arch.mapKind,
-            sampler: DiffuseFlowV2.identifier, requestedSeed: 42, label: "Legacy v2",
-            epochsCompleted: 1, priorEpochs: 0, priorUpdates: 0,
-            architectureMode: .singleStep, targetMode: .diffuseOnly
-        )
-        try encoder.encode(legacyRun).write(to: runDir.appendingPathComponent("generator.json"), options: .atomic)
+            let descriptor: [String: Any] = [
+                "schema": "loom-factory-checkpoint-v1",
+                "status": "completed",
+                "project_id": projectID,
+                "dataset_id": datasetID,
+                "dataset_name": "Bricks",
+                "kind": "experimental",
+                "product": legacyArch.mapKind,
+                "architecture": legacyArch.identifier,
+                "architecture_config": legacyArch.descriptor,
+                "settings": settingsDict,
+                "requested_seed": 42,
+                "material_count": 1,
+                "source_image_count": 1,
+                "epochs_completed": 1,
+                "updates": 1,
+                "history": [[
+                    "epoch": 1, "loss": 1.1, "learning_rate": 0.0002,
+                    "update": 1, "mean_gradient_norm": 0.5, "peak_gradient_norm": 0.5,
+                    "clipped_updates": 0, "optimizer_updates": 1, "gradient_clip_threshold": 1.0
+                ]],
+                "optimizer_updates": 0,
+                "backend": "swift-mpsgraph-metal",
+                "saved_at": ISO8601DateFormatter().string(from: .now)
+            ]
+            try TrainingCheckpointFiles.write(
+                weights: weights, optimizer: optState, bestWeights: nil, emaWeights: emaWeights,
+                descriptor: descriptor, directory: runDir
+            )
+            let legacyRun = DiffuseGeneratorRun(
+                id: legacyRunID, projectID: projectID, datasetID: datasetID, category: "Bricks",
+                settings: settings, createdAt: runMeta.createdAt, materialCount: 1, sourceImageCount: 1,
+                updates: 1, loss: 1.1,
+                weightsSHA256: try NativeFileHash.sha256(weightsURL),
+                coreMLSHA256: try NativeFileHash.sha256(coreMLURL),
+                architecture: legacyArch.identifier, product: legacyArch.mapKind,
+                sampler: expectedSampler, requestedSeed: 42, label: "Legacy \(legacyID)",
+                epochsCompleted: 1, priorEpochs: 0, priorUpdates: 0,
+                architectureMode: .singleStep, targetMode: .diffuseOnly
+            )
+            try encoder.encode(legacyRun).write(to: runDir.appendingPathComponent("generator.json"), options: .atomic)
 
-        // Generate from both saved model and checkpoint of legacy v2
-        let genFromModel = try await project.generateMaterial(
-            runID: legacyRunID, source: .model, seed: 5, size: 1024, steps: 2, exportLinearEXR: false
-        ) { _ in }
-        XCTAssertTrue(FileManager.default.fileExists(atPath: genFromModel.diffusePNG.path))
+            // Generate from both saved model and checkpoint -> preserves v2 / v2.1
+            let genFromModel = try await project.generateMaterial(
+                runID: legacyRunID, source: .model, seed: 5, size: 1024, steps: 2, exportLinearEXR: false
+            ) { _ in }
+            XCTAssertTrue(FileManager.default.fileExists(atPath: genFromModel.diffusePNG.path))
 
-        let genFromCkpt = try await project.generateMaterial(
-            runID: legacyRunID, source: .checkpoint, seed: 5, size: 1024, steps: 2, exportLinearEXR: false
-        ) { _ in }
-        XCTAssertTrue(FileManager.default.fileExists(atPath: genFromCkpt.diffusePNG.path))
+            let genFromCkpt = try await project.generateMaterial(
+                runID: legacyRunID, source: .checkpoint, seed: 5, size: 1024, steps: 2, exportLinearEXR: false
+            ) { _ in }
+            XCTAssertTrue(FileManager.default.fileExists(atPath: genFromCkpt.diffusePNG.path))
 
-        // Export checkpoint and continue model/checkpoint -> must preserve legacy v2 ID, not migrate to v2.1
-        let exported = try await project.exportDiffuseGeneratorCheckpoint(runID: legacyRunID)
-        XCTAssertEqual(exported.architecture, NativeArchitecture.diffuseFlowUNetV2Identifier)
-        XCTAssertEqual(exported.sampler, DiffuseFlowV2.identifier)
+            // Export checkpoint and continue model/checkpoint -> preserves exact v2 or v2.1 ID, never migrates to v2.2
+            let exported = try await project.exportDiffuseGeneratorCheckpoint(runID: legacyRunID)
+            XCTAssertEqual(exported.architecture, legacyID)
+            XCTAssertEqual(exported.sampler, expectedSampler)
 
-        let continuedCkpt = try await project.trainDiffuseGenerator(
-            datasetID: datasetID, settings: settings, start: .checkpoint(runID: legacyRunID), runLabel: "Cont v2 ckpt"
-        ) { _ in }
-        XCTAssertEqual(continuedCkpt.architecture, NativeArchitecture.diffuseFlowUNetV2Identifier)
-        XCTAssertEqual(continuedCkpt.sampler, DiffuseFlowV2.identifier)
+            let continuedCkpt = try await project.trainDiffuseGenerator(
+                datasetID: datasetID, settings: settings, start: .checkpoint(runID: legacyRunID), runLabel: "Cont \(legacyID) ckpt"
+            ) { _ in }
+            XCTAssertEqual(continuedCkpt.architecture, legacyID)
+            XCTAssertEqual(continuedCkpt.sampler, expectedSampler)
 
-        let continuedModel = try await project.trainDiffuseGenerator(
-            datasetID: datasetID, settings: settings, start: .model(runID: legacyRunID), runLabel: "Cont v2 model"
-        ) { _ in }
-        XCTAssertEqual(continuedModel.architecture, NativeArchitecture.diffuseFlowUNetV2Identifier)
-        XCTAssertEqual(continuedModel.sampler, DiffuseFlowV2.identifier)
+            let continuedModel = try await project.trainDiffuseGenerator(
+                datasetID: datasetID, settings: settings, start: .model(runID: legacyRunID), runLabel: "Cont \(legacyID) model"
+            ) { _ in }
+            XCTAssertEqual(continuedModel.architecture, legacyID)
+            XCTAssertEqual(continuedModel.sampler, expectedSampler)
+        }
     }
 }

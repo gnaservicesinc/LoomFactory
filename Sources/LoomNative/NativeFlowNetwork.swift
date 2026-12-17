@@ -84,6 +84,30 @@ public enum NativeFlowNetwork {
             Spec(dataChannels: 8, conditioningChannels: 8, patchSize: 2,
                  channelMultipliers: [1, 2, 3, 4], useBottleneckAttention: false,
                  usesXPrediction: true, usesVarianceScaling: true, usesConditioningResidual: true, velocityDenomMin: 0.05)
+        case NativeArchitecture.diffuseFlowUNetV22Identifier:
+            Spec(dataChannels: 3, conditioningChannels: 0, patchSize: 1,
+                 channelMultipliers: [1, 1, 2, 3, 4, 4, 4], useBottleneckAttention: true,
+                 usesXPrediction: false, usesVarianceScaling: true, usesConditioningResidual: false)
+        case NativeArchitecture.diffuseCascadeBaseV22Identifier:
+            Spec(dataChannels: 3, conditioningChannels: 0, patchSize: 1,
+                 channelMultipliers: [1, 2, 3, 4, 4], useBottleneckAttention: true,
+                 usesXPrediction: false, usesVarianceScaling: true, usesConditioningResidual: false)
+        case NativeArchitecture.diffuseCascadeRefinerV22Identifier:
+            Spec(dataChannels: 3, conditioningChannels: 3, patchSize: 1,
+                 channelMultipliers: [1, 1, 2, 3, 4], useBottleneckAttention: false,
+                 usesXPrediction: false, usesVarianceScaling: true, usesConditioningResidual: false)
+        case NativeArchitecture.pbrFlowUNetV22Identifier:
+            Spec(dataChannels: 8, conditioningChannels: 0, patchSize: 1,
+                 channelMultipliers: [1, 1, 2, 3, 4, 4, 4], useBottleneckAttention: true,
+                 usesXPrediction: false, usesVarianceScaling: true, usesConditioningResidual: false)
+        case NativeArchitecture.pbrCascadeBaseV22Identifier:
+            Spec(dataChannels: 8, conditioningChannels: 0, patchSize: 1,
+                 channelMultipliers: [1, 2, 3, 4, 4], useBottleneckAttention: true,
+                 usesXPrediction: false, usesVarianceScaling: true, usesConditioningResidual: false)
+        case NativeArchitecture.pbrCascadeRefinerV22Identifier:
+            Spec(dataChannels: 8, conditioningChannels: 8, patchSize: 1,
+                 channelMultipliers: [1, 1, 2, 3, 4], useBottleneckAttention: false,
+                 usesXPrediction: false, usesVarianceScaling: true, usesConditioningResidual: false)
         default:
             nil
         }
