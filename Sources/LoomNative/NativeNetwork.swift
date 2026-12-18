@@ -38,6 +38,12 @@ public struct NativeArchitecture: Sendable, Equatable {
     public static let pbrFlowUNetV23Identifier = "loom-factory-pbr-flow-unet-v2.3"
     public static let pbrCascadeBaseV23Identifier = "loom-factory-pbr-cascade-base-v2.3"
     public static let pbrCascadeRefinerV23Identifier = "loom-factory-pbr-cascade-refiner-v2.3"
+    public static let diffuseFlowUNetV24Identifier = "loom-factory-diffuse-flow-unet-v2.4"
+    public static let diffuseCascadeBaseV24Identifier = "loom-factory-diffuse-cascade-base-v2.4"
+    public static let diffuseCascadeRefinerV24Identifier = "loom-factory-diffuse-cascade-refiner-v2.4"
+    public static let pbrFlowUNetV24Identifier = "loom-factory-pbr-flow-unet-v2.4"
+    public static let pbrCascadeBaseV24Identifier = "loom-factory-pbr-cascade-base-v2.4"
+    public static let pbrCascadeRefinerV24Identifier = "loom-factory-pbr-cascade-refiner-v2.4"
     public static let missingMapsCompactIdentifier = "loom-factory-missing-maps-compact-v1"
     public static let identifier = "loom-factory-material-residual-v1"
     /// A distinct inference identity: negative hidden features retain a 0.1
@@ -58,12 +64,10 @@ public struct NativeArchitecture: Sendable, Equatable {
     public var product: NativeModelProduct { NativeModelProduct(rawValue: mapKind)! }
     public var isGenerator: Bool { product.isGenerator }
     public var isFlowV2: Bool { product.isFlowV2Generator }
-    public var isFlowV21: Bool { flowSpec?.usesXPrediction == true }
-    public var isFlowV22: Bool {
-        guard let flowSpec else { return false }
-        return !flowSpec.usesXPrediction && flowSpec.usesVarianceScaling && !flowSpec.usesEDMPreconditioning
-    }
-    public var isFlowV23: Bool { flowSpec?.usesEDMPreconditioning == true }
+    public var isFlowV21: Bool { flowSpec?.version == .v21 }
+    public var isFlowV22: Bool { flowSpec?.version == .v22 }
+    public var isFlowV23: Bool { flowSpec?.version == .v23 }
+    public var isFlowV24: Bool { flowSpec?.version == .v24 }
     public var isLegacyCompactGenerator: Bool { identifier == Self.diffuseFlowIdentifier }
     public var isMissingMaps: Bool { product == .missingMapsReplacer }
     public var isPhoto: Bool { product.isPhoto }
@@ -213,11 +217,13 @@ public struct NativeArchitecture: Sendable, Equatable {
             result["minimum_grid_size"] = flowSpec.minimumGridSize
             result["lora_scope"] = "unsupported-v1"
             result["product"] = mapKind
-            result["sampler"] = isFlowV23
-                ? "rectified-flow-heun-v2.3"
-                : (isFlowV22
-                    ? "rectified-flow-heun-v2.2"
-                    : (flowSpec.usesXPrediction ? "rectified-flow-heun-v2.1" : "rectified-flow-heun-v2"))
+            result["sampler"] = isFlowV24
+                ? "rectified-flow-heun-v2.4"
+                : (isFlowV23
+                    ? "rectified-flow-heun-v2.3"
+                    : (isFlowV22
+                        ? "rectified-flow-heun-v2.2"
+                        : (flowSpec.usesXPrediction ? "rectified-flow-heun-v2.1" : "rectified-flow-heun-v2")))
             result["prediction_parameterization"] = flowSpec.usesEDMPreconditioning
                 ? (flowSpec.usesConditioningResidual ? "edm-velocity-cond-residual-v1" : "edm-velocity-v1")
                 : (flowSpec.usesXPrediction
@@ -230,11 +236,27 @@ public struct NativeArchitecture: Sendable, Equatable {
             }
             if flowSpec.usesEDMPreconditioning {
                 result["edm_sigma_data"] = Double(flowSpec.edmSigmaData)
-                result["loss_weighting"] = "edm-velocity-snr-v1"
+                result["loss_weighting"] = flowSpec.usesStructuralEdgeLoss
+                    ? "edm-velocity-snr-structural-v1"
+                    : "edm-velocity-snr-v1"
+            }
+            if flowSpec.usesAntiAliasedDownsample {
+                result["downsampling"] = "circular-3x3-stride2-v1"
             }
             if let minLevel = flowSpec.axialContextMinLevel {
                 result["axial_context"] = "toroidal-row-col-global-v1"
                 result["axial_context_min_level"] = minLevel
+            }
+            if !flowSpec.directionalStripLevels.isEmpty {
+                result["directional_strips"] = "toroidal-gated-dw-1x7-7x1-v1"
+                result["directional_strip_levels"] = flowSpec.directionalStripLevels.sorted()
+            }
+            if !flowSpec.axialAttentionLevels.isEmpty || flowSpec.usesBottleneckAxialAttention {
+                result["axial_attention"] = "toroidal-row-col-rope-v1"
+                result["axial_attention_levels"] = flowSpec.axialAttentionLevels.sorted()
+            }
+            if flowSpec.usesBottleneck2DRoPE {
+                result["bottleneck_attention_rope"] = "toroidal-2d-harmonic-v1"
             }
             if product.isPBRGenerator {
                 result["input"] = product.isCascadeRefiner

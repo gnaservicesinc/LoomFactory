@@ -523,8 +523,8 @@ final class DiffuseGeneratorTests: XCTestCase {
         XCTAssertEqual(run.resolvedArchitectureMode, .singleStep)
         XCTAssertEqual(run.resolvedTargetMode, .diffuseOnly)
         XCTAssertEqual(run.product, NativeModelProduct.diffuseFlowV2.rawValue)
-        XCTAssertEqual(run.architecture, NativeArchitecture.diffuseFlowUNetV23Identifier)
-        XCTAssertEqual(run.sampler, DiffuseFlowV2.v23Identifier)
+        XCTAssertEqual(run.architecture, NativeArchitecture.diffuseFlowUNetV24Identifier)
+        XCTAssertEqual(run.sampler, DiffuseFlowV2.v24Identifier)
         XCTAssertEqual(run.updates, 1)
 
         let withEXR = try await project.generateMaterial(
@@ -606,8 +606,8 @@ final class DiffuseGeneratorTests: XCTestCase {
         let run = try await project.trainDiffuseGenerator(datasetID: datasetID, settings: settings) { _ in }
         XCTAssertEqual(run.resolvedTargetMode, .jointPBR)
         XCTAssertEqual(run.product, NativeModelProduct.pbrFlowV2.rawValue)
-        XCTAssertEqual(run.architecture, NativeArchitecture.pbrFlowUNetV23Identifier)
-        XCTAssertEqual(run.sampler, DiffuseFlowV2.v23Identifier)
+        XCTAssertEqual(run.architecture, NativeArchitecture.pbrFlowUNetV24Identifier)
+        XCTAssertEqual(run.sampler, DiffuseFlowV2.v24Identifier)
 
         let result = try await project.generateMaterial(
             runID: run.id, source: .model, seed: 55, size: 1024, steps: 2, exportLinearEXR: true
@@ -704,9 +704,9 @@ final class DiffuseGeneratorTests: XCTestCase {
         ) { _ in }
         XCTAssertEqual(resumed.resolvedArchitectureMode, .cascaded)
         XCTAssertEqual(resumed.product, NativeModelProduct.diffuseCascadeRefinerV2.rawValue)
-        XCTAssertEqual(resumed.architecture, NativeArchitecture.diffuseCascadeRefinerV23Identifier)
-        XCTAssertEqual(resumed.baseArchitecture, NativeArchitecture.diffuseCascadeBaseV23Identifier)
-        XCTAssertEqual(resumed.sampler, DiffuseFlowV2.v23Identifier)
+        XCTAssertEqual(resumed.architecture, NativeArchitecture.diffuseCascadeRefinerV24Identifier)
+        XCTAssertEqual(resumed.baseArchitecture, NativeArchitecture.diffuseCascadeBaseV24Identifier)
+        XCTAssertEqual(resumed.sampler, DiffuseFlowV2.v24Identifier)
         XCTAssertNotNil(resumed.baseWeightsSHA256)
         XCTAssertNotNil(resumed.baseCoreMLSHA256)
         XCTAssertGreaterThan(resumed.updates, stopReceipt.completedUpdates)
@@ -732,6 +732,9 @@ final class DiffuseGeneratorTests: XCTestCase {
         XCTAssertEqual(DiffuseFlowV2.shiftAlpha(side: 1024, isRefiner: false, isCascadeBase: false, version: .v23), 2.0, accuracy: 1e-6)
         XCTAssertEqual(DiffuseFlowV2.shiftAlpha(side: 256, isRefiner: false, isCascadeBase: true, version: .v23), 1.5, accuracy: 1e-6)
         XCTAssertEqual(DiffuseFlowV2.shiftAlpha(side: 1024, isRefiner: true, isCascadeBase: false, version: .v23), 1.25, accuracy: 1e-6)
+        XCTAssertEqual(DiffuseFlowV2.shiftAlpha(side: 1024, isRefiner: false, isCascadeBase: false, version: .v24), 2.0, accuracy: 1e-6)
+        XCTAssertEqual(DiffuseFlowV2.shiftAlpha(side: 256, isRefiner: false, isCascadeBase: true, version: .v24), 1.5, accuracy: 1e-6)
+        XCTAssertEqual(DiffuseFlowV2.shiftAlpha(side: 1024, isRefiner: true, isCascadeBase: false, version: .v24), 1.25, accuracy: 1e-6)
 
         let times = DiffuseFlowV2.stratifiedWindowTimes(count: 64, alpha: 3.0, seed: 17, maxTime: 0.95)
         XCTAssertEqual(times.count, 64)
@@ -780,6 +783,9 @@ final class DiffuseGeneratorTests: XCTestCase {
 
             let grid23 = DiffuseFlowV2.samplingGrid(steps: steps, alpha: 2.0, version: .v23, velocityDenomMin: 0.05)
             XCTAssertEqual(grid23, grid22)
+
+            let grid24 = DiffuseFlowV2.samplingGrid(steps: steps, alpha: 2.0, version: .v24, velocityDenomMin: 0.05)
+            XCTAssertEqual(grid24, grid22)
         }
     }
 
@@ -801,6 +807,7 @@ final class DiffuseGeneratorTests: XCTestCase {
             (NativeArchitecture.diffuseFlowUNetV2Identifier, DiffuseFlowV2.identifier),
             (NativeArchitecture.diffuseFlowUNetV21Identifier, DiffuseFlowV2.v21Identifier),
             (NativeArchitecture.diffuseFlowUNetV22Identifier, DiffuseFlowV2.v22Identifier),
+            (NativeArchitecture.diffuseFlowUNetV23Identifier, DiffuseFlowV2.v23Identifier),
         ] {
             var settings = DiffuseGeneratorSettings()
             settings.architectureMode = .singleStep
@@ -990,9 +997,9 @@ final class DiffuseGeneratorTests: XCTestCase {
         settings.seed = 303
 
         let run = try await project.trainDiffuseGenerator(datasetID: datasetID, settings: settings) { _ in }
-        XCTAssertEqual(run.architecture, NativeArchitecture.diffuseCascadeRefinerV23Identifier)
-        XCTAssertEqual(run.baseArchitecture, NativeArchitecture.diffuseCascadeBaseV23Identifier)
-        XCTAssertEqual(run.sampler, DiffuseFlowV2.v23Identifier)
+        XCTAssertEqual(run.architecture, NativeArchitecture.diffuseCascadeRefinerV24Identifier)
+        XCTAssertEqual(run.baseArchitecture, NativeArchitecture.diffuseCascadeBaseV24Identifier)
+        XCTAssertEqual(run.sampler, DiffuseFlowV2.v24Identifier)
         XCTAssertEqual(run.updates, 3) // 2 base epochs * 1 fused step + 1 refiner epoch * 1 step
         let draw = try await project.generateMaterial(
             runID: run.id, source: .model, seed: 12, size: 1024, steps: 2, exportLinearEXR: false

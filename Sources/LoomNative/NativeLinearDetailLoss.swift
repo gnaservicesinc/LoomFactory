@@ -8,11 +8,10 @@ extension MPSGraph {
         return mean(of: multiplication(residual, residual, name: nil), axes: [0, 1, 2, 3], name: nil)
     }
 
-    /// EDM-preconditioned velocity SNR loss: multiplies velocity MSE by
-    /// `((1 - t)^2 + t^2 * sigma_data^2) / sigma_data^2`, which is algebraically
-    /// identical to unit-variance `||F(x_in, t) - y_target||^2` across `t in [0, 1]`.
-    func flowEDMVelocityMSELoss(input: MPSGraphTensor, prediction: MPSGraphTensor, target: MPSGraphTensor,
-                                spatialChannels: Int, sigmaData: Float) -> MPSGraphTensor {
+    private func flowEDMVelocityComponents(
+        input: MPSGraphTensor, prediction: MPSGraphTensor, target: MPSGraphTensor,
+        spatialChannels: Int, sigmaData: Float
+    ) -> (loss: MPSGraphTensor, tScalar: MPSGraphTensor, oneMinusT: MPSGraphTensor, residual: MPSGraphTensor) {
         let shape = input.shape!.map(\.intValue)
         let batch = shape[0], height = shape[2], width = shape[3]
         let timePlane = sliceTensor(input, starts: [0, NSNumber(value: spatialChannels), 0, 0],
@@ -29,7 +28,86 @@ extension MPSGraph {
         let weight = scaled(denomSq, 1.0 / sigmaSq)
         let residual = subtraction(prediction, target, name: nil)
         let squared = multiplication(residual, residual, name: nil)
-        return mean(of: multiplication(weight, squared, name: nil), axes: [0, 1, 2, 3], name: nil)
+        let loss = mean(of: multiplication(weight, squared, name: nil), axes: [0, 1, 2, 3], name: nil)
+        return (loss, tScalar, oneMinusT, residual)
+    }
+
+    /// EDM-preconditioned velocity SNR loss: multiplies velocity MSE by
+    /// `((1 - t)^2 + t^2 * sigma_data^2) / sigma_data^2`, which is algebraically
+    /// identical to unit-variance `||F(x_in, t) - y_target||^2` across `t in [0, 1]`.
+    func flowEDMVelocityMSELoss(input: MPSGraphTensor, prediction: MPSGraphTensor, target: MPSGraphTensor,
+                                spatialChannels: Int, sigmaData: Float) -> MPSGraphTensor {
+        flowEDMVelocityComponents(input: input, prediction: prediction, target: target,
+                                  spatialChannels: spatialChannels, sigmaData: sigmaData).loss
+    }
+
+    /// Flow v2.4 EDM velocity SNR loss plus multi-scale (4x, 8x, 16x) circular
+    /// horizontal/vertical edge MSE on implied clean error `(1 - t) * (v_hat - v)`,
+    /// weighted per-sample by `2 * t^2` so noise variance vanishes as `t -> 0`
+    /// while preserving exact Bayes-optimal conditional expectation.
+    func flowEDMStructuralVelocityMSELoss(input: MPSGraphTensor, prediction: MPSGraphTensor, target: MPSGraphTensor,
+                                          spatialChannels: Int, sigmaData: Float) -> MPSGraphTensor {
+        let components = flowEDMVelocityComponents(input: input, prediction: prediction, target: target,
+                                                   spatialChannels: spatialChannels, sigmaData: sigmaData)
+        let cleanErr = multiplication(components.oneMinusT, components.residual, name: nil)
+
+        func boxDown2x(_ tensor: MPSGraphTensor) -> MPSGraphTensor? {
+            let s = tensor.shape!.map(\.intValue)
+            let b = s[0], c = s[1], h = s[2], w = s[3]
+            guard h >= 2, w >= 2, h % 2 == 0, w % 2 == 0 else { return nil }
+            let evenY = sliceTensor(tensor, starts: [0, 0, 0, 0],
+                                    ends: [b, c, h, w].map(NSNumber.init(value:)),
+                                    strides: [1, 1, 2, 1], name: nil)
+            let oddY = sliceTensor(tensor, starts: [0, 0, 1, 0],
+                                   ends: [b, c, h, w].map(NSNumber.init(value:)),
+                                   strides: [1, 1, 2, 1], name: nil)
+            let avgY = scaled(addition(evenY, oddY, name: nil), 0.5)
+            let h2 = h / 2
+            let evenX = sliceTensor(avgY, starts: [0, 0, 0, 0],
+                                    ends: [b, c, h2, w].map(NSNumber.init(value:)),
+                                    strides: [1, 1, 1, 2], name: nil)
+            let oddX = sliceTensor(avgY, starts: [0, 0, 0, 1],
+                                   ends: [b, c, h2, w].map(NSNumber.init(value:)),
+                                   strides: [1, 1, 1, 2], name: nil)
+            return scaled(addition(evenX, oddX, name: nil), 0.5)
+        }
+
+        let e2 = boxDown2x(cleanErr)
+        let e4 = e2.flatMap(boxDown2x)
+        let e8 = e4.flatMap(boxDown2x)
+        let e16 = e8.flatMap(boxDown2x)
+
+        var scaleTerms: [MPSGraphTensor] = []
+        for candidate in [e4, e8, e16] {
+            guard let s = candidate else { continue }
+            let shape = s.shape!.map(\.intValue)
+            let b = shape[0], c = shape[1], hs = shape[2], ws = shape[3]
+            guard hs >= 2, ws >= 2 else { continue }
+            let rightX = sliceTensor(s, starts: [0, 0, 0, 1],
+                                     ends: [b, c, hs, ws].map(NSNumber.init(value:)),
+                                     strides: [1, 1, 1, 1], name: nil)
+            let wrapX = sliceTensor(s, starts: [0, 0, 0, 0],
+                                    ends: [b, c, hs, 1].map(NSNumber.init(value:)),
+                                    strides: [1, 1, 1, 1], name: nil)
+            let dx = subtraction(concatTensors([rightX, wrapX], dimension: 3, name: nil), s, name: nil)
+            let downY = sliceTensor(s, starts: [0, 0, 1, 0],
+                                    ends: [b, c, hs, ws].map(NSNumber.init(value:)),
+                                    strides: [1, 1, 1, 1], name: nil)
+            let wrapY = sliceTensor(s, starts: [0, 0, 0, 0],
+                                    ends: [b, c, 1, ws].map(NSNumber.init(value:)),
+                                    strides: [1, 1, 1, 1], name: nil)
+            let dy = subtraction(concatTensors([downY, wrapY], dimension: 2, name: nil), s, name: nil)
+            let dxSq = mean(of: multiplication(dx, dx, name: nil), axes: [1, 2, 3], name: nil)
+            let dySq = mean(of: multiplication(dy, dy, name: nil), axes: [1, 2, 3], name: nil)
+            scaleTerms.append(scaled(addition(dxSq, dySq, name: nil), 0.5))
+        }
+
+        guard let firstTerm = scaleTerms.first else { return components.loss }
+        let sumTerms = scaleTerms.dropFirst().reduce(firstTerm) { addition($0, $1, name: nil) }
+        let meanEdgeErr = scaled(sumTerms, 1.0 / Double(scaleTerms.count))
+        let timeGate = scaled(multiplication(components.tScalar, components.tScalar, name: nil), 2.0)
+        let structuralLoss = mean(of: multiplication(timeGate, meanEdgeErr, name: nil), axes: [0, 1, 2, 3], name: nil)
+        return addition(components.loss, structuralLoss, name: nil)
     }
 
     /// Opt-in squared error for original pixels and signed differences across

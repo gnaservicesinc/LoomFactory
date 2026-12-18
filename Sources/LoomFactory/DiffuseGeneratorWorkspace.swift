@@ -76,11 +76,11 @@ struct DiffuseGeneratorWorkspace: View {
                 Text("Epochs train the \(configured.baseSize)×\(configured.baseSize) base model; Refiner epochs train the \(configured.imageSize)×\(configured.imageSize) detail refiner.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Text("Base \(configured.baseParameterCount().formatted()) + Refiner \(configured.refinerParameterCount().formatted()) = \(configured.parameterCount().formatted()) parameters · Flow U-Net v2.3")
+                Text("Base \(configured.baseParameterCount().formatted()) + Refiner \(configured.refinerParameterCount().formatted()) = \(configured.parameterCount().formatted()) parameters · Flow U-Net v2.4")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
-                Text("\(configured.parameterCount().formatted()) parameters · Full-res native Flow U-Net v2.3")
+                Text("\(configured.parameterCount().formatted()) parameters · Full-res native Flow U-Net v2.4")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

@@ -553,31 +553,55 @@ public enum NativeCoreML {
             params.integers(6, [0, 0, 0, 0])
             return operation(name, [input], 995, params)
         }
-        enum CircularPadMode {
-            case none, both, heightOnly, widthOnly
+        func sliceStatic1D(_ name: String, _ input: String, start: Int, end: Int) -> String {
+            var params = CoreMLWire()
+            params.integers(1, [start])
+            params.integers(2, [0])
+            params.integers(3, [end])
+            params.integers(4, [0])
+            params.integers(5, [1])
+            params.integers(6, [0])
+            layer(name, [input], [name], 995, params, inputRanks: [1], outputRank: 1)
+            return name
         }
-        func circularPadH1(_ name: String, _ input: String) -> String {
+        enum CircularPadMode {
+            case none, both, heightOnly, widthOnly, top1Left1
+            case heightPad(Int), widthPad(Int)
+        }
+        func circularPadH(_ name: String, _ input: String, pad: Int) -> String {
             let top = sliceStatic(name + ".top", input,
-                                  beginIds: [0, 0, -1, 0], beginMasks: [1, 1, 0, 1],
+                                  beginIds: [0, 0, -pad, 0], beginMasks: [1, 1, 0, 1],
                                   endIds: [0, 0, 0, 0], endMasks: [1, 1, 1, 1])
             let bottom = sliceStatic(name + ".bottom", input,
                                      beginIds: [0, 0, 0, 0], beginMasks: [1, 1, 0, 1],
-                                     endIds: [0, 0, 1, 0], endMasks: [1, 1, 0, 1])
+                                     endIds: [0, 0, pad, 0], endMasks: [1, 1, 0, 1])
             return concat(name + ".pad_h", [top, input, bottom], axis: 2)
         }
-        func circularPadW1(_ name: String, _ input: String) -> String {
+        func circularPadW(_ name: String, _ input: String, pad: Int) -> String {
             let left = sliceStatic(name + ".left", input,
-                                   beginIds: [0, 0, 0, -1], beginMasks: [1, 1, 1, 0],
+                                   beginIds: [0, 0, 0, -pad], beginMasks: [1, 1, 1, 0],
                                    endIds: [0, 0, 0, 0], endMasks: [1, 1, 1, 1])
             let right = sliceStatic(name + ".right", input,
                                     beginIds: [0, 0, 0, 0], beginMasks: [1, 1, 1, 0],
-                                    endIds: [0, 0, 0, 1], endMasks: [1, 1, 1, 0])
+                                    endIds: [0, 0, 0, pad], endMasks: [1, 1, 1, 0])
             return concat(name + ".pad_w", [left, input, right], axis: 3)
+        }
+        func circularPadH1(_ name: String, _ input: String) -> String { circularPadH(name, input, pad: 1) }
+        func circularPadW1(_ name: String, _ input: String) -> String { circularPadW(name, input, pad: 1) }
+        func circularPadTop1Left1(_ name: String, _ input: String) -> String {
+            let top = sliceStatic(name + ".top", input,
+                                  beginIds: [0, 0, -1, 0], beginMasks: [1, 1, 0, 1],
+                                  endIds: [0, 0, 0, 0], endMasks: [1, 1, 1, 1])
+            let padH = concat(name + ".pad_h", [top, input], axis: 2)
+            let left = sliceStatic(name + ".left", padH,
+                                   beginIds: [0, 0, 0, -1], beginMasks: [1, 1, 1, 0],
+                                   endIds: [0, 0, 0, 0], endMasks: [1, 1, 1, 1])
+            return concat(name + ".pad_w", [left, padH], axis: 3)
         }
         func circularPad1(_ name: String, _ input: String) -> String {
             circularPadW1(name + ".w", circularPadH1(name + ".h", input))
         }
-        func conv(_ name: String, _ input: String, stride: Int = 1,
+        func conv(_ name: String, _ input: String, stride: Int = 1, groups: Int = 1,
                   circularPad: Bool = false, pad: CircularPadMode? = nil) -> String {
             let weight = weights[name + ".weight"]!, bias = weights[name + ".bias"]!
             let kernelH = weight.shape[2], kernelW = weight.shape[3]
@@ -587,9 +611,12 @@ public enum NativeCoreML {
             case .both: circularPad1(name + ".circ", input)
             case .heightOnly: circularPadH1(name + ".circh", input)
             case .widthOnly: circularPadW1(name + ".circw", input)
+            case .top1Left1: circularPadTop1Left1(name + ".circtl", input)
+            case .heightPad(let p): circularPadH(name + ".circh", input, pad: p)
+            case .widthPad(let p): circularPadW(name + ".circw", input, pad: p)
             }
             var params = CoreMLWire()
-            params.integer(1, weight.shape[0]); params.integer(2, weight.shape[1]); params.integer(10, 1)
+            params.integer(1, weight.shape[0]); params.integer(2, weight.shape[1]); params.integer(10, groups)
             params.integers(20, [kernelH, kernelW]); params.integers(30, [stride, stride]); params.integers(40, [1, 1])
             params.message(50, CoreMLWire()) // VALID
             params.integer(70, 1)
@@ -602,9 +629,18 @@ public enum NativeCoreML {
             let sig = operation(name + ".sigmoid", [input], 130, act)
             return operation(name, [input, sig], 900)
         }
+        func expandDimsToRank4(_ name: String, _ input: String, axes: [Int]) -> String {
+            var params = CoreMLWire(); params.integers(1, axes)
+            layer(name, [input], [name], 1125, params, inputRanks: [1], outputRank: 4)
+            return name
+        }
         func reshapeRank4(_ name: String, _ input: String, shape: [Int]) -> String {
             var params = CoreMLWire(); params.integers(1, shape)
             return operation(name, [input], 1150, params)
+        }
+        func transpose(_ name: String, _ input: String, axes: [Int]) -> String {
+            var params = CoreMLWire(); params.integers(1, axes)
+            return operation(name, [input], 985, params)
         }
         func groupNorm(_ name: String, _ input: String, channels: Int) -> String {
             let grouped = reshapeRank4(name + ".group", input, shape: [spec.groups, channels / spec.groups, 0, 0])
@@ -662,6 +698,90 @@ public enum NativeCoreML {
             let proj = conv(name + ".out", activated)
             return operation(name + ".output", [input, proj], 880)
         }
+        func directionalStrip(_ name: String, _ input: String, channels: Int) -> String {
+            let normed = groupNorm(name + ".norm", input, channels: channels)
+            let horiz = conv(name + ".horiz.depthwise", normed, groups: channels, pad: .widthPad(3))
+            let vert = conv(name + ".vert.depthwise", normed, groups: channels, pad: .heightPad(3))
+            let stacked = concat(name + ".stack", [normed, horiz, vert], axis: 1)
+            let mixed = conv(name + ".mix", stacked)
+            var split = CoreMLWire(); split.integer(1, 1); split.integer(2, 2)
+            let val = name + ".val", gate = name + ".gate"
+            layer(name + ".mix_split", [mixed], [val, gate], 975, split)
+            let gated = operation(name + ".gated", [val, silu(name + ".gate_act", gate)], 900)
+            let proj = conv(name + ".out", gated)
+            return operation(name + ".output", [input, proj], 880)
+        }
+        func toroidalRoPECosSin(_ name: String, refInput: String, axis: Int, pairCount: Int,
+                                expandAxes: [Int], freqShape: [Int]) -> (cos: String, sin: String) {
+            layer(name + ".shape", [refInput], [name + ".shape"], 1065, CoreMLWire(), inputRanks: [4], outputRank: 1)
+            let dim1d = sliceStatic1D(name + ".dim1d", name + ".shape", start: axis, end: axis + 1)
+            var rangeParams = CoreMLWire(); rangeParams.float(2, 0.0); rangeParams.float(3, 1.0)
+            layer(name + ".pos1d", [dim1d], [name + ".pos1d"], 640, rangeParams, inputRanks: [1], outputRank: 1)
+            let pos4d = expandDimsToRank4(name + ".pos4d", name + ".pos1d", axes: expandAxes)
+            let dim4d = expandDimsToRank4(name + ".dim4d", dim1d, axes: [0, 1, 2])
+            let frac = operation(name + ".frac", [pos4d, dim4d], 890)
+            let harmonics = constant(name + ".harmonics",
+                                     NativeFlowNetwork.toroidalRoPEAngles(pairCount: pairCount), shape: freqShape)
+            let angles = operation(name + ".angles", [frac, harmonics], 900)
+            let cosVal = operation(name + ".cos", [angles], 715)
+            let sinVal = operation(name + ".sin", [angles], 710)
+            return (cosVal, sinVal)
+        }
+        func applyRoPEPair(_ name: String, x0: String, x1: String, cos: String, sin: String) -> (String, String) {
+            let x0Cos = operation(name + ".x0_cos", [x0, cos], 900)
+            let x1Sin = operation(name + ".x1_sin", [x1, sin], 900)
+            let x0Sin = operation(name + ".x0_sin", [x0, sin], 900)
+            let x1Cos = operation(name + ".x1_cos", [x1, cos], 900)
+            let rot0 = operation(name + ".rot0", [x0Cos, x1Sin], 905)
+            let rot1 = operation(name + ".rot1", [x0Sin, x1Cos], 880)
+            return (rot0, rot1)
+        }
+        func apply1DToroidalRoPE(_ name: String, _ input: String, cos: String, sin: String) -> String {
+            var split = CoreMLWire(); split.integer(1, 2); split.integer(2, 2)
+            let x0 = name + ".x0", x1 = name + ".x1"
+            layer(name + ".split", [input], [x0, x1], 975, split)
+            let (rot0, rot1) = applyRoPEPair(name, x0: x0, x1: x1, cos: cos, sin: sin)
+            return concat(name + ".concat", [rot0, rot1], axis: 2)
+        }
+        func axialAttention(_ name: String, _ input: String, channels: Int) -> String {
+            let heads = spec.attentionHeads
+            let headDim = channels / heads
+            let pairCount = headDim / 2
+            var qTk = CoreMLWire(); qTk.integer(1, 1); qTk.integer(2, 0)
+            var vAttnT = CoreMLWire(); vAttnT.integer(1, 0); vAttnT.integer(2, 1)
+            var sm = CoreMLWire(); sm.integer(1, -1)
+
+            func attendLastAxis(_ attnName: String, _ x: String) -> String {
+                let qkv = conv(attnName + ".qkv", groupNorm(attnName + ".norm", x, channels: channels))
+                var qkvSplit = CoreMLWire(); qkvSplit.integer(1, 1); qkvSplit.integer(2, 3)
+                let qFlat = attnName + ".q_flat", kFlat = attnName + ".k_flat", vFlat = attnName + ".v_flat"
+                layer(attnName + ".qkv_split", [qkv], [qFlat, kFlat, vFlat], 975, qkvSplit)
+                func toTokens(_ tag: String, _ t: String) -> String {
+                    let r = reshapeRank4(attnName + "." + tag + "_grid", t, shape: [heads, headDim, 0, 0])
+                    return transpose(attnName + "." + tag + "_tokens", r, axes: [0, 2, 1, 3])
+                }
+                let rope = toroidalRoPECosSin(attnName + ".rope", refInput: x, axis: 3, pairCount: pairCount,
+                                              expandAxes: [0, 1, 2], freqShape: [1, 1, pairCount, 1])
+                let q = apply1DToroidalRoPE(attnName + ".q_rope", toTokens("q", qFlat), cos: rope.cos, sin: rope.sin)
+                let k = apply1DToroidalRoPE(attnName + ".k_rope", toTokens("k", kFlat), cos: rope.cos, sin: rope.sin)
+                let v = toTokens("v", vFlat)
+                let rawScores = operation(attnName + ".scores", [q, k], 1045, qTk)
+                let attnScale = constant(attnName + ".attn_scale", [1.0 / sqrt(Float(headDim))], shape: [1, 1, 1, 1])
+                let scaledScores = operation(attnName + ".scaled_scores", [rawScores, attnScale], 900)
+                let attn = operation(attnName + ".softmax", [scaledScores], 950, sm)
+                let attended = operation(attnName + ".attended", [v, attn], 1045, vAttnT)
+                let untransposed = transpose(attnName + ".untranspose", attended, axes: [0, 2, 1, 3])
+                let restored = reshapeRank4(attnName + ".restored", untransposed, shape: [1, channels, 0, 0])
+                return conv(attnName + ".proj", restored)
+            }
+
+            let rowDelta = attendLastAxis(name + ".row_attn", input)
+            let afterRow = operation(name + ".row_attn.output", [input, rowDelta], 880)
+            let afterRowT = transpose(name + ".col_attn.transpose_in", afterRow, axes: [0, 1, 3, 2])
+            let colDeltaT = attendLastAxis(name + ".col_attn", afterRowT)
+            let colDelta = transpose(name + ".col_attn.transpose_out", colDeltaT, axes: [0, 1, 3, 2])
+            return operation(name + ".col_attn.output", [afterRow, colDelta], 880)
+        }
         func selfAttention(_ name: String, _ input: String, channels: Int) -> String {
             let heads = spec.attentionHeads
             let headDim = channels / heads
@@ -670,8 +790,32 @@ public enum NativeCoreML {
             var split = CoreMLWire(); split.integer(1, 1); split.integer(2, 3)
             let qFlat = name + ".q_flat", kFlat = name + ".k_flat", vFlat = name + ".v_flat"
             layer(name + ".qkv_split", [qkv], [qFlat, kFlat, vFlat], 975, split)
-            let q = reshapeRank4(name + ".q", qFlat, shape: [1, heads, headDim, -1])
-            let k = reshapeRank4(name + ".k", kFlat, shape: [1, heads, headDim, -1])
+            let qSource: String
+            let kSource: String
+            if spec.usesBottleneck2DRoPE {
+                let quarterDim = headDim / 4
+                let ropeY = toroidalRoPECosSin(name + ".rope_y", refInput: input, axis: 2, pairCount: quarterDim,
+                                               expandAxes: [0, 1, 3], freqShape: [1, quarterDim, 1, 1])
+                let ropeX = toroidalRoPECosSin(name + ".rope_x", refInput: input, axis: 3, pairCount: quarterDim,
+                                               expandAxes: [0, 1, 2], freqShape: [1, quarterDim, 1, 1])
+                func rotate2D(_ tag: String, _ t: String) -> String {
+                    let grid = reshapeRank4(name + "." + tag + "_grid", t, shape: [heads, headDim, 0, 0])
+                    var qSplit = CoreMLWire(); qSplit.integer(1, 1); qSplit.integer(2, 4)
+                    let y0 = name + "." + tag + "_y0", y1 = name + "." + tag + "_y1"
+                    let x0 = name + "." + tag + "_x0", x1 = name + "." + tag + "_x1"
+                    layer(name + "." + tag + "_qsplit", [grid], [y0, y1, x0, x1], 975, qSplit)
+                    let (ry0, ry1) = applyRoPEPair(name + "." + tag + "_ry", x0: y0, x1: y1, cos: ropeY.cos, sin: ropeY.sin)
+                    let (rx0, rx1) = applyRoPEPair(name + "." + tag + "_rx", x0: x0, x1: x1, cos: ropeX.cos, sin: ropeX.sin)
+                    return concat(name + "." + tag + "_rot2d", [ry0, ry1, rx0, rx1], axis: 1)
+                }
+                qSource = rotate2D("q", qFlat)
+                kSource = rotate2D("k", kFlat)
+            } else {
+                qSource = qFlat
+                kSource = kFlat
+            }
+            let q = reshapeRank4(name + ".q", qSource, shape: [1, heads, headDim, -1])
+            let k = reshapeRank4(name + ".k", kSource, shape: [1, heads, headDim, -1])
             let v = reshapeRank4(name + ".v", vFlat, shape: [1, heads, headDim, -1])
             var qTk = CoreMLWire(); qTk.integer(1, 1); qTk.integer(2, 0)
             let rawScores = operation(name + ".scores", [q, k], 1045, qTk)
@@ -762,10 +906,16 @@ public enum NativeCoreML {
             if spec.hasAxialContext(atLevel: level) {
                 h = axialContext("encoder.\(level).axial", h, channels: outC)
             }
+            if spec.hasDirectionalStrip(atLevel: level) {
+                h = directionalStrip("encoder.\(level).strip", h, channels: outC)
+            }
+            if spec.hasAxialAttention(atLevel: level) {
+                h = axialAttention("encoder.\(level)", h, channels: outC)
+            }
             currentC = outC
             skips.append(h)
             if level < levelCount - 1 {
-                h = conv("down.\(level)", h, stride: 2)
+                h = conv("down.\(level)", h, stride: 2, pad: spec.usesAntiAliasedDownsample ? .top1Left1 : CircularPadMode.none)
             }
         }
 
@@ -775,6 +925,8 @@ public enum NativeCoreML {
         }
         if spec.useBottleneckAttention {
             h = selfAttention("middle.attn", h, channels: currentC)
+        } else if spec.usesBottleneckAxialAttention {
+            h = axialAttention("middle", h, channels: currentC)
         }
         h = resBlock("middle.1", h, timeEmbed: timeEmbed, inC: currentC, outC: currentC)
         if spec.hasBottleneckAxialContext {
@@ -793,6 +945,12 @@ public enum NativeCoreML {
             h = resBlock("decoder.\(level)", h, timeEmbed: timeEmbed, inC: 2 * levelC, outC: levelC)
             if spec.hasAxialContext(atLevel: level) {
                 h = axialContext("decoder.\(level).axial", h, channels: levelC)
+            }
+            if spec.hasDirectionalStrip(atLevel: level) {
+                h = directionalStrip("decoder.\(level).strip", h, channels: levelC)
+            }
+            if spec.hasAxialAttention(atLevel: level) {
+                h = axialAttention("decoder.\(level)", h, channels: levelC)
             }
         }
 

@@ -486,16 +486,16 @@ public struct DiffuseGeneratorSettings: Codable, Equatable, Sendable {
             defaultIdentifier = NativeArchitecture.diffuseFlowIdentifier
         case (.singleStep, .diffuseOnly):
             product = .diffuseFlowV2
-            defaultIdentifier = NativeArchitecture.diffuseFlowUNetV23Identifier
+            defaultIdentifier = NativeArchitecture.diffuseFlowUNetV24Identifier
         case (.singleStep, .jointPBR):
             product = .pbrFlowV2
-            defaultIdentifier = NativeArchitecture.pbrFlowUNetV23Identifier
+            defaultIdentifier = NativeArchitecture.pbrFlowUNetV24Identifier
         case (.cascaded, .diffuseOnly):
             product = .diffuseFlowV2
-            defaultIdentifier = NativeArchitecture.diffuseCascadeBaseV23Identifier
+            defaultIdentifier = NativeArchitecture.diffuseCascadeBaseV24Identifier
         case (.cascaded, .jointPBR):
             product = .pbrFlowV2
-            defaultIdentifier = NativeArchitecture.pbrCascadeBaseV23Identifier
+            defaultIdentifier = NativeArchitecture.pbrCascadeBaseV24Identifier
         }
         return try NativeArchitecture(mapKind: product.rawValue, width: width, blocks: blocks,
                                       identifier: recordedIdentifier ?? defaultIdentifier)
@@ -510,8 +510,8 @@ public struct DiffuseGeneratorSettings: Codable, Equatable, Sendable {
         guard architectureMode == .cascaded else { return nil }
         let product: NativeModelProduct = targetMode == .jointPBR ? .pbrCascadeRefinerV2 : .diffuseCascadeRefinerV2
         let defaultIdentifier = targetMode == .jointPBR
-            ? NativeArchitecture.pbrCascadeRefinerV23Identifier
-            : NativeArchitecture.diffuseCascadeRefinerV23Identifier
+            ? NativeArchitecture.pbrCascadeRefinerV24Identifier
+            : NativeArchitecture.diffuseCascadeRefinerV24Identifier
         return try NativeArchitecture(mapKind: product.rawValue, width: refinerWidth, blocks: blocks,
                                       identifier: recordedIdentifier ?? defaultIdentifier)
     }
@@ -534,6 +534,10 @@ public struct DiffuseGeneratorSettings: Codable, Equatable, Sendable {
             NativeArchitecture.diffuseCascadeRefinerV23Identifier
         case (NativeArchitecture.pbrCascadeBaseV23Identifier, .jointPBR):
             NativeArchitecture.pbrCascadeRefinerV23Identifier
+        case (NativeArchitecture.diffuseCascadeBaseV24Identifier, .diffuseOnly):
+            NativeArchitecture.diffuseCascadeRefinerV24Identifier
+        case (NativeArchitecture.pbrCascadeBaseV24Identifier, .jointPBR):
+            NativeArchitecture.pbrCascadeRefinerV24Identifier
         default:
             nil
         }
@@ -557,6 +561,10 @@ public struct DiffuseGeneratorSettings: Codable, Equatable, Sendable {
             NativeArchitecture.diffuseCascadeBaseV23Identifier
         case (NativeArchitecture.pbrCascadeRefinerV23Identifier, .jointPBR):
             NativeArchitecture.pbrCascadeBaseV23Identifier
+        case (NativeArchitecture.diffuseCascadeRefinerV24Identifier, .diffuseOnly):
+            NativeArchitecture.diffuseCascadeBaseV24Identifier
+        case (NativeArchitecture.pbrCascadeRefinerV24Identifier, .jointPBR):
+            NativeArchitecture.pbrCascadeBaseV24Identifier
         default:
             nil
         }
@@ -770,7 +778,13 @@ public struct DiffuseGeneratorRun: Codable, Identifiable, Sendable, Equatable {
         NativeArchitecture.diffuseCascadeRefinerV23Identifier,
         NativeArchitecture.pbrFlowUNetV23Identifier,
         NativeArchitecture.pbrCascadeBaseV23Identifier,
-        NativeArchitecture.pbrCascadeRefinerV23Identifier
+        NativeArchitecture.pbrCascadeRefinerV23Identifier,
+        NativeArchitecture.diffuseFlowUNetV24Identifier,
+        NativeArchitecture.diffuseCascadeBaseV24Identifier,
+        NativeArchitecture.diffuseCascadeRefinerV24Identifier,
+        NativeArchitecture.pbrFlowUNetV24Identifier,
+        NativeArchitecture.pbrCascadeBaseV24Identifier,
+        NativeArchitecture.pbrCascadeRefinerV24Identifier
     ]
 
     static let validSamplers: Set<String> = [
@@ -778,7 +792,8 @@ public struct DiffuseGeneratorRun: Codable, Identifiable, Sendable, Equatable {
         DiffuseFlowV2.identifier,
         DiffuseFlowV2.v21Identifier,
         DiffuseFlowV2.v22Identifier,
-        DiffuseFlowV2.v23Identifier
+        DiffuseFlowV2.v23Identifier,
+        DiffuseFlowV2.v24Identifier
     ]
 
     public var resolvedArchitectureMode: DiffuseGeneratorArchitectureMode {
@@ -788,10 +803,12 @@ public struct DiffuseGeneratorRun: Codable, Identifiable, Sendable, Equatable {
             || architecture == NativeArchitecture.diffuseCascadeRefinerV21Identifier
             || architecture == NativeArchitecture.diffuseCascadeRefinerV22Identifier
             || architecture == NativeArchitecture.diffuseCascadeRefinerV23Identifier
+            || architecture == NativeArchitecture.diffuseCascadeRefinerV24Identifier
             || architecture == NativeArchitecture.pbrCascadeRefinerV2Identifier
             || architecture == NativeArchitecture.pbrCascadeRefinerV21Identifier
             || architecture == NativeArchitecture.pbrCascadeRefinerV22Identifier
             || architecture == NativeArchitecture.pbrCascadeRefinerV23Identifier
+            || architecture == NativeArchitecture.pbrCascadeRefinerV24Identifier
             || baseArchitecture != nil {
             return .cascaded
         }
@@ -1128,15 +1145,18 @@ enum DiffuseFlowV2 {
     static let v21Identifier = "rectified-flow-heun-v2.1"
     static let v22Identifier = "rectified-flow-heun-v2.2"
     static let v23Identifier = "rectified-flow-heun-v2.3"
+    static let v24Identifier = "rectified-flow-heun-v2.4"
 
     enum ScheduleVersion: Sendable, Equatable {
         case v2
         case v21
         case v22
         case v23
+        case v24
     }
 
     static func scheduleVersion(for architecture: NativeArchitecture) -> ScheduleVersion {
+        if architecture.isFlowV24 { return .v24 }
         if architecture.isFlowV23 { return .v23 }
         if architecture.isFlowV22 { return .v22 }
         if architecture.isFlowV21 { return .v21 }
@@ -1144,6 +1164,7 @@ enum DiffuseFlowV2 {
     }
 
     static func samplerIdentifier(for architecture: NativeArchitecture) -> String {
+        if architecture.isFlowV24 { return v24Identifier }
         if architecture.isFlowV23 { return v23Identifier }
         if architecture.isFlowV22 { return v22Identifier }
         if architecture.isFlowV21 { return v21Identifier }
@@ -1174,7 +1195,7 @@ enum DiffuseFlowV2 {
                 return Float(max(1.0, min(2.0, 1.5 * sqrt(Double(side) / 256.0))))
             }
             return Float(max(1.0, min(2.5, 2.0 * sqrt(Double(side) / 1024.0))))
-        case .v23:
+        case .v23, .v24:
             if isRefiner {
                 return Float(max(1.0, min(1.5, 1.25 * sqrt(Double(side) / 1024.0))))
             }
@@ -2544,8 +2565,8 @@ extension LoomProject {
                             ? max(0.001, 1.0 - (architecture.flowSpec?.velocityDenomMin ?? 0.05))
                             : 0.999
                         let useLogitNormalTime = flowVersion == .v22
-                        let useTailBalancedTime = flowVersion == .v23
-                        let blurConditioning = isRefiner && flowVersion == .v23
+                        let useTailBalancedTime = (flowVersion == .v23 || flowVersion == .v24)
+                        let blurConditioning = isRefiner && (flowVersion == .v23 || flowVersion == .v24)
 
                         func selectedStageWeights() throws -> [String: NativeTensor] {
                             if useEMAWeights, let ema = try session.emaWeights() { return ema }
@@ -3362,7 +3383,7 @@ extension LoomProject {
                     velocityDenomMin: primaryArch.flowSpec?.velocityDenomMin ?? 0.05,
                     progressPrefix: "Stage 1 base", progressRange: 0.0...0.45,
                     cancellation: cancellation, progress: progress)
-                let baseSigned = primaryArch.isFlowV23
+                let baseSigned = (primaryArch.isFlowV23 || primaryArch.isFlowV24)
                     ? rawBaseSigned.map { min(1, max(-1, $0)) }
                     : rawBaseSigned
                 let condUp = DiffuseFlowV2.upsampleBilinearCircular4x(

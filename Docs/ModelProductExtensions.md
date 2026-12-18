@@ -285,3 +285,37 @@ and `v2.2` constructors immutable:
   resolution-shifted logit-normal quantiles (`alpha = 2.0` single-step `1024`,
   `1.5` base `256`, `1.25` refiner `1024`), and 10% linearly to fine-detail
   sharpening `[0.85, 0.999]`.
+
+### Flow U-Net v2.4 (Toroidal RoPE axial/2D attention, gated directional strips, and structural edge loss)
+
+Fresh Flow training defaults to six immutable `v2.4` constructors
+(`loom-factory-diffuse-flow-unet-v2.4`,
+`loom-factory-diffuse-cascade-base-v2.4`,
+`loom-factory-diffuse-cascade-refiner-v2.4`,
+`loom-factory-pbr-flow-unet-v2.4`, `loom-factory-pbr-cascade-base-v2.4`,
+and `loom-factory-pbr-cascade-refiner-v2.4`) while keeping saved `v2`, `v2.1`,
+`v2.2`, and `v2.3` constructors immutable:
+
+- **Toroidal Axial Self-Attention (`toroidal-row-col-rope-v1`)**: Replaces `v2.3`
+  row/column mean-pooling `AxialContext` with sequential row-wise and column-wise
+  4-head self-attention at mid/coarse layout scales (`{4, 5}` for single-step,
+  `{2, 3}` for cascade base, `{4}` plus bottleneck for cascade refiner).
+  Positive integer 1D Toroidal Harmonic RoPE (`2π * ((m % 32) + 1) * pos / L`)
+  preserves exact circular wrap equivariance while separating same-course head-joint
+  spacing from vertical bed-to-bed continuity.
+- **2D Toroidal Harmonic RoPE (`toroidal-2d-harmonic-v1`)**: Applies separable Y
+  and X harmonic rotary position embeddings across the 4 quarters of each
+  attention head in the `middle.attn` 2D bottleneck (single-step and cascade base).
+- **Gated circular directional strips (`toroidal-gated-dw-1x7-7x1-v1`)**: Depthwise
+  circular `1×7` horizontal and `7×1` vertical filters at high/mid structural
+  scales (`{2, 3, 4}` single-step, `{1, 2}` base, `{2, 3}` refiner) mixed and
+  cross-gated (`val * SiLU(gate)`) into a zero-initialized 1×1 residual to
+  resolve T-junctions without smearing across courses.
+- **Anti-aliased circular downsampling (`circular-3x3-stride2-v1`)**: Prepends
+  1-pixel wrapped top/left context before a `3×3` stride-2 convolution so thin
+  vertical lines do not alias across sub-grid phases.
+- **Structural edge-weighted EDM loss (`edm-velocity-snr-structural-v1`)**:
+  Combines `flowEDMVelocityMSELoss` (`sigma_data = 0.5`) with an unbiased `2 * t^2`-gated
+  L2 penalty on multi-scale (`4×`, `8×`, `16×`) circular horizontal/vertical
+  differences of implied clean-image error `(1 - t) * (v_hat - v)`, plus sampler
+  `rectified-flow-heun-v2.4`.

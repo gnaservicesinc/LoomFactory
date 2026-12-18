@@ -2,10 +2,16 @@ import Foundation
 import MetalPerformanceShadersGraph
 
 /// Dedicated Float32 Flow U-Net v2 with sinusoidal time embeddings, AdaGN,
-/// bottleneck multi-head self-attention, circular wrap padding, and lossless
-/// DCR space-to-depth / depth-to-space stems.
+/// bottleneck multi-head self-attention, circular wrap padding, lossless
+/// DCR space-to-depth / depth-to-space stems, and Flow v2.4 directional strips
+/// with toroidal harmonic RoPE axial & bottleneck attention.
 public enum NativeFlowNetwork {
+    public enum Version: String, Sendable, Equatable {
+        case v2, v21, v22, v23, v24
+    }
+
     public struct Spec: Sendable, Equatable {
+        public let version: Version
         public let dataChannels: Int
         public let conditioningChannels: Int
         public let patchSize: Int
@@ -18,12 +24,19 @@ public enum NativeFlowNetwork {
         public let usesEDMPreconditioning: Bool
         public let edmSigmaData: Float
         public let axialContextMinLevel: Int?
+        public let usesAntiAliasedDownsample: Bool
+        public let directionalStripLevels: Set<Int>
+        public let axialAttentionLevels: Set<Int>
+        public let usesBottleneckAxialAttention: Bool
+        public let usesBottleneck2DRoPE: Bool
+        public let usesStructuralEdgeLoss: Bool
         public let groups: Int = 8
         public let attentionHeads: Int = 4
         public let timeFreqCount: Int = 32
         public var spatialInputChannels: Int { dataChannels + conditioningChannels }
         public var timeInputDim: Int { timeFreqCount * 2 }
         public var downsampleCount: Int { max(0, channelMultipliers.count - 1) }
+        public var downsampleKernel: Int { usesAntiAliasedDownsample ? 3 : 2 }
         public var gridMultiple: Int { patchSize * (1 << downsampleCount) }
         public var minimumGridSize: Int { max(32, gridMultiple) }
         public func hasAxialContext(atLevel level: Int) -> Bool {
@@ -31,13 +44,27 @@ public enum NativeFlowNetwork {
             return level >= minLevel
         }
         public var hasBottleneckAxialContext: Bool { axialContextMinLevel != nil }
+        public func hasDirectionalStrip(atLevel level: Int) -> Bool {
+            directionalStripLevels.contains(level)
+        }
+        public func hasAxialAttention(atLevel level: Int) -> Bool {
+            axialAttentionLevels.contains(level)
+        }
 
-        public init(dataChannels: Int, conditioningChannels: Int, patchSize: Int,
+        public init(version: Version = .v2,
+                    dataChannels: Int, conditioningChannels: Int, patchSize: Int,
                     channelMultipliers: [Int], useBottleneckAttention: Bool,
                     usesXPrediction: Bool = false, usesVarianceScaling: Bool = false,
                     usesConditioningResidual: Bool = false, velocityDenomMin: Float = 0.05,
                     usesEDMPreconditioning: Bool = false, edmSigmaData: Float = 0.5,
-                    axialContextMinLevel: Int? = nil) {
+                    axialContextMinLevel: Int? = nil,
+                    usesAntiAliasedDownsample: Bool = false,
+                    directionalStripLevels: Set<Int> = [],
+                    axialAttentionLevels: Set<Int> = [],
+                    usesBottleneckAxialAttention: Bool = false,
+                    usesBottleneck2DRoPE: Bool = false,
+                    usesStructuralEdgeLoss: Bool = false) {
+            self.version = version
             self.dataChannels = dataChannels
             self.conditioningChannels = conditioningChannels
             self.patchSize = patchSize
@@ -50,107 +77,161 @@ public enum NativeFlowNetwork {
             self.usesEDMPreconditioning = usesEDMPreconditioning
             self.edmSigmaData = edmSigmaData
             self.axialContextMinLevel = axialContextMinLevel
+            self.usesAntiAliasedDownsample = usesAntiAliasedDownsample
+            self.directionalStripLevels = directionalStripLevels
+            self.axialAttentionLevels = axialAttentionLevels
+            self.usesBottleneckAxialAttention = usesBottleneckAxialAttention
+            self.usesBottleneck2DRoPE = usesBottleneck2DRoPE
+            self.usesStructuralEdgeLoss = usesStructuralEdgeLoss
         }
     }
 
     public static func spec(for identifier: String) -> Spec? {
         switch identifier {
         case NativeArchitecture.diffuseFlowUNetV2Identifier:
-            Spec(dataChannels: 3, conditioningChannels: 0, patchSize: 4,
+            Spec(version: .v2, dataChannels: 3, conditioningChannels: 0, patchSize: 4,
                  channelMultipliers: [1, 2, 3, 4, 4], useBottleneckAttention: true)
         case NativeArchitecture.diffuseCascadeBaseV2Identifier:
-            Spec(dataChannels: 3, conditioningChannels: 0, patchSize: 1,
+            Spec(version: .v2, dataChannels: 3, conditioningChannels: 0, patchSize: 1,
                  channelMultipliers: [1, 2, 3, 4, 4], useBottleneckAttention: true)
         case NativeArchitecture.diffuseCascadeRefinerV2Identifier:
-            Spec(dataChannels: 3, conditioningChannels: 3, patchSize: 2,
+            Spec(version: .v2, dataChannels: 3, conditioningChannels: 3, patchSize: 2,
                  channelMultipliers: [1, 2, 3, 4], useBottleneckAttention: false)
         case NativeArchitecture.pbrFlowUNetV2Identifier:
-            Spec(dataChannels: 8, conditioningChannels: 0, patchSize: 4,
+            Spec(version: .v2, dataChannels: 8, conditioningChannels: 0, patchSize: 4,
                  channelMultipliers: [1, 2, 3, 4, 4], useBottleneckAttention: true)
         case NativeArchitecture.pbrCascadeBaseV2Identifier:
-            Spec(dataChannels: 8, conditioningChannels: 0, patchSize: 1,
+            Spec(version: .v2, dataChannels: 8, conditioningChannels: 0, patchSize: 1,
                  channelMultipliers: [1, 2, 3, 4, 4], useBottleneckAttention: true)
         case NativeArchitecture.pbrCascadeRefinerV2Identifier:
-            Spec(dataChannels: 8, conditioningChannels: 8, patchSize: 2,
+            Spec(version: .v2, dataChannels: 8, conditioningChannels: 8, patchSize: 2,
                  channelMultipliers: [1, 2, 3, 4], useBottleneckAttention: false)
         case NativeArchitecture.diffuseFlowUNetV21Identifier:
-            Spec(dataChannels: 3, conditioningChannels: 0, patchSize: 4,
+            Spec(version: .v21, dataChannels: 3, conditioningChannels: 0, patchSize: 4,
                  channelMultipliers: [1, 2, 3, 4, 4], useBottleneckAttention: true,
                  usesXPrediction: true, usesVarianceScaling: true, usesConditioningResidual: false, velocityDenomMin: 0.05)
         case NativeArchitecture.diffuseCascadeBaseV21Identifier:
-            Spec(dataChannels: 3, conditioningChannels: 0, patchSize: 1,
+            Spec(version: .v21, dataChannels: 3, conditioningChannels: 0, patchSize: 1,
                  channelMultipliers: [1, 2, 3, 4, 4], useBottleneckAttention: true,
                  usesXPrediction: true, usesVarianceScaling: true, usesConditioningResidual: false, velocityDenomMin: 0.05)
         case NativeArchitecture.diffuseCascadeRefinerV21Identifier:
-            Spec(dataChannels: 3, conditioningChannels: 3, patchSize: 2,
+            Spec(version: .v21, dataChannels: 3, conditioningChannels: 3, patchSize: 2,
                  channelMultipliers: [1, 2, 3, 4], useBottleneckAttention: false,
                  usesXPrediction: true, usesVarianceScaling: true, usesConditioningResidual: true, velocityDenomMin: 0.05)
         case NativeArchitecture.pbrFlowUNetV21Identifier:
-            Spec(dataChannels: 8, conditioningChannels: 0, patchSize: 4,
+            Spec(version: .v21, dataChannels: 8, conditioningChannels: 0, patchSize: 4,
                  channelMultipliers: [1, 2, 3, 4, 4], useBottleneckAttention: true,
                  usesXPrediction: true, usesVarianceScaling: true, usesConditioningResidual: false, velocityDenomMin: 0.05)
         case NativeArchitecture.pbrCascadeBaseV21Identifier:
-            Spec(dataChannels: 8, conditioningChannels: 0, patchSize: 1,
+            Spec(version: .v21, dataChannels: 8, conditioningChannels: 0, patchSize: 1,
                  channelMultipliers: [1, 2, 3, 4, 4], useBottleneckAttention: true,
                  usesXPrediction: true, usesVarianceScaling: true, usesConditioningResidual: false, velocityDenomMin: 0.05)
         case NativeArchitecture.pbrCascadeRefinerV21Identifier:
-            Spec(dataChannels: 8, conditioningChannels: 8, patchSize: 2,
+            Spec(version: .v21, dataChannels: 8, conditioningChannels: 8, patchSize: 2,
                  channelMultipliers: [1, 2, 3, 4], useBottleneckAttention: false,
                  usesXPrediction: true, usesVarianceScaling: true, usesConditioningResidual: true, velocityDenomMin: 0.05)
         case NativeArchitecture.diffuseFlowUNetV22Identifier:
-            Spec(dataChannels: 3, conditioningChannels: 0, patchSize: 1,
+            Spec(version: .v22, dataChannels: 3, conditioningChannels: 0, patchSize: 1,
                  channelMultipliers: [1, 1, 2, 3, 4, 4, 4], useBottleneckAttention: true,
                  usesXPrediction: false, usesVarianceScaling: true, usesConditioningResidual: false)
         case NativeArchitecture.diffuseCascadeBaseV22Identifier:
-            Spec(dataChannels: 3, conditioningChannels: 0, patchSize: 1,
+            Spec(version: .v22, dataChannels: 3, conditioningChannels: 0, patchSize: 1,
                  channelMultipliers: [1, 2, 3, 4, 4], useBottleneckAttention: true,
                  usesXPrediction: false, usesVarianceScaling: true, usesConditioningResidual: false)
         case NativeArchitecture.diffuseCascadeRefinerV22Identifier:
-            Spec(dataChannels: 3, conditioningChannels: 3, patchSize: 1,
+            Spec(version: .v22, dataChannels: 3, conditioningChannels: 3, patchSize: 1,
                  channelMultipliers: [1, 1, 2, 3, 4], useBottleneckAttention: false,
                  usesXPrediction: false, usesVarianceScaling: true, usesConditioningResidual: false)
         case NativeArchitecture.pbrFlowUNetV22Identifier:
-            Spec(dataChannels: 8, conditioningChannels: 0, patchSize: 1,
+            Spec(version: .v22, dataChannels: 8, conditioningChannels: 0, patchSize: 1,
                  channelMultipliers: [1, 1, 2, 3, 4, 4, 4], useBottleneckAttention: true,
                  usesXPrediction: false, usesVarianceScaling: true, usesConditioningResidual: false)
         case NativeArchitecture.pbrCascadeBaseV22Identifier:
-            Spec(dataChannels: 8, conditioningChannels: 0, patchSize: 1,
+            Spec(version: .v22, dataChannels: 8, conditioningChannels: 0, patchSize: 1,
                  channelMultipliers: [1, 2, 3, 4, 4], useBottleneckAttention: true,
                  usesXPrediction: false, usesVarianceScaling: true, usesConditioningResidual: false)
         case NativeArchitecture.pbrCascadeRefinerV22Identifier:
-            Spec(dataChannels: 8, conditioningChannels: 8, patchSize: 1,
+            Spec(version: .v22, dataChannels: 8, conditioningChannels: 8, patchSize: 1,
                  channelMultipliers: [1, 1, 2, 3, 4], useBottleneckAttention: false,
                  usesXPrediction: false, usesVarianceScaling: true, usesConditioningResidual: false)
         case NativeArchitecture.diffuseFlowUNetV23Identifier:
-            Spec(dataChannels: 3, conditioningChannels: 0, patchSize: 1,
+            Spec(version: .v23, dataChannels: 3, conditioningChannels: 0, patchSize: 1,
                  channelMultipliers: [1, 1, 2, 3, 4, 4, 4], useBottleneckAttention: true,
                  usesXPrediction: false, usesVarianceScaling: true, usesConditioningResidual: false,
                  usesEDMPreconditioning: true, edmSigmaData: 0.5, axialContextMinLevel: 3)
         case NativeArchitecture.diffuseCascadeBaseV23Identifier:
-            Spec(dataChannels: 3, conditioningChannels: 0, patchSize: 1,
+            Spec(version: .v23, dataChannels: 3, conditioningChannels: 0, patchSize: 1,
                  channelMultipliers: [1, 2, 3, 4, 4], useBottleneckAttention: true,
                  usesXPrediction: false, usesVarianceScaling: true, usesConditioningResidual: false,
                  usesEDMPreconditioning: true, edmSigmaData: 0.5, axialContextMinLevel: 2)
         case NativeArchitecture.diffuseCascadeRefinerV23Identifier:
-            Spec(dataChannels: 3, conditioningChannels: 3, patchSize: 1,
+            Spec(version: .v23, dataChannels: 3, conditioningChannels: 3, patchSize: 1,
                  channelMultipliers: [1, 1, 2, 3, 4], useBottleneckAttention: false,
                  usesXPrediction: false, usesVarianceScaling: true, usesConditioningResidual: true,
                  usesEDMPreconditioning: true, edmSigmaData: 0.5, axialContextMinLevel: 2)
         case NativeArchitecture.pbrFlowUNetV23Identifier:
-            Spec(dataChannels: 8, conditioningChannels: 0, patchSize: 1,
+            Spec(version: .v23, dataChannels: 8, conditioningChannels: 0, patchSize: 1,
                  channelMultipliers: [1, 1, 2, 3, 4, 4, 4], useBottleneckAttention: true,
                  usesXPrediction: false, usesVarianceScaling: true, usesConditioningResidual: false,
                  usesEDMPreconditioning: true, edmSigmaData: 0.5, axialContextMinLevel: 3)
         case NativeArchitecture.pbrCascadeBaseV23Identifier:
-            Spec(dataChannels: 8, conditioningChannels: 0, patchSize: 1,
+            Spec(version: .v23, dataChannels: 8, conditioningChannels: 0, patchSize: 1,
                  channelMultipliers: [1, 2, 3, 4, 4], useBottleneckAttention: true,
                  usesXPrediction: false, usesVarianceScaling: true, usesConditioningResidual: false,
                  usesEDMPreconditioning: true, edmSigmaData: 0.5, axialContextMinLevel: 2)
         case NativeArchitecture.pbrCascadeRefinerV23Identifier:
-            Spec(dataChannels: 8, conditioningChannels: 8, patchSize: 1,
+            Spec(version: .v23, dataChannels: 8, conditioningChannels: 8, patchSize: 1,
                  channelMultipliers: [1, 1, 2, 3, 4], useBottleneckAttention: false,
                  usesXPrediction: false, usesVarianceScaling: true, usesConditioningResidual: true,
                  usesEDMPreconditioning: true, edmSigmaData: 0.5, axialContextMinLevel: 2)
+        case NativeArchitecture.diffuseFlowUNetV24Identifier:
+            Spec(version: .v24, dataChannels: 3, conditioningChannels: 0, patchSize: 1,
+                 channelMultipliers: [1, 1, 2, 3, 4, 4, 4], useBottleneckAttention: true,
+                 usesXPrediction: false, usesVarianceScaling: true, usesConditioningResidual: false,
+                 usesEDMPreconditioning: true, edmSigmaData: 0.5, axialContextMinLevel: nil,
+                 usesAntiAliasedDownsample: true, directionalStripLevels: [2, 3, 4],
+                 axialAttentionLevels: [4, 5], usesBottleneckAxialAttention: false,
+                 usesBottleneck2DRoPE: true, usesStructuralEdgeLoss: true)
+        case NativeArchitecture.diffuseCascadeBaseV24Identifier:
+            Spec(version: .v24, dataChannels: 3, conditioningChannels: 0, patchSize: 1,
+                 channelMultipliers: [1, 2, 3, 4, 4], useBottleneckAttention: true,
+                 usesXPrediction: false, usesVarianceScaling: true, usesConditioningResidual: false,
+                 usesEDMPreconditioning: true, edmSigmaData: 0.5, axialContextMinLevel: nil,
+                 usesAntiAliasedDownsample: true, directionalStripLevels: [1, 2],
+                 axialAttentionLevels: [2, 3], usesBottleneckAxialAttention: false,
+                 usesBottleneck2DRoPE: true, usesStructuralEdgeLoss: true)
+        case NativeArchitecture.diffuseCascadeRefinerV24Identifier:
+            Spec(version: .v24, dataChannels: 3, conditioningChannels: 3, patchSize: 1,
+                 channelMultipliers: [1, 1, 2, 3, 4], useBottleneckAttention: false,
+                 usesXPrediction: false, usesVarianceScaling: true, usesConditioningResidual: true,
+                 usesEDMPreconditioning: true, edmSigmaData: 0.5, axialContextMinLevel: nil,
+                 usesAntiAliasedDownsample: true, directionalStripLevels: [2, 3],
+                 axialAttentionLevels: [4], usesBottleneckAxialAttention: true,
+                 usesBottleneck2DRoPE: false, usesStructuralEdgeLoss: true)
+        case NativeArchitecture.pbrFlowUNetV24Identifier:
+            Spec(version: .v24, dataChannels: 8, conditioningChannels: 0, patchSize: 1,
+                 channelMultipliers: [1, 1, 2, 3, 4, 4, 4], useBottleneckAttention: true,
+                 usesXPrediction: false, usesVarianceScaling: true, usesConditioningResidual: false,
+                 usesEDMPreconditioning: true, edmSigmaData: 0.5, axialContextMinLevel: nil,
+                 usesAntiAliasedDownsample: true, directionalStripLevels: [2, 3, 4],
+                 axialAttentionLevels: [4, 5], usesBottleneckAxialAttention: false,
+                 usesBottleneck2DRoPE: true, usesStructuralEdgeLoss: true)
+        case NativeArchitecture.pbrCascadeBaseV24Identifier:
+            Spec(version: .v24, dataChannels: 8, conditioningChannels: 0, patchSize: 1,
+                 channelMultipliers: [1, 2, 3, 4, 4], useBottleneckAttention: true,
+                 usesXPrediction: false, usesVarianceScaling: true, usesConditioningResidual: false,
+                 usesEDMPreconditioning: true, edmSigmaData: 0.5, axialContextMinLevel: nil,
+                 usesAntiAliasedDownsample: true, directionalStripLevels: [1, 2],
+                 axialAttentionLevels: [2, 3], usesBottleneckAxialAttention: false,
+                 usesBottleneck2DRoPE: true, usesStructuralEdgeLoss: true)
+        case NativeArchitecture.pbrCascadeRefinerV24Identifier:
+            Spec(version: .v24, dataChannels: 8, conditioningChannels: 8, patchSize: 1,
+                 channelMultipliers: [1, 1, 2, 3, 4], useBottleneckAttention: false,
+                 usesXPrediction: false, usesVarianceScaling: true, usesConditioningResidual: true,
+                 usesEDMPreconditioning: true, edmSigmaData: 0.5, axialContextMinLevel: nil,
+                 usesAntiAliasedDownsample: true, directionalStripLevels: [2, 3],
+                 axialAttentionLevels: [4], usesBottleneckAxialAttention: true,
+                 usesBottleneck2DRoPE: false, usesStructuralEdgeLoss: true)
         default:
             nil
         }
@@ -160,13 +241,34 @@ public enum NativeFlowNetwork {
         Float(exp(-log(10_000.0) * Double(k) / 32.0) * 1000.0)
     }
 
+    public static func toroidalRoPEAngles(pairCount: Int) -> [Float] {
+        (0..<pairCount).map { m in
+            Float(2.0 * Double.pi * Double((m % 32) + 1))
+        }
+    }
+
+    static func toroidalRoPECosSin(pairCount: Int, length: Int) -> (cos: [Float], sin: [Float]) {
+        let harmonics = toroidalRoPEAngles(pairCount: pairCount)
+        var cosArr = [Float](repeating: 0, count: pairCount * length)
+        var sinArr = [Float](repeating: 0, count: pairCount * length)
+        for m in 0..<pairCount {
+            let omega = harmonics[m]
+            for pos in 0..<length {
+                let angle = Double(Float(pos) / Float(length)) * Double(omega)
+                cosArr[m * length + pos] = Float(Foundation.cos(angle))
+                sinArr[m * length + pos] = Float(Foundation.sin(angle))
+            }
+        }
+        return (cosArr, sinArr)
+    }
+
     public static func parameterShapes(width: Int, spec: Spec) -> [String: [Int]] {
         var shapes: [String: [Int]] = [:]
         let tDim = width * 4
         let patchArea = spec.patchSize * spec.patchSize
 
-        func convolution(_ name: String, _ incoming: Int, _ outgoing: Int, kernelH: Int, kernelW: Int) {
-            shapes[name + ".weight"] = [outgoing, incoming, kernelH, kernelW]
+        func convolution(_ name: String, _ incoming: Int, _ outgoing: Int, kernelH: Int, kernelW: Int, groups: Int = 1) {
+            shapes[name + ".weight"] = [outgoing, incoming / groups, kernelH, kernelW]
             shapes[name + ".bias"] = [1, outgoing, 1, 1]
         }
         func convolution(_ name: String, _ incoming: Int, _ outgoing: Int, kernel: Int = 1) {
@@ -193,6 +295,21 @@ public enum NativeFlowNetwork {
             convolution(prefix + ".axial.global", channels, channels, kernel: 1)
             convolution(prefix + ".axial.out", channels, channels, kernel: 1)
         }
+        func directionalStrip(_ prefix: String, _ channels: Int) {
+            norm(prefix + ".strip.norm", channels)
+            convolution(prefix + ".strip.horiz.depthwise", channels, channels, kernelH: 1, kernelW: 7, groups: channels)
+            convolution(prefix + ".strip.vert.depthwise", channels, channels, kernelH: 7, kernelW: 1, groups: channels)
+            convolution(prefix + ".strip.mix", channels * 3, channels * 2, kernel: 1)
+            convolution(prefix + ".strip.out", channels, channels, kernel: 1)
+        }
+        func axialAttention(_ prefix: String, _ channels: Int) {
+            for branch in ["row_attn", "col_attn"] {
+                let bPrefix = prefix + "." + branch
+                norm(bPrefix + ".norm", channels)
+                convolution(bPrefix + ".qkv", channels, channels * 3, kernel: 1)
+                convolution(bPrefix + ".proj", channels, channels, kernel: 1)
+            }
+        }
 
         convolution("time.fc1", spec.timeInputDim, tDim, kernel: 1)
         convolution("time.fc2", tDim, tDim, kernel: 1)
@@ -206,9 +323,15 @@ public enum NativeFlowNetwork {
             if spec.hasAxialContext(atLevel: level) {
                 axialContext("encoder.\(level)", outC)
             }
+            if spec.hasDirectionalStrip(atLevel: level) {
+                directionalStrip("encoder.\(level)", outC)
+            }
+            if spec.hasAxialAttention(atLevel: level) {
+                axialAttention("encoder.\(level)", outC)
+            }
             currentC = outC
             if level < levelCount - 1 {
-                convolution("down.\(level)", outC, outC, kernel: 2)
+                convolution("down.\(level)", outC, outC, kernel: spec.downsampleKernel)
             }
         }
 
@@ -221,6 +344,8 @@ public enum NativeFlowNetwork {
             norm("middle.attn.norm", midC)
             convolution("middle.attn.qkv", midC, midC * 3, kernel: 1)
             convolution("middle.attn.proj", midC, midC, kernel: 1)
+        } else if spec.usesBottleneckAxialAttention {
+            axialAttention("middle", midC)
         }
         resBlock("middle.1", midC, midC)
         if spec.hasBottleneckAxialContext {
@@ -236,6 +361,12 @@ public enum NativeFlowNetwork {
             resBlock("decoder.\(level)", 2 * levelC, levelC)
             if spec.hasAxialContext(atLevel: level) {
                 axialContext("decoder.\(level)", levelC)
+            }
+            if spec.hasDirectionalStrip(atLevel: level) {
+                directionalStrip("decoder.\(level)", levelC)
+            }
+            if spec.hasAxialAttention(atLevel: level) {
+                axialAttention("decoder.\(level)", levelC)
             }
         }
 
@@ -258,6 +389,18 @@ public enum NativeFlowNetwork {
             names.append(prefix + ".axial.global")
             names.append(prefix + ".axial.out")
         }
+        func appendDirectionalStrip(_ prefix: String) {
+            names.append(prefix + ".strip.horiz.depthwise")
+            names.append(prefix + ".strip.vert.depthwise")
+            names.append(prefix + ".strip.mix")
+            names.append(prefix + ".strip.out")
+        }
+        func appendAxialAttention(_ prefix: String) {
+            names.append(prefix + ".row_attn.qkv")
+            names.append(prefix + ".row_attn.proj")
+            names.append(prefix + ".col_attn.qkv")
+            names.append(prefix + ".col_attn.proj")
+        }
         let levelCount = spec.channelMultipliers.count
         var currentMult = 1
         for level in 0..<levelCount {
@@ -265,6 +408,12 @@ public enum NativeFlowNetwork {
             appendResBlock("encoder.\(level)", hasSkip: currentMult != outMult)
             if spec.hasAxialContext(atLevel: level) {
                 appendAxialContext("encoder.\(level)")
+            }
+            if spec.hasDirectionalStrip(atLevel: level) {
+                appendDirectionalStrip("encoder.\(level)")
+            }
+            if spec.hasAxialAttention(atLevel: level) {
+                appendAxialAttention("encoder.\(level)")
             }
             currentMult = outMult
             if level < levelCount - 1 {
@@ -278,6 +427,8 @@ public enum NativeFlowNetwork {
         if spec.useBottleneckAttention {
             names.append("middle.attn.qkv")
             names.append("middle.attn.proj")
+        } else if spec.usesBottleneckAxialAttention {
+            appendAxialAttention("middle")
         }
         appendResBlock("middle.1", hasSkip: false)
         if spec.hasBottleneckAxialContext {
@@ -290,6 +441,12 @@ public enum NativeFlowNetwork {
             appendResBlock("decoder.\(level)", hasSkip: true)
             if spec.hasAxialContext(atLevel: level) {
                 appendAxialContext("decoder.\(level)")
+            }
+            if spec.hasDirectionalStrip(atLevel: level) {
+                appendDirectionalStrip("decoder.\(level)")
+            }
+            if spec.hasAxialAttention(atLevel: level) {
+                appendAxialAttention("decoder.\(level)")
             }
         }
         names.append("output")
@@ -316,14 +473,16 @@ public enum NativeFlowNetwork {
         if name.hasSuffix(".conv2.bias")
             || name.hasSuffix(".proj.weight") || name.hasSuffix(".proj.bias")
             || name.hasSuffix(".axial.out.weight") || name.hasSuffix(".axial.out.bias")
+            || name.hasSuffix(".strip.out.weight") || name.hasSuffix(".strip.out.bias")
             || name.hasSuffix(".time.bias")
             || (architecture.flowSpec?.usesVarianceScaling == true && name.hasSuffix(".time.weight"))
             || name == "output.weight" || name == "output.bias" {
             return Array(repeating: 0, count: count)
         }
         if name.hasSuffix(".bias") { return Array(repeating: 0, count: count) }
+        let isDepthwise = name.contains(".depthwise.")
         let incoming = shape[1] * shape[2] * shape[3]
-        let outgoing = shape[0] * shape[2] * shape[3]
+        let outgoing = (isDepthwise ? 1 : shape[0]) * shape[2] * shape[3]
         let scale: Float = name.hasSuffix(".conv2.weight") ? 0.1 : 1.0
         let limit = sqrt(Float(6) / Float(incoming + outgoing)) * scale
         return (0..<count).map { _ in
@@ -349,10 +508,10 @@ extension MPSGraph {
             multiplication(x, sigmoid(with: x, name: nil), name: nil)
         }
 
-        func conv(_ x: MPSGraphTensor, _ name: String, stride: Int = 1) -> MPSGraphTensor {
+        func conv(_ x: MPSGraphTensor, _ name: String, stride: Int = 1, groups: Int = 1) -> MPSGraphTensor {
             let desc = MPSGraphConvolution2DOpDescriptor(
                 strideInX: stride, strideInY: stride,
-                dilationRateInX: 1, dilationRateInY: 1, groups: 1,
+                dilationRateInX: 1, dilationRateInY: 1, groups: groups,
                 paddingLeft: 0, paddingRight: 0, paddingTop: 0, paddingBottom: 0,
                 paddingStyle: .explicit, dataLayout: .NCHW, weightsLayout: .OIHW
             )!
@@ -360,28 +519,44 @@ extension MPSGraph {
             return addition(c, parameters[name + ".bias"]!, name: nil)
         }
 
-        func circularPadH1(_ x: MPSGraphTensor) -> MPSGraphTensor {
+        func circularPadH(_ x: MPSGraphTensor, pad: Int) -> MPSGraphTensor {
+            let shape = x.shape!.map(\.intValue)
+            let b = shape[0], c = shape[1], h = shape[2], w = shape[3]
+            let top = sliceTensor(x, starts: [0, 0, NSNumber(value: h - pad), 0],
+                                  ends: [NSNumber(value: b), NSNumber(value: c), NSNumber(value: h), NSNumber(value: w)],
+                                  strides: [1, 1, 1, 1], name: nil)
+            let bottom = sliceTensor(x, starts: [0, 0, 0, 0],
+                                     ends: [NSNumber(value: b), NSNumber(value: c), NSNumber(value: pad), NSNumber(value: w)],
+                                     strides: [1, 1, 1, 1], name: nil)
+            return concatTensors([top, x, bottom], dimension: 2, name: nil)
+        }
+
+        func circularPadW(_ x: MPSGraphTensor, pad: Int) -> MPSGraphTensor {
+            let shape = x.shape!.map(\.intValue)
+            let b = shape[0], c = shape[1], h = shape[2], w = shape[3]
+            let left = sliceTensor(x, starts: [0, 0, 0, NSNumber(value: w - pad)],
+                                   ends: [NSNumber(value: b), NSNumber(value: c), NSNumber(value: h), NSNumber(value: w)],
+                                   strides: [1, 1, 1, 1], name: nil)
+            let right = sliceTensor(x, starts: [0, 0, 0, 0],
+                                    ends: [NSNumber(value: b), NSNumber(value: c), NSNumber(value: h), NSNumber(value: pad)],
+                                    strides: [1, 1, 1, 1], name: nil)
+            return concatTensors([left, x, right], dimension: 3, name: nil)
+        }
+
+        func circularPadH1(_ x: MPSGraphTensor) -> MPSGraphTensor { circularPadH(x, pad: 1) }
+        func circularPadW1(_ x: MPSGraphTensor) -> MPSGraphTensor { circularPadW(x, pad: 1) }
+
+        func circularPadTop1Left1(_ x: MPSGraphTensor) -> MPSGraphTensor {
             let shape = x.shape!.map(\.intValue)
             let b = shape[0], c = shape[1], h = shape[2], w = shape[3]
             let top = sliceTensor(x, starts: [0, 0, NSNumber(value: h - 1), 0],
                                   ends: [NSNumber(value: b), NSNumber(value: c), NSNumber(value: h), NSNumber(value: w)],
                                   strides: [1, 1, 1, 1], name: nil)
-            let bottom = sliceTensor(x, starts: [0, 0, 0, 0],
-                                     ends: [NSNumber(value: b), NSNumber(value: c), 1, NSNumber(value: w)],
-                                     strides: [1, 1, 1, 1], name: nil)
-            return concatTensors([top, x, bottom], dimension: 2, name: nil)
-        }
-
-        func circularPadW1(_ x: MPSGraphTensor) -> MPSGraphTensor {
-            let shape = x.shape!.map(\.intValue)
-            let b = shape[0], c = shape[1], h = shape[2], w = shape[3]
-            let left = sliceTensor(x, starts: [0, 0, 0, NSNumber(value: w - 1)],
-                                   ends: [NSNumber(value: b), NSNumber(value: c), NSNumber(value: h), NSNumber(value: w)],
+            let padH = concatTensors([top, x], dimension: 2, name: nil)
+            let left = sliceTensor(padH, starts: [0, 0, 0, NSNumber(value: w - 1)],
+                                   ends: [NSNumber(value: b), NSNumber(value: c), NSNumber(value: h + 1), NSNumber(value: w)],
                                    strides: [1, 1, 1, 1], name: nil)
-            let right = sliceTensor(x, starts: [0, 0, 0, 0],
-                                    ends: [NSNumber(value: b), NSNumber(value: c), NSNumber(value: h), 1],
-                                    strides: [1, 1, 1, 1], name: nil)
-            return concatTensors([left, x, right], dimension: 3, name: nil)
+            return concatTensors([left, padH], dimension: 3, name: nil)
         }
 
         func circularPad1(_ x: MPSGraphTensor) -> MPSGraphTensor {
@@ -460,6 +635,91 @@ extension MPSGraph {
             return addition(x, conv(combined, prefix + ".axial.out"), name: nil)
         }
 
+        func directionalStrip(_ x: MPSGraphTensor, _ prefix: String, channels: Int) -> MPSGraphTensor {
+            let normed = groupNorm(x, prefix + ".strip.norm")
+            let horiz = conv(circularPadW(normed, pad: 3), prefix + ".strip.horiz.depthwise", stride: 1, groups: channels)
+            let vert = conv(circularPadH(normed, pad: 3), prefix + ".strip.vert.depthwise", stride: 1, groups: channels)
+            let stacked = concatTensors([normed, horiz, vert], dimension: 1, name: nil)
+            let mixed = conv(stacked, prefix + ".strip.mix")
+            let parts = split(mixed, numSplits: 2, axis: 1, name: nil)
+            let gated = multiplication(parts[0], silu(parts[1]), name: nil)
+            return addition(x, conv(gated, prefix + ".strip.out"), name: nil)
+        }
+
+        func apply1DToroidalRoPE(_ t: MPSGraphTensor, length: Int, pairCount: Int) -> MPSGraphTensor {
+            let tables = NativeFlowNetwork.toroidalRoPECosSin(pairCount: pairCount, length: length)
+            let cosTensor = constant(tables.cos.withUnsafeBytes { Data($0) },
+                                     shape: [1, 1, NSNumber(value: pairCount), NSNumber(value: length)], dataType: .float32)
+            let sinTensor = constant(tables.sin.withUnsafeBytes { Data($0) },
+                                     shape: [1, 1, NSNumber(value: pairCount), NSNumber(value: length)], dataType: .float32)
+            let halves = split(t, numSplits: 2, axis: 2, name: nil)
+            let x0 = halves[0], x1 = halves[1]
+            let rot0 = subtraction(multiplication(x0, cosTensor, name: nil),
+                                   multiplication(x1, sinTensor, name: nil), name: nil)
+            let rot1 = addition(multiplication(x0, sinTensor, name: nil),
+                                multiplication(x1, cosTensor, name: nil), name: nil)
+            return concatTensors([rot0, rot1], dimension: 2, name: nil)
+        }
+
+        func apply2DToroidalRoPE(_ t: MPSGraphTensor, height: Int, width: Int, quarterDim: Int) -> MPSGraphTensor {
+            let yTables = NativeFlowNetwork.toroidalRoPECosSin(pairCount: quarterDim, length: height)
+            let xTables = NativeFlowNetwork.toroidalRoPECosSin(pairCount: quarterDim, length: width)
+            let cosY = constant(yTables.cos.withUnsafeBytes { Data($0) },
+                                shape: [1, NSNumber(value: quarterDim), NSNumber(value: height), 1], dataType: .float32)
+            let sinY = constant(yTables.sin.withUnsafeBytes { Data($0) },
+                                shape: [1, NSNumber(value: quarterDim), NSNumber(value: height), 1], dataType: .float32)
+            let cosX = constant(xTables.cos.withUnsafeBytes { Data($0) },
+                                shape: [1, NSNumber(value: quarterDim), 1, NSNumber(value: width)], dataType: .float32)
+            let sinX = constant(xTables.sin.withUnsafeBytes { Data($0) },
+                                shape: [1, NSNumber(value: quarterDim), 1, NSNumber(value: width)], dataType: .float32)
+            let quarters = split(t, numSplits: 4, axis: 1, name: nil)
+            let ry0 = subtraction(multiplication(quarters[0], cosY, name: nil),
+                                  multiplication(quarters[1], sinY, name: nil), name: nil)
+            let ry1 = addition(multiplication(quarters[0], sinY, name: nil),
+                               multiplication(quarters[1], cosY, name: nil), name: nil)
+            let rx0 = subtraction(multiplication(quarters[2], cosX, name: nil),
+                                  multiplication(quarters[3], sinX, name: nil), name: nil)
+            let rx1 = addition(multiplication(quarters[2], sinX, name: nil),
+                               multiplication(quarters[3], cosX, name: nil), name: nil)
+            return concatTensors([ry0, ry1, rx0, rx1], dimension: 1, name: nil)
+        }
+
+        func axialAttention(_ x: MPSGraphTensor, _ prefix: String) -> MPSGraphTensor {
+            let shape = x.shape!.map(\.intValue)
+            let b = shape[0], c = shape[1], h = shape[2], w = shape[3]
+            let heads = spec.attentionHeads
+            let headDim = c / heads
+            let pairCount = headDim / 2
+            let attnScale = 1.0 / sqrt(Double(headDim))
+
+            // Attend along the contiguous last spatial axis; column attention transposes H<->W around it.
+            func attendLastAxis(_ input: MPSGraphTensor, _ attnPrefix: String, rows: Int, cols: Int) -> MPSGraphTensor {
+                let qkv = conv(groupNorm(input, attnPrefix + ".norm"), attnPrefix + ".qkv")
+                let parts = split(qkv, numSplits: 3, axis: 1, name: nil)
+                func toTokens(_ t: MPSGraphTensor) -> MPSGraphTensor {
+                    let r = reshape(t, shape: [b * heads, headDim, rows, cols].map(NSNumber.init(value:)), name: nil)
+                    return transpose(r, permutation: [0, 2, 1, 3], name: nil)
+                }
+                let q = apply1DToroidalRoPE(toTokens(parts[0]), length: cols, pairCount: pairCount)
+                let k = apply1DToroidalRoPE(toTokens(parts[1]), length: cols, pairCount: pairCount)
+                let v = toTokens(parts[2])
+                let qT = transposeTensor(q, dimension: 2, withDimension: 3, name: nil)
+                let scores = scaled(matrixMultiplication(primary: qT, secondary: k, name: nil), attnScale)
+                let attn = softMax(with: scores, axis: -1, name: nil)
+                let attnT = transposeTensor(attn, dimension: 2, withDimension: 3, name: nil)
+                let attended = matrixMultiplication(primary: v, secondary: attnT, name: nil)
+                let restored = reshape(transpose(attended, permutation: [0, 2, 1, 3], name: nil),
+                                       shape: [b, c, rows, cols].map(NSNumber.init(value:)), name: nil)
+                return conv(restored, attnPrefix + ".proj")
+            }
+
+            let afterRow = addition(x, attendLastAxis(x, prefix + ".row_attn", rows: h, cols: w), name: nil)
+            let afterRowT = transpose(afterRow, permutation: [0, 1, 3, 2], name: nil)
+            let colDeltaT = attendLastAxis(afterRowT, prefix + ".col_attn", rows: w, cols: h)
+            let colDelta = transpose(colDeltaT, permutation: [0, 1, 3, 2], name: nil)
+            return addition(afterRow, colDelta, name: nil)
+        }
+
         func selfAttention(_ x: MPSGraphTensor, _ name: String) -> MPSGraphTensor {
             let shape = x.shape!.map(\.intValue)
             let b = shape[0], c = shape[1], hb = shape[2], wb = shape[3]
@@ -469,8 +729,20 @@ extension MPSGraph {
             let h = groupNorm(x, name + ".norm")
             let qkv = conv(h, name + ".qkv")
             let parts = split(qkv, numSplits: 3, axis: 1, name: nil)
-            let q = reshape(parts[0], shape: [b, heads, headDim, tokens].map(NSNumber.init(value:)), name: nil)
-            let k = reshape(parts[1], shape: [b, heads, headDim, tokens].map(NSNumber.init(value:)), name: nil)
+            let rawQ: MPSGraphTensor
+            let rawK: MPSGraphTensor
+            if spec.usesBottleneck2DRoPE {
+                let quarterDim = headDim / 4
+                let qGrid = reshape(parts[0], shape: [b * heads, headDim, hb, wb].map(NSNumber.init(value:)), name: nil)
+                let kGrid = reshape(parts[1], shape: [b * heads, headDim, hb, wb].map(NSNumber.init(value:)), name: nil)
+                rawQ = apply2DToroidalRoPE(qGrid, height: hb, width: wb, quarterDim: quarterDim)
+                rawK = apply2DToroidalRoPE(kGrid, height: hb, width: wb, quarterDim: quarterDim)
+            } else {
+                rawQ = parts[0]
+                rawK = parts[1]
+            }
+            let q = reshape(rawQ, shape: [b, heads, headDim, tokens].map(NSNumber.init(value:)), name: nil)
+            let k = reshape(rawK, shape: [b, heads, headDim, tokens].map(NSNumber.init(value:)), name: nil)
             let v = reshape(parts[2], shape: [b, heads, headDim, tokens].map(NSNumber.init(value:)), name: nil)
             let qT = transposeTensor(q, dimension: 2, withDimension: 3, name: nil)
             let attnScale = 1.0 / sqrt(Double(headDim))
@@ -559,10 +831,17 @@ extension MPSGraph {
             if spec.hasAxialContext(atLevel: level) {
                 h = axialContext(h, "encoder.\(level)")
             }
+            if spec.hasDirectionalStrip(atLevel: level) {
+                h = directionalStrip(h, "encoder.\(level)", channels: outC)
+            }
+            if spec.hasAxialAttention(atLevel: level) {
+                h = axialAttention(h, "encoder.\(level)")
+            }
             currentC = outC
             skips.append(h)
             if level < levelCount - 1 {
-                h = conv(h, "down.\(level)", stride: 2)
+                let downInput = spec.usesAntiAliasedDownsample ? circularPadTop1Left1(h) : h
+                h = conv(downInput, "down.\(level)", stride: 2)
             }
         }
 
@@ -573,6 +852,8 @@ extension MPSGraph {
         }
         if spec.useBottleneckAttention {
             h = selfAttention(h, "middle.attn")
+        } else if spec.usesBottleneckAxialAttention {
+            h = axialAttention(h, "middle")
         }
         h = resBlock(h, timeEmbed: timeEmbed, "middle.1", inC: currentC, outC: currentC)
         if spec.hasBottleneckAxialContext {
@@ -590,6 +871,12 @@ extension MPSGraph {
             h = resBlock(h, timeEmbed: timeEmbed, "decoder.\(level)", inC: 2 * levelC, outC: levelC)
             if spec.hasAxialContext(atLevel: level) {
                 h = axialContext(h, "decoder.\(level)")
+            }
+            if spec.hasDirectionalStrip(atLevel: level) {
+                h = directionalStrip(h, "decoder.\(level)", channels: levelC)
+            }
+            if spec.hasAxialAttention(atLevel: level) {
+                h = axialAttention(h, "decoder.\(level)")
             }
         }
 
