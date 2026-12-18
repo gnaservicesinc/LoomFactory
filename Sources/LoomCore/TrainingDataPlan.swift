@@ -9,6 +9,7 @@ public struct TrainingResolutionPlan: Identifiable, Sendable, Equatable {
     public let eligiblePairCount: Int
     public let trainingPairCount: Int
     public let validationPairCount: Int
+    public let visitsPerEpoch: Int
     public var id: String { "\(width)x\(height)" }
     public var displayName: String { "\(width.formatted()) × \(height.formatted())" }
     public var totalPairCount: Int { trainingPairCount + validationPairCount }
@@ -65,13 +66,20 @@ enum TrainingSelectionMath {
         return (training, validation, groups.count - heldOut.count, heldOut.count)
     }
 
-    static func visitsPerEpoch(width: Int, height: Int, imageSize: Int, highResMultiplier: Int) -> Int {
+    static func visitsPerEpoch(width: Int, height: Int, imageSize: Int, highResMultiplier: Int,
+                               visitsPerResolution: [String: Int] = [:]) -> Int {
+        let key = "\(width)x\(height)"
+        if let explicit = visitsPerResolution[key] {
+            return max(0, explicit)
+        }
         guard highResMultiplier > 1,
               width > imageSize || height > imageSize else { return 1 }
         return highResMultiplier
     }
 
     static func resolutionBreakdown<T>(sourceImages: [SourceImage], eligible: [T], training: [T], validation: [T],
+                                       imageSize: Int = 0, highResMultiplier: Int = 1,
+                                       visitsPerResolution: [String: Int] = [:],
                                        dimensions: (T) -> (width: Int, height: Int)) -> [TrainingResolutionPlan] {
         func sourceKey(_ image: SourceImage) -> String { "\(image.width)x\(image.height)" }
         func itemKey(_ item: T) -> String {
@@ -85,12 +93,18 @@ enum TrainingSelectionMath {
         let validationGrids = Dictionary(grouping: validation, by: itemKey)
         return sourceGrids.map { key, images in
             let first = images[0]
+            let trainCount = trainingGrids[key]?.count ?? 0
+            let perItem = imageSize > 0
+                ? visitsPerEpoch(width: first.width, height: first.height, imageSize: imageSize,
+                                 highResMultiplier: highResMultiplier, visitsPerResolution: visitsPerResolution)
+                : 1
             return TrainingResolutionPlan(width: first.width, height: first.height,
                 sourceImageCount: images.count,
                 sourceMaterialCount: Set(images.map { $0.url.deletingLastPathComponent().standardizedFileURL }).count,
                 eligiblePairCount: eligibleGrids[key]?.count ?? 0,
-                trainingPairCount: trainingGrids[key]?.count ?? 0,
-                validationPairCount: validationGrids[key]?.count ?? 0)
+                trainingPairCount: trainCount,
+                validationPairCount: validationGrids[key]?.count ?? 0,
+                visitsPerEpoch: trainCount * perItem)
         }.sorted {
             let left = min($0.width, $0.height), right = min($1.width, $1.height)
             if left != right { return left < right }
@@ -135,10 +149,10 @@ public struct TrainingDataPlan: Sendable {
     /// these paths rather than independently reconstructing the split.
     public var validationInputs: [URL] { validation.map { $0.input.url } }
 
-    static func visitsPerEpoch(for pair: TrainingPair, imageSize: Int, highResMultiplier: Int) -> Int {
-        guard highResMultiplier > 1,
-              pair.input.width > imageSize || pair.input.height > imageSize else { return 1 }
-        return highResMultiplier
+    static func visitsPerEpoch(for pair: TrainingPair, imageSize: Int, highResMultiplier: Int,
+                               visitsPerResolution: [String: Int] = [:]) -> Int {
+        TrainingSelectionMath.visitsPerEpoch(width: pair.input.width, height: pair.input.height,
+            imageSize: imageSize, highResMultiplier: highResMultiplier, visitsPerResolution: visitsPerResolution)
     }
 
     init(pairs: [TrainingPair], settings: TrainingSettings, sourceFolder: URL,
@@ -158,7 +172,10 @@ public struct TrainingDataPlan: Sendable {
         training = split.training
         trainingPairCount = training.count; validationPairCount = validation.count
         validationMaterialCount = split.validationMaterials; trainingMaterialCount = split.trainingMaterials
-        let trainVisits = training.reduce(0) { $0 + Self.visitsPerEpoch(for: $1, imageSize: settings.imageSize, highResMultiplier: settings.cropsPerHighResImage) }
+        let trainVisits = training.reduce(0) {
+            $0 + Self.visitsPerEpoch(for: $1, imageSize: settings.imageSize,
+                highResMultiplier: settings.cropsPerHighResImage, visitsPerResolution: settings.visitsPerResolution)
+        }
         let valVisits = validation.reduce(0) { $0 + Self.visitsPerEpoch(for: $1, imageSize: settings.imageSize, highResMultiplier: settings.validationCropsPerImage) }
         epochTrainingVisits = trainVisits
         epochValidationVisits = valVisits
@@ -171,6 +188,8 @@ public struct TrainingDataPlan: Sendable {
 
         resolutions = TrainingSelectionMath.resolutionBreakdown(sourceImages: uniqueSources,
             eligible: eligible, training: training, validation: validation,
+            imageSize: settings.imageSize, highResMultiplier: settings.cropsPerHighResImage,
+            visitsPerResolution: settings.visitsPerResolution,
             dimensions: { ($0.input.width, $0.input.height) })
     }
 }
@@ -182,6 +201,7 @@ extension ProjectSnapshot {
         let eligible = try TrainingPairSelector.select(images: images, dataset: dataset.name, map: map, size: settings.imageSize)
         let selected = TrainingPairSelector.selectSourceResolutions(pairs: eligible, levels: settings.sourceResolutionLevels)
         return TrainingDataPlan(pairs: selected, settings: settings, sourceFolder: sourceURL,
-                                sourceImages: images.filter { $0.category == dataset.name }, eligiblePairs: eligible)
+                                sourceImages: images.filter { $0.category == dataset.name && !$0.excludedTrainers.contains(.pbr) },
+                                eligiblePairs: eligible)
     }
 }

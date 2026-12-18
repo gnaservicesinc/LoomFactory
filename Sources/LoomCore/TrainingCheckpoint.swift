@@ -124,16 +124,82 @@ final class TrainingRunControl: @unchecked Sendable {
     // A test can retain the lease until its last checkpoint, even if training
     // finishes during a sweep. A borrowed overnight queue permit cannot outlive its run.
     let lease: TrainingQueueLease?
+    let supportsCheckpointing: Bool
+    let auditRoot: URL?
     private let lock = NSLock()
     private var requests: [(stop: Bool, continuation: CheckedContinuation<TrainingCheckpointReceipt, Error>)] = []
     private var inFlight: [(stop: Bool, continuation: CheckedContinuation<TrainingCheckpointReceipt, Error>)] = []
     private var saving = false
     private var finished = false
     private var pendingTest: (token: NativeCancellation, run: @Sendable (Bool) -> Void)?
+    private var auditActive = false
+    private var auditSessionDirectory: URL?
+    private var auditSessionCounter = 0
 
-    init(runID: String? = nil, lease: TrainingQueueLease? = nil) {
+    init(runID: String? = nil, lease: TrainingQueueLease? = nil,
+         supportsCheckpointing: Bool = true, auditRoot: URL? = nil, auditOnStart: Bool = false) {
         self.runID = runID
         self.lease = lease
+        self.supportsCheckpointing = supportsCheckpointing
+        self.auditRoot = auditRoot
+        self.auditActive = auditOnStart
+    }
+
+    func startDatasetAudit() throws -> URL {
+        guard let auditRoot else {
+            throw LoomError("Dataset auditing is not available for this operation.")
+        }
+        return try lock.withLock {
+            guard !finished else {
+                throw LoomError("This training run has finished.")
+            }
+            let directory = try createNextAuditDirectoryLocked(under: auditRoot)
+            auditActive = true
+            auditSessionDirectory = directory
+            return directory
+        }
+    }
+
+    func stopDatasetAudit() {
+        lock.withLock {
+            auditActive = false
+            auditSessionDirectory = nil
+        }
+    }
+
+    var isDatasetAuditActive: Bool {
+        lock.withLock { auditActive && !finished }
+    }
+
+    func activeDatasetAuditDirectory() -> URL? {
+        lock.withLock {
+            guard auditActive, !finished, let auditRoot else { return nil }
+            if let existing = auditSessionDirectory { return existing }
+            guard let created = try? createNextAuditDirectoryLocked(under: auditRoot) else { return nil }
+            auditSessionDirectory = created
+            return created
+        }
+    }
+
+    private func createNextAuditDirectoryLocked(under root: URL) throws -> URL {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let existing = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
+        var highest = auditSessionCounter
+        for entry in existing {
+            let name = entry.lastPathComponent
+            guard name.hasPrefix("audit-") else { continue }
+            let rest = name.dropFirst("audit-".count)
+            let digits = rest.prefix(while: \.isNumber)
+            if let number = Int(digits) { highest = max(highest, number) }
+        }
+        auditSessionCounter = highest + 1
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let folderName = String(format: "audit-%03d-%@", auditSessionCounter, formatter.string(from: Date()))
+        let directory = root.appendingPathComponent(folderName, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
     }
 
     func request(stop: Bool) async throws -> TrainingCheckpointReceipt {
@@ -315,7 +381,8 @@ struct TrainingCheckpointCursor: Codable, Sendable {
             ("use_ema", false),
             ("ema_decay", 0.995),
             ("warmup_updates", 0),
-            ("crops_per_high_res_image", 1)
+            ("crops_per_high_res_image", 1),
+            ("visits_per_resolution", [String: Int]())
         ]
         for (key, fallback) in legacyDefaults where saved[key] == nil && current[key] != nil {
             saved[key] = fallback

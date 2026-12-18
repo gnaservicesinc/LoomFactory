@@ -27,7 +27,7 @@ struct PhotoTrainingWorkspace: View {
                     Text("Experimental training paths are available. Pretrained cleanup weights, generated microdetail and alpha training are not included. Review useful texture detail before including an export in a Texture Studio build.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
-                if model.busy || !model.events.isEmpty { RunPanel(model: model) }
+                RunPanel(model: model)
             }
             .padding(28)
             .frame(maxWidth: 1100, alignment: .leading)

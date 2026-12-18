@@ -145,6 +145,9 @@ public struct TrainingSettings: Codable, Sendable, Equatable {
     public var exportEMAWeights: Bool
     public var warmupUpdates: Int
     public var cropsPerHighResImage: Int
+    /// Optional per-resolution visit overrides per epoch, keyed by "<width>x<height>".
+    /// Values may be 0 (skip that resolution) through 64.
+    public var visitsPerResolution: [String: Int]
     public var validationCropsPerImage: Int
 
     public var isCompactArchitecture: Bool {
@@ -171,7 +174,9 @@ public struct TrainingSettings: Codable, Sendable, Equatable {
                 cacheImagesInMemory: Bool = true, imageCacheLimitMB: Int = TrainingSettings.recommendedImageCacheLimitMB,
                 excludeNormAndBiasFromWeightDecay: Bool = false,
                 useEMA: Bool = false, emaDecay: Double = 0.995, exportEMAWeights: Bool = true,
-                warmupUpdates: Int = 0, cropsPerHighResImage: Int = 1, validationCropsPerImage: Int = 1) {
+                warmupUpdates: Int = 0, cropsPerHighResImage: Int = 1,
+                visitsPerResolution: [String: Int] = [:],
+                validationCropsPerImage: Int = 1) {
         self.imageSize = imageSize; self.sourceResolutionLevels = sourceResolutionLevels
         self.epochs = epochs; self.batchSize = batchSize
         self.learningRate = learningRate; self.shuffleEachEpoch = shuffleEachEpoch
@@ -202,6 +207,7 @@ public struct TrainingSettings: Codable, Sendable, Equatable {
         self.useEMA = useEMA; self.emaDecay = emaDecay; self.exportEMAWeights = exportEMAWeights
         self.warmupUpdates = warmupUpdates
         self.cropsPerHighResImage = cropsPerHighResImage
+        self.visitsPerResolution = visitsPerResolution
         self.validationCropsPerImage = validationCropsPerImage
     }
 
@@ -277,6 +283,7 @@ public struct TrainingSettings: Codable, Sendable, Equatable {
         if !minimumLearningRateRatio.isFinite || !(0...1).contains(minimumLearningRateRatio) { return "Minimum learning-rate ratio must be between zero and one." }
         if useEMA && (!emaDecay.isFinite || emaDecay < 0.5 || emaDecay >= 1.0) { return "EMA decay must be at least 0.5 and less than 1.0." }
         if !(1...16).contains(cropsPerHighResImage) { return "Crops per larger image must be between 1 and 16." }
+        if visitsPerResolution.values.contains(where: { !(0...64).contains($0) }) { return "Visits per epoch for each resolution must be between 0 and 64." }
         if !(1...9).contains(validationCropsPerImage) { return "Validation crops per larger image must be between 1 and 9." }
         if !validationFraction.isFinite || !(0...0.5).contains(validationFraction) { return "Validation must use between zero and 50% of the material folders." }
         if !(-1...Int(Int32.max)).contains(seed) { return "Random seed must be -1 for a new system seed, or zero to 2,147,483,647." }
@@ -295,7 +302,7 @@ public struct TrainingSettings: Codable, Sendable, Equatable {
         case learningRateSchedule, warmupEpochs, warmupUpdates, minimumLearningRateRatio, cropRefresh, augmentationRefresh, device
         case validationFraction, validationSeed, earlyStoppingPatience, exportBestWeights, checkpointEveryEpochs
         case excludeNormAndBiasFromWeightDecay, useEMA, emaDecay, exportEMAWeights
-        case cropsPerHighResImage, validationCropsPerImage
+        case cropsPerHighResImage, visitsPerResolution, validationCropsPerImage
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -354,6 +361,7 @@ public struct TrainingSettings: Codable, Sendable, Equatable {
         emaDecay = try c.decodeIfPresent(Double.self, forKey: .emaDecay) ?? d.emaDecay
         exportEMAWeights = try c.decodeIfPresent(Bool.self, forKey: .exportEMAWeights) ?? d.exportEMAWeights
         cropsPerHighResImage = try c.decodeIfPresent(Int.self, forKey: .cropsPerHighResImage) ?? d.cropsPerHighResImage
+        visitsPerResolution = try c.decodeIfPresent([String: Int].self, forKey: .visitsPerResolution) ?? [:]
         validationCropsPerImage = try c.decodeIfPresent(Int.self, forKey: .validationCropsPerImage) ?? d.validationCropsPerImage
     }
 }

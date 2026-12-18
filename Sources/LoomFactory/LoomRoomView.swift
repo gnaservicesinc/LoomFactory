@@ -9,6 +9,7 @@ struct LoomRoomView: View {
     @State private var photoEnhancerSheet = false
     @State private var photoEnhancerKind: PhotoEnhancerKind = .repair
     @State private var syntheticPhotoRecipe: SyntheticPhotoRecipe?
+    @State private var categoryExclusionsPopover = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -293,6 +294,7 @@ struct LoomRoomView: View {
     private func datasetPanel(_ snapshot: ProjectSnapshot) -> some View {
         let materials = model.visibleMaterialFolders
         let mapCount = materials.reduce(0) { $0 + $1.imageCount }
+        let selectedCategory = snapshot.datasets.first { $0.id == model.materialDatasetID }
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
                 Picker("Dataset", selection: $model.materialDatasetID) {
@@ -305,6 +307,14 @@ struct LoomRoomView: View {
                 }.frame(width: 260)
                 Text("\(materials.count.formatted()) materials · \(mapCount.formatted()) maps")
                     .font(.caption).foregroundStyle(.secondary)
+                if !snapshot.datasets.isEmpty {
+                    Button("Withhold…") { categoryExclusionsPopover = true }
+                        .disabled(model.busy)
+                        .accessibilityIdentifier("materials.withholdCategories")
+                        .popover(isPresented: $categoryExclusionsPopover, arrowEdge: .bottom) {
+                            CategoryTrainingExclusionsPopover(model: model, datasets: snapshot.datasets, images: snapshot.images)
+                        }
+                }
                 Spacer()
                 TextField("Find a material or map", text: $model.imageSearch).textFieldStyle(.roundedBorder).frame(width: 200)
                 Button("Pair Images…") { pairingSheet = true }.disabled(model.busy || snapshot.images.count < 2)
@@ -316,6 +326,38 @@ struct LoomRoomView: View {
                     .accessibilityIdentifier("loom.syntheticPhotos")
                 Button("Categorize", systemImage: "tag") { model.categorize() }.disabled(model.busy || snapshot.images.isEmpty)
                     .help("Categorize each material folder once using one diffuse image. Existing tags and reviewed images are preserved.")
+            }
+            if let selectedCategory {
+                let categoryImages = snapshot.images.filter {
+                    guard let cat = $0.category?.trimmingCharacters(in: .whitespacesAndNewlines), !cat.isEmpty else { return false }
+                    return ImageMetadataStore.categoryID(cat) == selectedCategory.id
+                }
+                if !categoryImages.isEmpty {
+                    HStack(spacing: 14) {
+                        Text("Withhold \(selectedCategory.name) from training:")
+                            .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                        ForEach(TrainingModelType.allCases) { modelType in
+                            let allExcluded = categoryImages.allSatisfy { $0.excludedTrainers.contains(modelType) }
+                            Toggle(modelType.displayName, isOn: Binding(
+                                get: { allExcluded },
+                                set: { newValue in
+                                    model.setCategoryExcludedTrainers(
+                                        datasetID: selectedCategory.id,
+                                        modelType: modelType,
+                                        excluded: newValue
+                                    )
+                                }
+                            ))
+                            .toggleStyle(.checkbox)
+                            .font(.caption)
+                            .disabled(model.busy)
+                            .accessibilityIdentifier("materials.categoryExclude.\(modelType.rawValue)")
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 7))
+                }
             }
             HSplitView {
                 MaterialBrowser(model: model).id(snapshot.sourceURL.path)
@@ -533,5 +575,64 @@ enum LoomWorkspaceSection: String, CaseIterable, Identifiable {
         case .testing: "Test Model"
         case .package: "Package"
         }
+    }
+}
+
+private struct CategoryTrainingExclusionsPopover: View {
+    @Bindable var model: FactoryModel
+    let datasets: [DatasetCategory]
+    let images: [SourceImage]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Withhold categories from training")
+                .font(.headline)
+            Text("Sets training exclusions on every image across all resolutions in each category. Defaults to off.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            ScrollView {
+                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 8) {
+                    GridRow {
+                        Text("Category").frame(minWidth: 120, alignment: .leading)
+                        ForEach(TrainingModelType.allCases) { modelType in
+                            Text(modelType.displayName)
+                        }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    Divider()
+                    ForEach(datasets) { dataset in
+                        let members = images.filter {
+                            guard let cat = $0.category?.trimmingCharacters(in: .whitespacesAndNewlines), !cat.isEmpty else { return false }
+                            return ImageMetadataStore.categoryID(cat) == dataset.id
+                        }
+                        GridRow {
+                            Text(dataset.name).font(.callout)
+                            ForEach(TrainingModelType.allCases) { modelType in
+                                let excluded = !members.isEmpty && members.allSatisfy { $0.excludedTrainers.contains(modelType) }
+                                Toggle(modelType.displayName, isOn: Binding(
+                                    get: { excluded },
+                                    set: { newValue in
+                                        model.setCategoryExcludedTrainers(
+                                            datasetID: dataset.id,
+                                            modelType: modelType,
+                                            excluded: newValue
+                                        )
+                                    }
+                                ))
+                                .labelsHidden()
+                                .toggleStyle(.checkbox)
+                                .disabled(model.busy || members.isEmpty)
+                                .accessibilityIdentifier("materials.popoverExclude.\(dataset.id).\(modelType.rawValue)")
+                            }
+                        }
+                    }
+                }
+            }
+            .frame(maxHeight: 360)
+        }
+        .padding(16)
+        .frame(minWidth: 460)
     }
 }

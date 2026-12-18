@@ -17,11 +17,13 @@ public struct ImageMetadata: Codable, Sendable, Equatable {
     public var roleWasManuallySelected: Bool?
     public var pairingWasManuallySelected: Bool?
     public var mapTypeInference: MapTypeInference?
+    public var excludedTrainers: [TrainingModelType]?
     public init(id: String = UUID().uuidString.lowercased(), pairingKey: String,
                 role: MapRole = .unknown, category: String? = nil, verified: Bool = false,
                 note: String = "", normalConvention: String? = nil,
                 roleWasManuallySelected: Bool? = nil, pairingWasManuallySelected: Bool? = nil,
-                ignored: Bool? = false, mapTypeInference: MapTypeInference? = nil) {
+                ignored: Bool? = false, mapTypeInference: MapTypeInference? = nil,
+                excludedTrainers: [TrainingModelType]? = nil) {
         self.id = id; self.pairingKey = pairingKey; self.role = role
         self.category = category; self.verified = verified; self.note = note
         self.normalConvention = normalConvention
@@ -29,6 +31,7 @@ public struct ImageMetadata: Codable, Sendable, Equatable {
         self.pairingWasManuallySelected = pairingWasManuallySelected
         self.ignored = ignored
         self.mapTypeInference = mapTypeInference
+        self.excludedTrainers = excludedTrainers
     }
 }
 

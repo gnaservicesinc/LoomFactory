@@ -6,12 +6,31 @@ extension LoomProject {
         guard let control = activeTrainingControl else {
             throw LoomError("No model training run is active.")
         }
+        guard control.supportsCheckpointing else {
+            throw LoomError("Checkpoint saving is not supported for this training type.")
+        }
         return try await control.request(stop: stopAfterSaving)
+    }
+
+    public func startDatasetAudit() throws -> URL {
+        guard let control = activeTrainingControl else {
+            throw LoomError("No model training run is active.")
+        }
+        return try control.startDatasetAudit()
+    }
+
+    public func stopDatasetAudit() {
+        activeTrainingControl?.stopDatasetAudit()
+    }
+
+    public func activeDatasetAuditDirectory() -> URL? {
+        activeTrainingControl?.activeDatasetAuditDirectory()
     }
 
     public func trainMap(datasetID: String, map: MapRole, settings: TrainingSettings,
                          start: TrainingStart? = nil, runLabel: String = "",
                          scalarLossOverride: NativeScalarLoss? = nil,
+                         auditOnStart: Bool = false,
                          progress: @escaping @Sendable (TrainingEvent) -> Void) async throws -> ModelArtifact {
         let operationLease = try TrainingQueueLease.requireAvailable(projectFolder: projectFolder)
         defer { withExtendedLifetime(operationLease) {} }
@@ -19,7 +38,10 @@ extension LoomProject {
         guard MapRole.targets.contains(map) else { throw LoomError("Choose depth, roughness or normal training.") }
         operationActive = true
         let id = UUID().uuidString.lowercased()
-        let control = TrainingRunControl(runID: id, lease: operationLease)
+        let output = projectFolder.appendingPathComponent("runs/" + id, isDirectory: true)
+        let control = TrainingRunControl(runID: id, lease: operationLease,
+            auditRoot: output.appendingPathComponent("dataset-audits", isDirectory: true),
+            auditOnStart: auditOnStart)
         activeTrainingControl = control
         defer { control.finish(); activeTrainingControl = nil; operationActive = modelTestActive }
         var requestedStart = start ?? .fresh
@@ -60,13 +82,17 @@ extension LoomProject {
         guard !plan.training.isEmpty else {
             throw LoomError("\(dataset.name) has no matching diffuse/\(map.displayName.lowercased()) pairs at \(settings.imageSize) × \(settings.imageSize). Check the dataset and map types, or choose a crop size that fits.")
         }
-        let output = projectFolder.appendingPathComponent("runs/" + id, isDirectory: true)
-        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        let outputDir = projectFolder.appendingPathComponent("runs/" + id, isDirectory: true)
+        try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
+        if auditOnStart {
+            let auditDir = try control.startDatasetAudit()
+            progress(.init(type: "dataset_audit", message: "Dataset audit recording EXRs to \(auditDir.lastPathComponent)"))
+        }
         var metadata = TrainingRunMetadata(projectID: document.id, runID: id, datasetID: datasetID, map: map,
             label: runLabel.trimmingCharacters(in: .whitespacesAndNewlines), createdAt: .now, settings: settings,
             lineage: prepared.resume.map { TrainingLineage(parentRunID: $0.runID, source: $0.source, weightsSHA256: $0.sha256) },
             status: "running")
-        try TrainingRunFiles.writeMetadata(metadata, at: output)
+        try TrainingRunFiles.writeMetadata(metadata, at: outputDir)
         let cancellation = NativeCancellation()
         activeTraining = cancellation
         defer { activeTraining = nil }
@@ -76,21 +102,21 @@ extension LoomProject {
             let artifact = try await withTaskCancellationHandler {
                 try Task.checkCancellation()
                 return try await Task.detached(priority: .userInitiated) {
-                    try NativeFactoryTraining.run(id: id, root: root, output: output, projectID: projectID,
+                    try NativeFactoryTraining.run(id: id, root: root, output: outputDir, projectID: projectID,
                         dataset: dataset, map: map, plan: plan, settings: settings, resume: continued,
                         cancellation: cancellation, progress: progress, control: control,
                         startSelectionMessage: startSelectionMessage)
                 }.value
             } onCancel: { cancellation.cancel() }
             metadata.status = "completed"
-            do { try TrainingRunFiles.writeMetadata(metadata, at: output) }
+            do { try TrainingRunFiles.writeMetadata(metadata, at: outputDir) }
             catch { progress(.init(type: "warning", message: "Model saved; its run label could not be refreshed: \(error.localizedDescription)")) }
             // A finished run is a candidate. Only a user's selection changes an
             // explicit assignment; legacy unassigned groups still use the latest.
             return artifact
         } catch {
             metadata.status = error is TrainingSavedStop ? "saved_stopped" : error is CancellationError ? "cancelled" : "failed"
-            try? TrainingRunFiles.writeMetadata(metadata, at: output)
+            try? TrainingRunFiles.writeMetadata(metadata, at: outputDir)
             throw error
         }
     }

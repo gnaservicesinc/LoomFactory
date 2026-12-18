@@ -357,7 +357,8 @@ public actor LoomProject {
                 let sourceImage = SourceImage(id: tag.id, url: file, displayName: ImageMetadataStore.friendlyName(file.deletingPathExtension().lastPathComponent),
                     role: tag.role, category: tag.category, verified: tag.verified, note: tag.note,
                     pairingKey: tag.pairingKey, width: width, height: height, normalConvention: tag.normalConvention,
-                    ignored: tag.ignored == true, mapTypeInference: tag.mapTypeInference)
+                    ignored: tag.ignored == true, mapTypeInference: tag.mapTypeInference,
+                    excludedTrainers: Set(tag.excludedTrainers ?? []))
                 if let finalXattr = currentXattrData,
                    let postTargetStamp = FileStamp.stat(target.path),
                    postTargetStamp.sameContent(as: targetStamp),

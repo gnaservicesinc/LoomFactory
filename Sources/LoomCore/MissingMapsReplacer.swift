@@ -26,6 +26,7 @@ public struct MissingMapsSettings: Codable, Equatable, Sendable {
     /// all aligned local grids.
     public var sourceResolutionLevels = 0
     public var cropsPerHighResImage = 1
+    public var visitsPerResolution: [String: Int] = [:]
     public var epochs = 10
     public var batchSize = 1
     public var gradientAccumulationSteps = 1
@@ -73,6 +74,7 @@ public struct MissingMapsSettings: Codable, Equatable, Sendable {
         result.imageSize = [1024, 2048, 4096].contains(training.imageSize) ? training.imageSize : 1024
         result.sourceResolutionLevels = training.sourceResolutionLevels == 5 ? 5 : 0
         result.cropsPerHighResImage = training.cropsPerHighResImage
+        result.visitsPerResolution = training.visitsPerResolution
         result.epochs = training.epochs
         result.batchSize = training.batchSize
         result.gradientAccumulationSteps = training.gradientAccumulationSteps
@@ -133,7 +135,7 @@ public struct MissingMapsSettings: Codable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case imageSize, sourceResolutionLevels, cropsPerHighResImage, epochs, batchSize, gradientAccumulationSteps
+        case imageSize, sourceResolutionLevels, cropsPerHighResImage, visitsPerResolution, epochs, batchSize, gradientAccumulationSteps
         case width, mode, optimizer, learningRate, weightDecay, excludeNormAndBiasFromWeightDecay
         case beta1, beta2, momentum, gradientClipPolicy, gradientClipNorm, gradientClipWarmupStartNorm, gradientClipWarmupUpdates
         case learningRateSchedule, warmupEpochs, warmupUpdates, minimumLearningRateRatio
@@ -162,6 +164,7 @@ public struct MissingMapsSettings: Codable, Equatable, Sendable {
         } else {
             cropsPerHighResImage = d.cropsPerHighResImage
         }
+        visitsPerResolution = try c.decodeIfPresent([String: Int].self, forKey: .visitsPerResolution) ?? [:]
         epochs = try c.decodeIfPresent(Int.self, forKey: .epochs) ?? d.epochs
         batchSize = try c.decodeIfPresent(Int.self, forKey: .batchSize) ?? d.batchSize
         gradientAccumulationSteps = try c.decodeIfPresent(Int.self, forKey: .gradientAccumulationSteps) ?? d.gradientAccumulationSteps
@@ -205,6 +208,7 @@ public struct MissingMapsSettings: Codable, Equatable, Sendable {
         try c.encode(imageSize, forKey: .imageSize)
         try c.encode(sourceResolutionLevels, forKey: .sourceResolutionLevels)
         try c.encode(cropsPerHighResImage, forKey: .cropsPerHighResImage)
+        try c.encode(visitsPerResolution, forKey: .visitsPerResolution)
         try c.encode(epochs, forKey: .epochs)
         try c.encode(batchSize, forKey: .batchSize)
         try c.encode(gradientAccumulationSteps, forKey: .gradientAccumulationSteps)
@@ -252,6 +256,9 @@ public struct MissingMapsSettings: Codable, Equatable, Sendable {
         }
         if !(1...16).contains(cropsPerHighResImage) {
             return "Crops per larger image must be between 1 and 16."
+        }
+        if visitsPerResolution.values.contains(where: { !(0...64).contains($0) }) {
+            return "Visits per epoch for each resolution must be between 0 and 64."
         }
         if !(1...100_000).contains(epochs) {
             return "Epochs must be between 1 and 100,000."
@@ -422,15 +429,18 @@ public struct MissingMapsPlan: Sendable, Equatable {
     public let validation: [MissingMapsQuadruple]
     public var quadruples: [MissingMapsQuadruple] { training + validation }
 
-    static func visitsPerEpoch(for item: MissingMapsQuadruple, imageSize: Int, highResMultiplier: Int) -> Int {
+    static func visitsPerEpoch(for item: MissingMapsQuadruple, imageSize: Int, highResMultiplier: Int,
+                               visitsPerResolution: [String: Int] = [:]) -> Int {
         TrainingSelectionMath.visitsPerEpoch(width: item.width, height: item.height,
-                                             imageSize: imageSize, highResMultiplier: highResMultiplier)
+                                             imageSize: imageSize, highResMultiplier: highResMultiplier,
+                                             visitsPerResolution: visitsPerResolution)
     }
 
     public static func plan(images: [SourceImage], datasetID: String, settings: MissingMapsSettings,
                             sourceFolder: URL? = nil) -> Self {
         let scoped = images.filter { image in
-            guard let cat = image.category?.trimmingCharacters(in: .whitespacesAndNewlines), !cat.isEmpty else {
+            guard !image.excludedTrainers.contains(.missingMaps),
+                  let cat = image.category?.trimmingCharacters(in: .whitespacesAndNewlines), !cat.isEmpty else {
                 return false
             }
             return datasetID.isEmpty || ImageMetadataStore.categoryID(cat) == datasetID
@@ -447,7 +457,8 @@ public struct MissingMapsPlan: Sendable, Equatable {
         let split = TrainingSelectionMath.splitByMaterialFolder(items: selected, sourceFolder: sourceFolder,
             validationFraction: settings.validationFraction, validationSeed: settings.validationSeed, folder: \.folder)
         let trainVisits = split.training.reduce(0) {
-            $0 + visitsPerEpoch(for: $1, imageSize: settings.imageSize, highResMultiplier: settings.cropsPerHighResImage)
+            $0 + visitsPerEpoch(for: $1, imageSize: settings.imageSize, highResMultiplier: settings.cropsPerHighResImage,
+                                visitsPerResolution: settings.visitsPerResolution)
         }
         let valVisits = split.validation.reduce(0) {
             $0 + visitsPerEpoch(for: $1, imageSize: settings.imageSize, highResMultiplier: settings.validationCropsPerImage)
@@ -456,6 +467,8 @@ public struct MissingMapsPlan: Sendable, Equatable {
         let steps = settings.optimizerStepsPerEpoch(pairCount: trainVisits)
         let resolutionRows = TrainingSelectionMath.resolutionBreakdown(sourceImages: uniqueSources,
             eligible: eligible, training: split.training, validation: split.validation,
+            imageSize: settings.imageSize, highResMultiplier: settings.cropsPerHighResImage,
+            visitsPerResolution: settings.visitsPerResolution,
             dimensions: { ($0.width, $0.height) })
         return MissingMapsPlan(categoryImageCount: sourceImageTotal, sourceMaterialCount: sourceMaterials,
             ignoredSourceImageCount: ignoredCount, eligibleCount: eligible.count, eligibleMaterialCount: eligibleMaterials,
@@ -792,9 +805,11 @@ private struct MissingMapsPreparedBatch: Sendable {
     let count: Int
     let names: String
     let quadrupleIndices: [Int]
+    let items: [MissingMapsPreparedBatchItem]
+    let offset: Int
     let preparationSeconds: Double
 
-    static func prepare(items: [MissingMapsPreparedBatchItem], quadrupleIndices: [Int], imageSize: Int,
+    static func prepare(items: [MissingMapsPreparedBatchItem], quadrupleIndices: [Int], offset: Int, imageSize: Int,
                         mode: MissingMapsTrainingMode, cache: NativeImageCache,
                         cancellation: NativeCancellation) throws -> Self {
         let start = ProcessInfo.processInfo.systemUptime
@@ -813,7 +828,7 @@ private struct MissingMapsPreparedBatch: Sendable {
         let names = items.map { $0.item.folder.lastPathComponent + " / " + $0.item.diffuse.url.lastPathComponent }
             .joined(separator: ", ")
         return MissingMapsPreparedBatch(input: input, target: target, count: items.count,
-            names: names, quadrupleIndices: quadrupleIndices,
+            names: names, quadrupleIndices: quadrupleIndices, items: items, offset: offset,
             preparationSeconds: ProcessInfo.processInfo.systemUptime - start)
     }
 }
@@ -1041,14 +1056,18 @@ extension LoomProject {
 
     public func trainMissingMapsReplacer(datasetID: String, settings requested: MissingMapsSettings,
                                          start: TrainingStart = .fresh, runLabel: String = "",
+                                         auditOnStart: Bool = false,
                                          progress: @escaping @Sendable (TrainingEvent) -> Void) async throws -> MissingMapsRun {
         guard !operationActive else { throw LoomError("Finish the current operation before training a missing-maps model.") }
         let lease = try TrainingQueueLease.requireAvailable(projectFolder: projectFolder)
         defer { withExtendedLifetime(lease) {} }
 
         let runID = UUID().uuidString.lowercased()
+        let folder = projectFolder.appendingPathComponent("missing-map-replacers/" + runID, isDirectory: true)
         let token = NativeCancellation()
-        let control = TrainingRunControl(runID: runID, lease: lease)
+        let control = TrainingRunControl(runID: runID, lease: lease,
+            auditRoot: folder.appendingPathComponent("dataset-audits", isDirectory: true),
+            auditOnStart: auditOnStart)
         activeTraining = token
         activeTrainingControl = control
         operationActive = true
@@ -1215,8 +1234,12 @@ extension LoomProject {
         let stamps = initialStamps
         let epochTemplate: [MissingMapsVisit] = trainingItems.indices.flatMap { idx in
             let repeats = MissingMapsPlan.visitsPerEpoch(for: trainingItems[idx], imageSize: settings.imageSize,
-                                                         highResMultiplier: settings.cropsPerHighResImage)
+                                                         highResMultiplier: settings.cropsPerHighResImage,
+                                                         visitsPerResolution: settings.visitsPerResolution)
             return (0..<repeats).map { MissingMapsVisit(quadrupleIndex: idx, repeatIndex: $0, repeatsPerEpoch: repeats) }
+        }
+        guard !epochTemplate.isEmpty else {
+            throw LoomError("At least one training resolution must have 1 or more visits per epoch.")
         }
         let validationVisits: [MissingMapsValidationVisit] = validationItems.flatMap { item in
             factoryValidationCrops(width: item.width, height: item.height,
@@ -1284,8 +1307,11 @@ extension LoomProject {
         }
 
         let cleanLabel = runLabel.trimmingCharacters(in: .whitespacesAndNewlines)
-        let folder = projectFolder.appendingPathComponent("missing-map-replacers/" + runID, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        if auditOnStart {
+            let auditDir = try control.startDatasetAudit()
+            progress(.init(type: "dataset_audit", message: "Dataset audit recording EXRs to \(auditDir.lastPathComponent)"))
+        }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(settings).write(to: folder.appendingPathComponent("settings.json"), options: .atomic)
@@ -1526,6 +1552,7 @@ extension LoomProject {
                                   let expected = immutableStamps[image.url], current.sameContent(as: expected),
                                   let tag = try ImageMetadataStore.read(image.url), tag.id == image.id,
                                   tag.pairingKey == item.pairingKey, tag.ignored != true, tag.role == role,
+                                  !(tag.excludedTrainers ?? []).contains(.missingMaps),
                                   tag.category.map(ImageMetadataStore.categoryID) == item.categoryID else {
                                 throw LoomError("A training image or tag changed. Refresh and train again.")
                             }
@@ -1767,7 +1794,7 @@ extension LoomProject {
                                 guard nextPrepIndex < pendingBatches.count else { return }
                                 let entry = pendingBatches[nextPrepIndex]
                                 nextPrepIndex += 1
-                                let items = entry.0, indices = entry.1
+                                let items = entry.0, indices = entry.1, offset = entry.2
                                 let imageSize = settings.imageSize, mode = settings.mode
                                 try preparation.submit { workerCancel in
                                     for entry in items {
@@ -1777,7 +1804,7 @@ extension LoomProject {
                                         }
                                     }
                                     return try MissingMapsPreparedBatch.prepare(
-                                        items: items, quadrupleIndices: indices,
+                                        items: items, quadrupleIndices: indices, offset: offset,
                                         imageSize: imageSize, mode: mode, cache: cache, cancellation: workerCancel
                                     )
                                 }
@@ -1808,6 +1835,19 @@ extension LoomProject {
                                     for idx in prepared.quadrupleIndices { try verifyItem(trainingItems[idx]) }
                                     tracker.begin(stage: .training, image: prepared.names,
                                         index: min(window + prepared.count, order.count), now: clock())
+                                    if let auditSession = control.activeDatasetAuditDirectory() {
+                                        try DatasetAuditWriter.recordMissingMapsBatch(
+                                            sessionDir: auditSession,
+                                            epoch: immutableInherited.epochs + epoch + 1,
+                                            startOrder: prepared.offset + 1,
+                                            items: prepared.items.map(\.item),
+                                            crops: prepared.items.map(\.crop),
+                                            size: settings.imageSize,
+                                            input: prepared.input,
+                                            target: prepared.target,
+                                            cancellation: token
+                                        )
+                                    }
                                     let tStart = clock()
                                     let stepResult = try session.trainStep(input: prepared.input, target: prepared.target,
                                         batchSize: prepared.count, height: settings.imageSize, width: settings.imageSize,
@@ -1837,6 +1877,19 @@ extension LoomProject {
                                         windowNames.append(prepared.names)
                                         tracker.begin(stage: .training, image: prepared.names,
                                             index: min(offset + prepared.count, order.count), now: clock())
+                                        if let auditSession = control.activeDatasetAuditDirectory() {
+                                            try DatasetAuditWriter.recordMissingMapsBatch(
+                                                sessionDir: auditSession,
+                                                epoch: immutableInherited.epochs + epoch + 1,
+                                                startOrder: prepared.offset + 1,
+                                                items: prepared.items.map(\.item),
+                                                crops: prepared.items.map(\.crop),
+                                                size: settings.imageSize,
+                                                input: prepared.input,
+                                                target: prepared.target,
+                                                cancellation: token
+                                            )
+                                        }
                                         let tStart = clock()
                                         let loss = try session.train(input: prepared.input, target: prepared.target,
                                             batchSize: prepared.count, height: settings.imageSize, width: settings.imageSize,

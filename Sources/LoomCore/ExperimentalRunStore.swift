@@ -451,6 +451,10 @@ enum ExperimentalRunFiles {
             "image_cache_limit_mb", "export_ema_weights", "validation_crops_per_image", "export_linear_exr"
         ]
         let selected = keys ?? current.keys.filter { !executionOnly.contains($0) }
+        var saved = saved
+        if saved["visitsPerResolution"] == nil && current["visitsPerResolution"] != nil {
+            saved["visitsPerResolution"] = [String: Int]()
+        }
         let lhs = Dictionary(uniqueKeysWithValues: selected.compactMap { key in saved[key].map { (key, $0) } })
         let rhs = Dictionary(uniqueKeysWithValues: selected.compactMap { key in current[key].map { (key, $0) } })
         return NSDictionary(dictionary: lhs).isEqual(to: rhs)

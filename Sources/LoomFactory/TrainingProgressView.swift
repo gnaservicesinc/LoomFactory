@@ -6,6 +6,8 @@ import SwiftUI
 struct TrainingProgressView: View {
     let progress: TrainingProgress
     let isRunning: Bool
+    var metrics: TrainingRunMetrics? = nil
+    var showStaticSections: Bool = true
 
     var body: some View {
         if isRunning {
@@ -63,7 +65,7 @@ struct TrainingProgressView: View {
                         .accessibilityLabel("All training steps progress")
                 }
             }
-            if let priorSteps = progress.priorSteps, priorSteps > 0 {
+            if showStaticSections, let priorSteps = progress.priorSteps, priorSteps > 0 {
                 VStack(alignment: .leading, spacing: 5) {
                     Text("Previous training included").font(.caption.weight(.semibold))
                     metric("Completed epochs", (progress.priorEpochs ?? 0).formatted(), identifier: "priorEpochs")
@@ -76,10 +78,33 @@ struct TrainingProgressView: View {
             }
             Divider()
             VStack(alignment: .leading, spacing: 5) {
+                if let loss = metrics?.trainingLoss {
+                    metric("Training loss", Self.formatMetric(loss, digits: 5), identifier: "trainingLoss")
+                }
+                if let stepLoss = metrics?.stepLoss ?? progress.stepLoss, stepLoss.isFinite {
+                    metric("Step loss", Self.formatMetric(stepLoss, digits: 5), identifier: "stepLoss")
+                }
+                if let rolling = values.rollingLoss ?? metrics?.rollingLoss.flatMap({ Self.formatMetric($0, digits: 5) }) {
+                    metric("Rolling loss", rolling, identifier: "rollingLoss")
+                }
+                if let valLoss = metrics?.validationLoss {
+                    metric("Validation loss", Self.formatMetric(valLoss, digits: 5), identifier: "validationLoss")
+                }
+                if let rate = metrics?.learningRate {
+                    metric("Learning rate", rate.formatted(.number.precision(.significantDigits(1...4))), identifier: "learningRate")
+                }
+                if let update = metrics?.update {
+                    let totalText = metrics?.totalUpdates.map { " / " + $0.formatted() } ?? ""
+                    metric("Cycle count", "\(update.formatted())\(totalText)", identifier: "cycleCount")
+                }
                 metric("Last cycle", values.lastCycle, identifier: "lastCycle")
                 metric("Average cycle", values.averageCycle, identifier: "averageCycle")
-                if let rolling = values.rollingLoss { metric("Rolling loss", rolling, identifier: "rollingLoss") }
-                if let norm = values.gradientNorm { metric("Latest grad norm", norm, identifier: "gradientNorm") }
+                if let norm = values.gradientNorm ?? metrics?.gradientNorm.flatMap({ Self.formatMetric($0, digits: 4) }) {
+                    metric("Latest grad norm", norm, identifier: "gradientNorm")
+                }
+                if let clip = metrics?.gradientClipThreshold, clip.isFinite {
+                    metric("Current clipping cap", Self.formatMetric(clip, digits: 4), identifier: "gradientClipThreshold")
+                }
                 if let gpu = values.lastGpu { metric("Last GPU step", gpu, identifier: "lastGpu") }
                 if let wait = values.lastWait { metric("Last prep wait", wait, identifier: "lastWait") }
                 metric(values.epochRemainingTitle, values.epochRemaining, identifier: "epochRemaining")
@@ -89,18 +114,25 @@ struct TrainingProgressView: View {
                 }
                 metric(progress.priorSteps == nil ? "Run elapsed" : "Total training elapsed", values.elapsed, identifier: "elapsed")
             }
-            if let note = values.estimateScopeNote, isRunning {
-                Text(note)
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if isRunning, progress.totalRemainingSeconds != nil {
-                Text("Time left is estimated; final export is measured separately.")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+            if showStaticSections {
+                if let note = values.estimateScopeNote, isRunning {
+                    Text(note)
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if isRunning, progress.totalRemainingSeconds != nil {
+                    Text("Time left is estimated; final export is measured separately.")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
         .help("A cycle is one training step, including image preparation.")
+    }
+
+    private static func formatMetric(_ value: Double, digits: Int) -> String {
+        guard value.isFinite else { return "—" }
+        return value.formatted(.number.precision(.significantDigits(digits)))
     }
 
     private func metric(_ title: String, _ value: String, identifier: String) -> some View {

@@ -60,6 +60,7 @@ extension LoomProject {
                 guard FileManager.default.fileExists(atPath: sample.file.path),
                       let metadata = try ImageMetadataStore.read(sample.file), metadata.id == sample.imageID,
                       metadata.role == .diffuse, metadata.ignored != true,
+                      !(metadata.excludedTrainers ?? []).contains(.classifier),
                       metadata.category.map(ImageMetadataStore.categoryID) == sample.categoryID else {
                     skipped.append(sample.folder)
                     continue

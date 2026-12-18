@@ -319,7 +319,9 @@ struct MaterialBrowser: View {
             Label {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(folder.displayName).font(.callout.weight(.medium)).lineLimit(2)
-                    Text("\(full.reviewedCount)/\(full.images.count) reviewed · \(folder.resolutions.count) resolutions")
+                    let withheld = Set(full.images.flatMap(\.excludedTrainers))
+                    let withheldLabel = withheld.isEmpty ? "" : " · withheld: \(withheld.count)"
+                    Text("\(full.reviewedCount)/\(full.images.count) reviewed · \(folder.resolutions.count) resolutions\(withheldLabel)")
                         .font(.caption).foregroundStyle(.secondary)
                 }.frame(maxWidth: .infinity, alignment: .leading)
             } icon: { Image(systemName: "folder").foregroundStyle(FactoryStyle.accent) }

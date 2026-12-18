@@ -196,6 +196,11 @@ final class FactoryModel {
     var measurementEvents: [TrainingEvent] { latestTrainingMeasurements.map { [$0] } ?? [] }
     private(set) var trainingProgress: TrainingProgress?
     private(set) var isTraining = false
+    private(set) var canAuditActiveRun = false
+    private(set) var datasetAuditActive = false
+    var datasetAuditArmedForNextRun = false
+    private(set) var lastDatasetAuditDirectory: URL?
+    private(set) var datasetAuditStatus: String?
     private(set) var checkpointRequestPending = false
     private(set) var checkpointStatus: String?
     private(set) var lastCheckpointDirectory: URL?
@@ -415,7 +420,7 @@ final class FactoryModel {
     }
     var selectedDatasetSourceCounts: (folders: Int, images: Int) {
         guard let dataset = selectedDataset else { return (0, 0) }
-        let images = snapshot?.images.filter { $0.category == dataset.name } ?? []
+        let images = snapshot?.images.filter { $0.category == dataset.name && !$0.excludedTrainers.contains(.pbr) } ?? []
         return (Set(images.map { $0.url.deletingLastPathComponent().standardizedFileURL }).count, images.count)
     }
     var selectedCheckpoint: TrainingCheckpoint? {
@@ -466,6 +471,9 @@ final class FactoryModel {
            effectiveTrainingSettings.earlyStoppingPatience > 0, plan.validationPairCount == 0 {
             return "Early stopping needs held-out pairs from another material folder. Disable early stopping or add another tagged material folder."
         }
+        if let plan = trainingPlan, plan.trainingPairCount > 0, plan.epochTrainingVisits == 0 {
+            return "At least one training resolution must have 1 or more visits per epoch."
+        }
         if let issue = currentTrainingPlan().issue { return issue }
         return nil
     }
@@ -489,7 +497,7 @@ final class FactoryModel {
         return selectedCheckpoint != nil
     }
     var canTrain: Bool {
-        project != nil && selectedDataset != nil && !selectedCategoryIsClosed && trainingOptionsIssue == nil && (trainingPlan?.trainingPairCount ?? 0) > 0 && !busy &&
+        project != nil && selectedDataset != nil && !selectedCategoryIsClosed && trainingOptionsIssue == nil && (trainingPlan?.trainingPairCount ?? 0) > 0 && (trainingPlan?.epochTrainingVisits ?? 0) > 0 && !busy &&
         (!continuingTraining || canContinueMap)
     }
 
@@ -606,7 +614,7 @@ final class FactoryModel {
         events = []
         latestTrainingMeasurements = nil
         trainingProgress = nil
-        isTraining = false; checkpointRequestPending = false; checkpointStatus = nil; lastCheckpointDirectory = nil
+        isTraining = false; canAuditActiveRun = false; datasetAuditActive = false; datasetAuditArmedForNextRun = false; lastDatasetAuditDirectory = nil; datasetAuditStatus = nil; checkpointRequestPending = false; checkpointStatus = nil; lastCheckpointDirectory = nil
         errorMessage = nil
         sourceIssue = nil
         primaryBusy = true
@@ -709,6 +717,32 @@ final class FactoryModel {
         }
     }
 
+    func setMaterialExcludedTrainers(imageIDs: [String], modelType: TrainingModelType, excluded: Bool) {
+        guard let project, !busy else { return }
+        reviewOperation = Task {
+            defer { reviewOperation = nil }
+            do {
+                try await project.setMaterialExcludedTrainers(imageIDs: imageIDs, modelType: modelType, excluded: excluded)
+                await adopt(try await project.snapshot(), restoreSettings: false)
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func setCategoryExcludedTrainers(datasetID: String, modelType: TrainingModelType, excluded: Bool) {
+        guard let project, !busy else { return }
+        reviewOperation = Task {
+            defer { reviewOperation = nil }
+            do {
+                try await project.setCategoryExcludedTrainers(datasetID: datasetID, modelType: modelType, excluded: excluded)
+                await adopt(try await project.snapshot(), restoreSettings: false)
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
     private func saveReview(_ action: @escaping @MainActor (LoomProject) async throws -> Void) {
         guard let project, !reviewLocked else { return }
         reviewOperation = Task {
@@ -785,13 +819,16 @@ final class FactoryModel {
         let start = trainingStart
         let objective = selectedMap == .normal && !training.isCompactArchitecture ? nil : trainingScalarLossOverride
         let label = runLabel
+        let armAudit = datasetAuditArmedForNextRun
+        datasetAuditArmedForNextRun = false
         let onProgress = progressHandler()
         let current = generation
-        perform("Training \(dataset.name) · \(map.displayName)", clearEvents: true, training: true,
+        perform("Training \(dataset.name) · \(map.displayName)", clearEvents: true, training: true, canAudit: true,
                 onSavedStop: { [weak self] runID in self?.completedMapRunID = runID }) { [weak self] project in
+            self?.datasetAuditActive = armAudit
             try await project.updateSettings(value)
             let artifact = try await project.trainMap(datasetID: dataset.id, map: map, settings: configuredTraining,
-                start: start, runLabel: label, scalarLossOverride: objective, progress: onProgress)
+                start: start, runLabel: label, scalarLossOverride: objective, auditOnStart: armAudit, progress: onProgress)
             guard let self, self.generation == current else { return }
             self.completedMapRunID = artifact.directory.lastPathComponent
             self.invalidateExportedPackage()
@@ -1472,12 +1509,21 @@ final class FactoryModel {
                 ? "Choose a saved exported diffuse generator for this category, or start a fresh model."
                 : "Choose a saved checkpoint for this category, or start a fresh model."
         }
-        return effectiveGeneratorSettings.validationIssue
+        if let issue = effectiveGeneratorSettings.validationIssue { return issue }
+        if !generatorCategory.isEmpty {
+            let plan = generatorPlan(for: generatorCategory)
+            if plan.trainingCount > 0 && plan.epochTrainingVisits == 0 {
+                return "At least one training resolution must have 1 or more visits per epoch."
+            }
+        }
+        return nil
     }
     var canTrainGenerator: Bool {
-        project != nil && !busy && !generatorCategoryIsClosed && generatorOptionsIssue == nil
-            && (generatorCategory.isEmpty ? false : generatorPlan(for: generatorCategory).trainingCount > 0)
+        guard project != nil && !busy && !generatorCategoryIsClosed && generatorOptionsIssue == nil
             && (!continuingGenerator || generatorStart != nil)
+            && !generatorCategory.isEmpty else { return false }
+        let plan = generatorPlan(for: generatorCategory)
+        return plan.trainingCount > 0 && plan.epochTrainingVisits > 0
     }
 
     var hasMissingMapsRuns: Bool { !missingMapsVersions.isEmpty }
@@ -1527,11 +1573,14 @@ final class FactoryModel {
         if configured.earlyStoppingPatience > 0 && plan.validationCount == 0 {
             return "Early stopping needs held-out sets from another material folder. Disable early stopping or add another aligned material folder."
         }
+        if plan.trainingCount > 0 && plan.epochTrainingVisits == 0 {
+            return "At least one training resolution must have 1 or more visits per epoch."
+        }
         return nil
     }
     func canTrainMissingMaps(plan: MissingMapsPlan) -> Bool {
         project != nil && !busy && !missingMapsCategoryIsClosed
-            && missingMapsOptionsIssue(plan: plan) == nil && plan.trainingCount > 0
+            && missingMapsOptionsIssue(plan: plan) == nil && plan.trainingCount > 0 && plan.epochTrainingVisits > 0
             && (!continuingMissingMaps || missingMapsStart != nil)
     }
 
@@ -1738,17 +1787,21 @@ final class FactoryModel {
         let dataset = missingMapsCategory, options = effectiveMissingMapsSettings, value = settings, handler = progressHandler()
         let start = missingMapsStart ?? .fresh
         let label = missingMapsRunLabel
+        let armAudit = datasetAuditArmedForNextRun
+        datasetAuditArmedForNextRun = false
         let current = generation
-        perform("Training missing-maps model", clearEvents: true, training: true,
+        perform("Training missing-maps model", clearEvents: true, training: true, canAudit: true,
                 onSavedStop: { [weak self] runID in
                     guard let self else { return }
                     self.missingMapsRunID = runID
                     self.missingMapsWeightSource = .checkpoint
                     self.missingMapsCheckpointID = nil
                 }) { [weak self] project in
+            self?.datasetAuditActive = armAudit
             try await project.updateSettings(value)
             let run = try await project.trainMissingMapsReplacer(
-                datasetID: dataset, settings: options, start: start, runLabel: label, progress: handler
+                datasetID: dataset, settings: options, start: start, runLabel: label,
+                auditOnStart: armAudit, progress: handler
             )
             guard let self, current == self.generation else { return }
             self.missingMapsRunID = run.id
@@ -1799,17 +1852,21 @@ final class FactoryModel {
         let dataset = generatorCategory, options = effectiveGeneratorSettings, value = settings, handler = progressHandler()
         let start = generatorStart ?? .fresh
         let label = generatorRunLabel
+        let armAudit = datasetAuditArmedForNextRun
+        datasetAuditArmedForNextRun = false
         let current = generation
-        perform("Training diffuse generator", clearEvents: true, training: true,
+        perform("Training diffuse generator", clearEvents: true, training: true, canAudit: true,
                 onSavedStop: { [weak self] runID in
                     guard let self else { return }
                     self.generatorRunID = runID
                     self.generatorWeightSource = .checkpoint
                     self.generatorCheckpointID = nil
                 }) { [weak self] project in
+            self?.datasetAuditActive = armAudit
             try await project.updateSettings(value)
             let run = try await project.trainDiffuseGenerator(
-                datasetID: dataset, settings: options, start: start, runLabel: label, progress: handler
+                datasetID: dataset, settings: options, start: start, runLabel: label,
+                auditOnStart: armAudit, progress: handler
             )
             guard let self, current == self.generation else { return }
             self.generatorRunID = run.id
@@ -1852,10 +1909,13 @@ final class FactoryModel {
     func trainClassifier() {
         guard !busy, settings.classifier.validationIssue == nil, classifierPlan.categories.count >= 2 else { return }
         let value = settings
+        let armAudit = datasetAuditArmedForNextRun
+        datasetAuditArmedForNextRun = false
         let handler = progressHandler()
-        perform("Training classifier", clearEvents: true) { project in
+        perform("Training classifier", clearEvents: true, canAudit: true) { [weak self] project in
+            self?.datasetAuditActive = armAudit
             try await project.updateSettings(value)
-            _ = try await project.trainClassifier(settings: value.classifier, progress: handler)
+            _ = try await project.trainClassifier(settings: value.classifier, auditOnStart: armAudit, progress: handler)
         }
     }
 
@@ -1936,10 +1996,50 @@ final class FactoryModel {
     }
 
     func trainPhotoEnhancer(dataset: URL, settings: PhotoEnhancerSettings, resume: URL?) {
+        let armAudit = datasetAuditArmedForNextRun
+        datasetAuditArmedForNextRun = false
         let handler = progressHandler()
-        perform("Training photo enhancer", clearEvents: true, training: true) { [weak self] project in
-            let folder = try await project.trainPhotoEnhancer(dataset: dataset, settings: settings, resume: resume, progress: handler)
+        perform("Training photo enhancer", clearEvents: true, training: true, canAudit: true) { [weak self] project in
+            self?.datasetAuditActive = armAudit
+            let folder = try await project.trainPhotoEnhancer(dataset: dataset, settings: settings, resume: resume,
+                                                              auditOnStart: armAudit, progress: handler)
             self?.lastPhotoEnhancerDirectory = folder
+        }
+    }
+
+    func toggleDatasetAudit() {
+        if primaryBusy && canAuditActiveRun, let project {
+            let current = generation
+            if datasetAuditActive {
+                Task { @MainActor [weak self] in
+                    await project.stopDatasetAudit()
+                    guard let self, self.generation == current else { return }
+                    self.datasetAuditActive = false
+                    if let dir = self.lastDatasetAuditDirectory {
+                        self.datasetAuditStatus = "Audit paused · saved EXRs in \(dir.lastPathComponent)"
+                    } else {
+                        self.datasetAuditStatus = "Dataset audit stopped."
+                    }
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    do {
+                        let dir = try await project.startDatasetAudit()
+                        guard let self, self.generation == current else { return }
+                        self.datasetAuditActive = true
+                        self.lastDatasetAuditDirectory = dir
+                        self.datasetAuditStatus = "Recording EXRs to \(dir.lastPathComponent) (once per epoch)"
+                    } catch {
+                        guard let self, self.generation == current else { return }
+                        self.errorMessage = error.localizedDescription
+                    }
+                }
+            }
+        } else if !busy {
+            datasetAuditArmedForNextRun.toggle()
+            datasetAuditStatus = datasetAuditArmedForNextRun
+                ? "Armed: will record EXRs to a new audit folder once per epoch when training starts."
+                : nil
         }
     }
 
@@ -2167,6 +2267,7 @@ final class FactoryModel {
     func reveal(_ url: URL) { NSWorkspace.shared.activateFileViewerSelecting([url]) }
 
     private func perform(_ title: String, clearEvents: Bool = false, training: Bool = false,
+                         canAudit: Bool = false,
                          onSavedStop: (@MainActor (String) -> Void)? = nil,
                          action: @escaping @MainActor (LoomProject) async throws -> Void) {
         guard let project, !busy else { return }
@@ -2176,6 +2277,8 @@ final class FactoryModel {
         adoptionSerial &+= 1
         primaryBusy = true
         isTraining = training
+        canAuditActiveRun = canAudit
+        datasetAuditActive = false
         trainingRefreshSerial &+= 1
         trainingRefreshOperation?.cancel()
         trainingRefreshOperation = nil
@@ -2184,7 +2287,10 @@ final class FactoryModel {
         activityTitle = title
         progress = nil
         errorMessage = nil
-        if clearEvents { events = []; latestTrainingMeasurements = nil }
+        if clearEvents {
+            events = []; latestTrainingMeasurements = nil
+            if !canAudit { datasetAuditStatus = nil }
+        }
         trainingProgress = nil
         operation = Task {
             do {
@@ -2206,6 +2312,11 @@ final class FactoryModel {
                 }
                 primaryBusy = false
                 isTraining = false
+                canAuditActiveRun = false
+                if datasetAuditActive, let dir = lastDatasetAuditDirectory {
+                    datasetAuditStatus = "Saved EXR audit in \(dir.lastPathComponent)"
+                }
+                datasetAuditActive = false
                 activityTitle = Task.isCancelled ? "Stopped" : "\(title) complete"
                 progress = Task.isCancelled ? nil : 1
             } catch {
@@ -2222,6 +2333,11 @@ final class FactoryModel {
                     guard generation == current else { return }
                     primaryBusy = false
                     isTraining = false
+                    canAuditActiveRun = false
+                    if datasetAuditActive, let dir = lastDatasetAuditDirectory {
+                        datasetAuditStatus = "Saved EXR audit in \(dir.lastPathComponent)"
+                    }
+                    datasetAuditActive = false
                     activityTitle = error is TrainingSavedStop ? "Checkpoint saved · training stopped" : "Stopped"
                     if error is TrainingSavedStop, let status = checkpointStatus {
                         checkpointStatus = status.replacingOccurrences(of: "; stopping…", with: "; training stopped")
@@ -2257,6 +2373,14 @@ final class FactoryModel {
                 if self.events.count > 300 { self.events.removeFirst(self.events.count - 300) }
                 if self.primaryBusy, self.operation?.isCancelled != true, let latest = batch.last { self.activityTitle = latest.message }
                 if self.primaryBusy, let progress = measurements?.progress { self.progress = progress }
+                if let auditEvent = batch.last(where: { $0.type == "dataset_audit" }), let project = self.project {
+                    self.datasetAuditStatus = auditEvent.message
+                    Task { @MainActor [weak self] in
+                        if let dir = await project.activeDatasetAuditDirectory(), self?.generation == current {
+                            self?.lastDatasetAuditDirectory = dir
+                        }
+                    }
+                }
                 if self.trainingActionActive, batch.contains(where: { $0.type == "source_prepared" || $0.type == "checkpoint" }) {
                     self.refreshTrainingSnapshot()
                 }
@@ -2335,6 +2459,8 @@ final class FactoryModel {
     private func fail(_ error: Error) {
         primaryBusy = false
         isTraining = false
+        canAuditActiveRun = false
+        datasetAuditActive = false
         progress = nil
         activityTitle = "Action could not finish"
         errorMessage = error.localizedDescription

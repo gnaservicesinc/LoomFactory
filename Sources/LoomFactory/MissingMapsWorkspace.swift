@@ -224,6 +224,9 @@ struct MissingMapsWorkspace: View {
                     TrainingFormSection(title: "Crops and image order", symbol: "crop.rotate", disabled: model.busy) {
                         CropsAndOrderControls(
                             cropsPerHighResImage: $model.missingMapsSettings.cropsPerHighResImage,
+                            visitsPerResolution: $model.missingMapsSettings.visitsPerResolution,
+                            resolutions: plan.resolutions,
+                            imageSize: configured.imageSize,
                             shuffleEachEpoch: $model.missingMapsSettings.shuffleEachEpoch,
                             flipCrops: $model.missingMapsSettings.flipCrops,
                             augmentationRefresh: $model.missingMapsSettings.augmentationRefresh,
@@ -304,10 +307,7 @@ struct MissingMapsWorkspace: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: FactoryStyle.spacing) {
-                    if model.primaryBusy || model.trainingProgress != nil || !model.events.isEmpty
-                        || model.checkpointStatus != nil || model.lastCheckpointDirectory != nil {
-                        RunPanel(model: model)
-                    }
+                    RunPanel(model: model)
 
                     FactoryPanel("Replace missing maps", subtitle: "Supply any 1–3 aligned maps at native resolution to generate the missing ones.") {
                         if let version = current, let source = effectiveWeightSource {

@@ -64,15 +64,23 @@ public struct PhotoEnhancerModel: Codable, Sendable {
 
 extension LoomProject {
     public func trainPhotoEnhancer(dataset: URL, settings: PhotoEnhancerSettings, resume: URL? = nil,
+                                   auditOnStart: Bool = false,
                                    progress: @escaping @Sendable (TrainingEvent) -> Void) async throws -> URL {
         let lease = try TrainingQueueLease.requireAvailable(projectFolder: projectFolder)
         defer { withExtendedLifetime(lease) {} }
         guard !operationActive else { throw LoomError("Another operation is running in this project.") }
         try settings.validate()
-        let id = UUID().uuidString.lowercased(), cancellation = NativeCancellation(), control = TrainingRunControl(runID: id, lease: lease)
+        let id = UUID().uuidString.lowercased(), cancellation = NativeCancellation()
         let output = projectFolder.appendingPathComponent("photo-runs/" + id)
+        let control = TrainingRunControl(runID: id, lease: lease,
+            auditRoot: output.appendingPathComponent("dataset-audits", isDirectory: true),
+            auditOnStart: auditOnStart)
         operationActive = true; activeTraining = cancellation; activeTrainingControl = control
         defer { control.finish(); operationActive = modelTestActive; activeTraining = nil; activeTrainingControl = nil }
+        if auditOnStart {
+            let auditDir = try control.startDatasetAudit()
+            progress(.init(type: "dataset_audit", message: "Dataset audit recording EXRs to \(auditDir.lastPathComponent)"))
+        }
         return try await withTaskCancellationHandler {
             try await Task.detached(priority: .utility) {
                 try PhotoEnhancerTrainer.run(dataset: dataset, output: output, settings: settings, resume: resume,
@@ -238,6 +246,13 @@ enum PhotoEnhancerTrainer {
                         try checkCurrent(pair)
                         let input = try rgb(pair.input)
                         let target = try rgb(pair.target)
+                        if let auditSession = control.activeDatasetAuditDirectory() {
+                            try DatasetAuditWriter.recordPhotoEnhancerSample(
+                                sessionDir: auditSession, epoch: epoch + 1, order: nextPair + 1,
+                                inputName: pair.input.lastPathComponent, width: 1024, height: 1024,
+                                input: input, target: target, cancellation: cancellation
+                            )
+                        }
                         return try session.trainStep(input: input, target: target, batchSize: 1, height: 1024, width: 1024, learningRate: settings.learningRate)
                     }
                     nextPair += 1

@@ -327,13 +327,20 @@ struct TrainingPanel: View {
 
     private var cropSettings: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Each epoch uses new random native crops from larger sources without scaling or rotation. Sources matching the training dimensions use the whole image once per epoch.")
+            Text("Each epoch uses new random native crops from larger sources without scaling or rotation. Set how many times each resolution appears per epoch below (0 skips a resolution).")
                 .font(.caption).foregroundStyle(.secondary)
             Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 11) {
                 numberRow("Crops per larger image", value: $model.settings.training.cropsPerHighResImage,
-                    detail: "1K sources run once per epoch; 2K–16K sources draw this many distinct random crops per epoch.",
+                    detail: "Default exposures per epoch for resolutions larger than Training dimensions when no resolution-specific count is set.",
                     identifier: "training.cropsPerHighResImage")
             }
+            PerResolutionVisitsControls(
+                resolutions: model.trainingPlan?.resolutions ?? [],
+                imageSize: model.effectiveTrainingSettings.imageSize,
+                defaultHighResVisits: model.settings.training.cropsPerHighResImage,
+                visitsPerResolution: $model.settings.training.visitsPerResolution,
+                identifierPrefix: "training"
+            )
             Toggle("Randomize image order each epoch", isOn: $model.settings.training.shuffleEachEpoch)
                 .help("Off keeps the image order the same for every epoch.")
                 .accessibilityIdentifier("training.shuffle")
@@ -413,7 +420,7 @@ struct TrainingPanel: View {
                     .font(.caption).foregroundStyle(.secondary).monospacedDigit()
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("training.plannedWork")
-                Text("Each pair supplies one crop per epoch. Early stopping or Stop can shorten the run.")
+                Text("Resolution exposures set how many crops each pair supplies per epoch. Early stopping or Stop can shorten the run.")
                     .font(.caption).foregroundStyle(.secondary)
                 if model.settings.training.validationFraction > 0 && plan.validationPairCount == 0 {
                     Text("This dataset needs at least two source materials for a validation holdout. All available pairs will train.")
@@ -673,6 +680,7 @@ struct TrainingSourceSummary: View {
                     Text("Usable pairs")
                     Text("Train")
                     Text("Validate")
+                    Text("Visits / epoch")
                 }.font(.caption.weight(.medium)).foregroundStyle(.secondary)
                 ForEach(plan.resolutions) { resolution in
                     GridRow {
@@ -680,6 +688,7 @@ struct TrainingSourceSummary: View {
                         Text(resolution.eligiblePairCount.formatted())
                         Text(resolution.trainingPairCount.formatted())
                         Text(resolution.validationPairCount.formatted())
+                        Text(resolution.visitsPerEpoch.formatted())
                     }.font(.caption).monospacedDigit()
                         .foregroundStyle(resolution.totalPairCount > 0 ? .primary : .secondary)
                         .accessibilityElement(children: .combine)
@@ -857,7 +866,18 @@ struct RunPanel: View {
     @Bindable var model: FactoryModel
     var classifier = false
     @State private var showLog = false
-    @State private var showMeasurements = true
+    @State private var showStaticDetails = false
+
+    private var auditButtonTitle: String {
+        if model.primaryBusy && model.canAuditActiveRun {
+            return model.datasetAuditActive ? "Stop Dataset Audit" : "Record Dataset Audit"
+        }
+        return model.datasetAuditArmedForNextRun ? "Cancel Dataset Audit" : "Record Dataset Audit"
+    }
+
+    private var auditButtonSymbol: String {
+        (model.datasetAuditActive || model.datasetAuditArmedForNextRun) ? "record.circle.fill" : "record.circle"
+    }
 
     var body: some View {
         FactoryPanel("Run progress") {
@@ -880,6 +900,25 @@ struct RunPanel: View {
                 Text("Saves the latest completed optimizer update, including optimizer state and epoch position.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
+            HStack(spacing: 10) {
+                Button(auditButtonTitle, systemImage: auditButtonSymbol) { model.toggleDatasetAudit() }
+                    .accessibilityIdentifier("training.datasetAudit")
+                    .disabled(model.busy && !(model.primaryBusy && model.canAuditActiveRun))
+                    .help("Save exact Float32 EXR training inputs/targets once per epoch in presentation order.")
+                if let auditDir = model.lastDatasetAuditDirectory {
+                    Button("Show Audit Folder", systemImage: "folder") { model.reveal(auditDir) }
+                        .font(.caption)
+                        .accessibilityIdentifier("training.revealDatasetAudit")
+                }
+            }
+            if let auditStatus = model.datasetAuditStatus {
+                Text(auditStatus)
+                    .font(.caption)
+                    .foregroundStyle(model.datasetAuditActive ? .green : .secondary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("training.datasetAuditStatus")
+            }
             if let status = model.checkpointStatus {
                 Text(status).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
@@ -894,37 +933,89 @@ struct RunPanel: View {
             }
             let metrics = TrainingRunMetrics(events: model.measurementEvents + model.events)
             if let progress = model.trainingProgress {
-                TrainingProgressView(progress: progress, isRunning: model.primaryBusy)
+                TrainingProgressView(progress: progress, isRunning: model.primaryBusy, metrics: metrics, showStaticSections: false)
+            } else if metrics.hasLiveMetrics {
+                VStack(alignment: .leading, spacing: 5) {
+                    if let epoch = metrics.epoch {
+                        metric("Epoch", epoch.formatted(), identifier: "epoch")
+                    }
+                    if let loss = metrics.trainingLoss {
+                        metric("Training loss", loss.formatted(.number.precision(.significantDigits(5))), identifier: "trainingLoss")
+                    }
+                    if let stepLoss = metrics.stepLoss {
+                        metric("Step loss", stepLoss.formatted(.number.precision(.significantDigits(5))), identifier: "stepLoss")
+                    }
+                    if let rolling = metrics.rollingLoss {
+                        metric("Rolling loss", rolling.formatted(.number.precision(.significantDigits(5))), identifier: "rollingLoss")
+                    }
+                    if let valLoss = metrics.validationLoss {
+                        metric("Validation loss", valLoss.formatted(.number.precision(.significantDigits(5))), identifier: "validationLoss")
+                    }
+                    if let rate = metrics.learningRate {
+                        metric("Learning rate", rate.formatted(.number.precision(.significantDigits(1...4))), identifier: "learningRate")
+                    }
+                    if let update = metrics.update {
+                        metric("Cycle count", "\(update.formatted())\(metrics.totalUpdates.map { " / " + $0.formatted() } ?? "")", identifier: "cycleCount")
+                    }
+                    if let norm = metrics.gradientNorm {
+                        metric("Global gradient norm", ModelVersionPresentation.number(norm), identifier: "gradientNorm")
+                    }
+                    if let threshold = metrics.gradientClipThreshold {
+                        metric("Current clipping cap", ModelVersionPresentation.number(threshold), identifier: "gradientClipThreshold")
+                    }
+                }
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("training.progress.liveMetrics")
             }
             if classifier, let epoch = model.events.last(where: { $0.type == "classifier_epoch" }) {
                 Text(epoch.message).font(.callout.weight(.medium)).monospacedDigit()
             }
-            DisclosureGroup("Training measurements", isExpanded: $showMeasurements) {
-              VStack(alignment: .leading, spacing: 7) {
-                if let epoch = metrics.epoch { metric("Epoch", epoch.formatted()) }
-                if let loss = metrics.trainingLoss { metric("Training loss", loss.formatted(.number.precision(.significantDigits(5)))) }
-                if let rolling = metrics.rollingLoss { metric("Rolling loss", rolling.formatted(.number.precision(.significantDigits(5)))) }
-                if !classifier, model.workspaceSection != .diffuseGenerator, model.workspaceSection != .missingMaps,
-                   model.effectiveTrainingSettings.scalarLoss == .logitCrossEntropyV2 && model.selectedMap != .normal {
-                    Text("This cross-entropy objective includes target entropy: its minimum is usually above zero for grayscale maps. Compare checkpoints on the same image to judge detail.")
-                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if hasStaticDetails(metrics: metrics) {
+                DisclosureGroup("Run info & static details", isExpanded: $showStaticDetails) {
+                    VStack(alignment: .leading, spacing: 7) {
+                        if let batch = metrics.effectiveBatchSize {
+                            metric("Images per update", "Up to \(batch.formatted())", identifier: "effectiveBatchSize")
+                        }
+                        if let count = metrics.parameterCount {
+                            metric("Parameters", count.formatted(), identifier: "parameterCount")
+                        }
+                        if let progress = model.trainingProgress, let priorSteps = progress.priorSteps, priorSteps > 0 {
+                            Divider()
+                            Text("Previous training included").font(.caption.weight(.semibold))
+                            metric("Completed epochs", (progress.priorEpochs ?? 0).formatted(), identifier: "priorEpochs")
+                            metric("Optimizer updates", priorSteps.formatted(), identifier: "priorSteps")
+                            if let duration = progress.priorElapsedSeconds {
+                                metric("Training elapsed", TrainingProgressPresentation.duration(duration), identifier: "priorElapsed")
+                            }
+                        }
+                        if let timing = model.latestTrainingMeasurements?.cycleTiming ?? model.events.last(where: { $0.cycleTiming != nil })?.cycleTiming {
+                            Divider()
+                            metric("Image preparation", timing.preparationSeconds.formatted(.number.precision(.fractionLength(2))) + " s", identifier: "prepTime")
+                            metric("Wait for images", timing.preparationWaitSeconds.formatted(.number.precision(.fractionLength(2))) + " s", identifier: "prepWaitTime")
+                            metric("Training", timing.trainingSeconds.formatted(.number.precision(.fractionLength(2))) + " s", identifier: "trainTime")
+                            metric("Model update", timing.optimizerSeconds.formatted(.number.precision(.fractionLength(2))) + " s", identifier: "optTime")
+                        }
+                        if !classifier, model.workspaceSection != .diffuseGenerator, model.workspaceSection != .missingMaps,
+                           model.workspaceSection != .photoTraining,
+                           model.effectiveTrainingSettings.scalarLoss == .logitCrossEntropyV2 && model.selectedMap != .normal {
+                            Text("This cross-entropy objective includes target entropy: its minimum is usually above zero for grayscale maps. Compare checkpoints on the same image to judge detail.")
+                                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
+                        if let progress = model.trainingProgress {
+                            let presentation = TrainingProgressPresentation(progress: progress, isRunning: model.primaryBusy, now: progress.recordedAt)
+                            if let note = presentation.estimateScopeNote, model.primaryBusy {
+                                Text(note)
+                                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            }
+                            if model.primaryBusy, progress.totalRemainingSeconds != nil {
+                                Text("Time left is estimated; final export is measured separately.")
+                                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                    .padding(.top, 6)
                 }
-                if let loss = metrics.validationLoss { metric("Validation loss", loss.formatted(.number.precision(.significantDigits(5)))) }
-                if let update = metrics.update {
-                    metric("Optimizer update", "\(update.formatted())\(metrics.totalUpdates.map { " / " + $0.formatted() } ?? "")")
-                }
-                if let rate = metrics.learningRate { metric("Learning rate", rate.formatted(.number.precision(.significantDigits(1...4)))) }
-                if let norm = metrics.gradientNorm { metric("Global gradient norm", ModelVersionPresentation.number(norm)) }
-                if let threshold = metrics.gradientClipThreshold { metric("Current clipping cap", ModelVersionPresentation.number(threshold)) }
-                if let batch = metrics.effectiveBatchSize { metric("Images per update", "Up to \(batch.formatted())") }
-                if let count = metrics.parameterCount { metric("Parameters", count.formatted()) }
-                if let timing = model.latestTrainingMeasurements?.cycleTiming ?? model.events.last(where: { $0.cycleTiming != nil })?.cycleTiming {
-                    metric("Image preparation", timing.preparationSeconds.formatted(.number.precision(.fractionLength(2))) + " s")
-                    metric("Wait for images", timing.preparationWaitSeconds.formatted(.number.precision(.fractionLength(2))) + " s")
-                    metric("Training", timing.trainingSeconds.formatted(.number.precision(.fractionLength(2))) + " s")
-                    metric("Model update", timing.optimizerSeconds.formatted(.number.precision(.fractionLength(2))) + " s")
-                }
-              }
+                .accessibilityIdentifier("training.staticDetails")
             }
             if !model.events.isEmpty {
                 DisclosureGroup("Run details", isExpanded: $showLog) {
@@ -941,20 +1032,42 @@ struct RunPanel: View {
         }
     }
 
-    private func metric(_ title: String, _ value: String) -> some View {
-        HStack {
+    private func hasStaticDetails(metrics: TrainingRunMetrics) -> Bool {
+        if metrics.effectiveBatchSize != nil || metrics.parameterCount != nil { return true }
+        if let progress = model.trainingProgress, let priorSteps = progress.priorSteps, priorSteps > 0 { return true }
+        if model.latestTrainingMeasurements?.cycleTiming != nil || model.events.contains(where: { $0.cycleTiming != nil }) { return true }
+        if !classifier, model.workspaceSection != .diffuseGenerator, model.workspaceSection != .missingMaps,
+           model.workspaceSection != .photoTraining,
+           model.effectiveTrainingSettings.scalarLoss == .logitCrossEntropyV2 && model.selectedMap != .normal { return true }
+        if let progress = model.trainingProgress, model.primaryBusy {
+            let presentation = TrainingProgressPresentation(progress: progress, isRunning: true, now: progress.recordedAt)
+            if presentation.estimateScopeNote != nil || progress.totalRemainingSeconds != nil { return true }
+        }
+        return false
+    }
+
+    private func metric(_ title: String, _ value: String, identifier: String? = nil) -> some View {
+        let row = HStack {
             Text(title)
             Spacer(minLength: 8)
             Text(value).monospacedDigit()
         }.font(.caption).foregroundStyle(.secondary)
+        return Group {
+            if let identifier {
+                row.accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("training.progress.\(identifier)")
+            } else {
+                row
+            }
+        }
     }
-
 }
 
 /// Status and checkpoint events keep the last reported measurements visible.
 struct TrainingRunMetrics {
     let epoch: Int?
     let trainingLoss: Double?
+    let stepLoss: Double?
     let rollingLoss: Double?
     let validationLoss: Double?
     let learningRate: Double?
@@ -965,9 +1078,16 @@ struct TrainingRunMetrics {
     let gradientNorm: Double?
     let gradientClipThreshold: Double?
 
+    var hasLiveMetrics: Bool {
+        epoch != nil || trainingLoss != nil || stepLoss != nil || rollingLoss != nil
+            || validationLoss != nil || learningRate != nil || update != nil
+            || gradientNorm != nil || gradientClipThreshold != nil
+    }
+
     init(events: [TrainingEvent]) {
         epoch = events.last { $0.epoch != nil }?.epoch
         trainingLoss = events.last { $0.loss != nil }?.loss
+        stepLoss = events.last { $0.stepLoss != nil }?.stepLoss
         rollingLoss = events.last { $0.rollingLoss != nil }?.rollingLoss
         validationLoss = events.last { $0.validationLoss != nil }?.validationLoss
         learningRate = events.last { $0.learningRate != nil }?.learningRate

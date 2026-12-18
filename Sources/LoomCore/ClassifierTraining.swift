@@ -4,6 +4,7 @@ import LoomNative
 
 extension LoomProject {
     public func trainClassifier(settings requested: ClassifierSettings,
+                                auditOnStart: Bool = false,
                                 progress: @escaping @Sendable (TrainingEvent) -> Void) async throws -> ModelArtifact {
         guard !operationActive else { throw LoomError("Finish or stop the current operation before training a classifier.") }
         let settings = requested.resolvedForRun()
@@ -11,24 +12,37 @@ extension LoomProject {
         let lease = try TrainingQueueLease.requireAvailable(projectFolder: projectFolder)
         defer { withExtendedLifetime(lease) {} }
         let cancellation = NativeCancellation()
-        activeTraining = cancellation
-        operationActive = true
-        defer { activeTraining = nil; operationActive = false }
-
-        let source = ClassifierSources(images: try scanImages(), minimumSize: settings.imageSize)
         let runID = UUID().uuidString.lowercased()
         let stage = projectFolder.appendingPathComponent(".classifier-" + runID, isDirectory: true)
         let checkpoints = projectFolder.appendingPathComponent("classifier-checkpoints/" + runID, isDirectory: true)
+        let control = TrainingRunControl(runID: runID, lease: lease, supportsCheckpointing: false,
+            auditRoot: checkpoints.appendingPathComponent("dataset-audits", isDirectory: true),
+            auditOnStart: auditOnStart)
+        activeTraining = cancellation
+        activeTrainingControl = control
+        operationActive = true
+        defer {
+            control.finish()
+            activeTrainingControl = nil
+            activeTraining = nil
+            operationActive = false
+        }
+
+        let source = ClassifierSources(images: try scanImages(), minimumSize: settings.imageSize)
         let runs = projectFolder.appendingPathComponent("runs", isDirectory: true)
         let projectID = document.id
         try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: stage) }
+        if auditOnStart {
+            let auditDir = try control.startDatasetAudit()
+            progress(.init(type: "dataset_audit", message: "Dataset audit recording EXRs to \(auditDir.lastPathComponent)"))
+        }
         let result = try await withTaskCancellationHandler {
             try Task.checkCancellation()
             return try await Task.detached(priority: .userInitiated) {
                 let trainer = try ClassifierTraining(source: source, settings: settings, requestedSeed: requested.seed,
                     projectID: projectID, runID: runID, stage: stage, checkpoints: checkpoints, runs: runs,
-                    cancellation: cancellation, progress: progress)
+                    cancellation: cancellation, control: control, progress: progress)
                 let artifacts = try trainer.run()
                 return (artifacts, trainer.stamps)
             }.value
@@ -75,6 +89,7 @@ private struct ClassifierTraining {
     let checkpoints: URL
     let runs: URL
     let cancellation: NativeCancellation
+    let control: TrainingRunControl?
     let progress: @Sendable (TrainingEvent) -> Void
     let stamps: [URL: FileStamp]
     let plan: ClassifierDataPlan
@@ -82,6 +97,7 @@ private struct ClassifierTraining {
 
     init(source: ClassifierSources, settings: ClassifierSettings, requestedSeed: Int, projectID: String,
          runID: String, stage: URL, checkpoints: URL, runs: URL, cancellation: NativeCancellation,
+         control: TrainingRunControl? = nil,
          progress: @escaping @Sendable (TrainingEvent) -> Void) throws {
         self.settings = settings
         self.requestedSeed = requestedSeed
@@ -91,6 +107,7 @@ private struct ClassifierTraining {
         self.checkpoints = checkpoints
         self.runs = runs
         self.cancellation = cancellation
+        self.control = control
         self.progress = progress
         var stamps = [URL: FileStamp]()
         for sample in source.samples {
@@ -175,6 +192,13 @@ private struct ClassifierTraining {
                                    cancellation: cancellation) { index, example, image in
                     let remaining = examples.count - index - 1
                     let count = min(batchSize, examples.count - (index / batchSize) * batchSize)
+                    if let auditSession = control?.activeDatasetAuditDirectory() {
+                        try DatasetAuditWriter.recordClassifierSample(
+                            sessionDir: auditSession, epoch: epoch, order: index + 1,
+                            sample: example.sample, view: example.view, orientation: image.orientation,
+                            rgb: image.rgb, width: image.width, height: image.height, cancellation: cancellation
+                        )
+                    }
                     let result = try session.run(rgb: image.rgb, width: image.width, height: image.height,
                         label: example.label, batchCount: count, cancellation: cancellation)
                     loss += result.loss!

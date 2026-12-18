@@ -15,7 +15,7 @@ struct ClassifierWorkspace: View {
                     if model.primaryBusy { RunPanel(model: model, classifier: true) }
                     ClassifierModelPanel(model: model)
                     ClassifierDatasetPanel(model: model)
-                    if !model.primaryBusy && !model.events.isEmpty { RunPanel(model: model, classifier: true) }
+                    if !model.primaryBusy { RunPanel(model: model, classifier: true) }
                 }
             }.frame(width: 416)
         }

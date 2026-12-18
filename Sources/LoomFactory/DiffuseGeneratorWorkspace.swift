@@ -350,6 +350,9 @@ struct DiffuseGeneratorWorkspace: View {
                     TrainingFormSection(title: "Crops and image order", symbol: "crop.rotate", disabled: model.busy) {
                         CropsAndOrderControls(
                             cropsPerHighResImage: $model.generatorSettings.cropsPerHighResImage,
+                            visitsPerResolution: $model.generatorSettings.visitsPerResolution,
+                            resolutions: plan?.resolutions ?? [],
+                            imageSize: configured.imageSize,
                             shuffleEachEpoch: $model.generatorSettings.shuffleEachEpoch,
                             flipCrops: $model.generatorSettings.flipCrops,
                             augmentationRefresh: $model.generatorSettings.augmentationRefresh,
@@ -446,10 +449,7 @@ struct DiffuseGeneratorWorkspace: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: FactoryStyle.spacing) {
-                    if model.primaryBusy || model.trainingProgress != nil || !model.events.isEmpty
-                        || model.checkpointStatus != nil || model.lastCheckpointDirectory != nil {
-                        RunPanel(model: model)
-                    }
+                    RunPanel(model: model)
 
                     FactoryPanel(
                         current?.settings.targetMode == .jointPBR ? "Generate PBR material" : "Generate a diffuse map",

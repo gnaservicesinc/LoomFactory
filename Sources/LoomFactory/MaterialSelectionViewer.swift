@@ -27,6 +27,7 @@ struct MaterialSelectionViewer: View {
             }
             .padding(.horizontal, 16)
             .frame(minWidth: 300, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .accessibilityElement(children: .contain)
             .accessibilityIdentifier("materials.selectionPreview")
         } else {
             ContentUnavailableView("Choose a material", systemImage: "photo.stack",
@@ -62,6 +63,30 @@ struct MaterialSelectionViewer: View {
                     .font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 if let folder { Button("Show Folder") { model.reveal(folder.url) }.font(.caption) }
+            }
+            HStack(spacing: 12) {
+                Text("Withhold from training:")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                ForEach(TrainingModelType.allCases) { modelType in
+                    let excluded = !reviewedImages.isEmpty && reviewedImages.allSatisfy { $0.excludedTrainers.contains(modelType) }
+                    Toggle(modelType.displayName, isOn: Binding(
+                        get: { excluded },
+                        set: { newValue in
+                            model.setMaterialExcludedTrainers(
+                                imageIDs: reviewedImages.map(\.id),
+                                modelType: modelType,
+                                excluded: newValue
+                            )
+                        }
+                    ))
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+                    .disabled(model.busy || reviewedImages.isEmpty)
+                    .help("Withhold all images and resolutions in this material from \(modelType.displayName) training.")
+                    .accessibilityIdentifier("materials.exclude.\(modelType.rawValue)")
+                }
+                Spacer(minLength: 0)
             }
         }
     }

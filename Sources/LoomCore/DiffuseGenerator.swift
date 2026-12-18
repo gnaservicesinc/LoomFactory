@@ -62,6 +62,7 @@ public struct DiffuseGeneratorSettings: Codable, Equatable, Sendable {
     /// allow grids up to 2x, 4x, 8x and 16x that size. Zero keeps all local grids.
     public var sourceResolutionLevels = 0
     public var cropsPerHighResImage = 1
+    public var visitsPerResolution: [String: Int] = [:]
     public var epochs = 10
     public var refinerEpochs = 50
     public var batchSize = 1
@@ -184,6 +185,7 @@ public struct DiffuseGeneratorSettings: Codable, Equatable, Sendable {
         result.imageSize = [1024, 2048, 4096].contains(training.imageSize) ? training.imageSize : 1024
         result.sourceResolutionLevels = training.sourceResolutionLevels == 5 ? 5 : 0
         result.cropsPerHighResImage = training.cropsPerHighResImage
+        result.visitsPerResolution = training.visitsPerResolution
         result.epochs = training.epochs
         result.shuffleEachEpoch = training.shuffleEachEpoch
         result.flipCrops = training.flipCrops
@@ -242,7 +244,7 @@ public struct DiffuseGeneratorSettings: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case architectureMode, targetMode
-        case imageSize, sourceResolutionLevels, cropsPerHighResImage, epochs, refinerEpochs
+        case imageSize, sourceResolutionLevels, cropsPerHighResImage, visitsPerResolution, epochs, refinerEpochs
         case batchSize, gradientAccumulationSteps
         case width, refinerWidth, blocks
         case optimizer, learningRate, weightDecay, excludeNormAndBiasFromWeightDecay
@@ -279,6 +281,7 @@ public struct DiffuseGeneratorSettings: Codable, Equatable, Sendable {
         } else {
             cropsPerHighResImage = d.cropsPerHighResImage
         }
+        visitsPerResolution = try c.decodeIfPresent([String: Int].self, forKey: .visitsPerResolution) ?? [:]
         epochs = try c.decodeIfPresent(Int.self, forKey: .epochs) ?? d.epochs
         refinerEpochs = try c.decodeIfPresent(Int.self, forKey: .refinerEpochs) ?? d.refinerEpochs
         batchSize = try c.decodeIfPresent(Int.self, forKey: .batchSize) ?? d.batchSize
@@ -325,6 +328,7 @@ public struct DiffuseGeneratorSettings: Codable, Equatable, Sendable {
         try c.encode(imageSize, forKey: .imageSize)
         try c.encode(sourceResolutionLevels, forKey: .sourceResolutionLevels)
         try c.encode(cropsPerHighResImage, forKey: .cropsPerHighResImage)
+        try c.encode(visitsPerResolution, forKey: .visitsPerResolution)
         try c.encode(epochs, forKey: .epochs)
         try c.encode(refinerEpochs, forKey: .refinerEpochs)
         try c.encode(batchSize, forKey: .batchSize)
@@ -400,6 +404,9 @@ public struct DiffuseGeneratorSettings: Codable, Equatable, Sendable {
         }
         if !(1...16).contains(cropsPerHighResImage) {
             return "Crops per larger image must be between 1 and 16."
+        }
+        if visitsPerResolution.values.contains(where: { !(0...64).contains($0) }) {
+            return "Visits per epoch for each resolution must be between 0 and 64."
         }
         if !(1...100_000).contains(epochs) {
             return "Epochs must be between 1 and 100,000."
@@ -629,9 +636,11 @@ public struct DiffuseGeneratorPlan: Sendable, Equatable {
     public let training: [DiffuseGeneratorSample]
     public var samples: [DiffuseGeneratorSample] { training }
 
-    static func visitsPerEpoch(for sample: DiffuseGeneratorSample, imageSize: Int, highResMultiplier: Int) -> Int {
+    static func visitsPerEpoch(for sample: DiffuseGeneratorSample, imageSize: Int, highResMultiplier: Int,
+                               visitsPerResolution: [String: Int] = [:]) -> Int {
         TrainingSelectionMath.visitsPerEpoch(width: sample.width, height: sample.height,
-                                             imageSize: imageSize, highResMultiplier: highResMultiplier)
+                                             imageSize: imageSize, highResMultiplier: highResMultiplier,
+                                             visitsPerResolution: visitsPerResolution)
     }
 
     public static func plan(images: [SourceImage], datasetID: String, settings: DiffuseGeneratorSettings) -> Self {
@@ -643,7 +652,8 @@ public struct DiffuseGeneratorPlan: Sendable, Equatable {
                 resolutions: [], training: [])
         }
         let categoryImages = images.filter {
-            guard let cat = $0.category?.trimmingCharacters(in: .whitespacesAndNewlines), !cat.isEmpty else { return false }
+            guard !$0.excludedTrainers.contains(.diffuseGenerator),
+                  let cat = $0.category?.trimmingCharacters(in: .whitespacesAndNewlines), !cat.isEmpty else { return false }
             return ImageMetadataStore.categoryID(cat) == datasetID
         }
         let uniqueSources = Dictionary(grouping: categoryImages) { $0.url.standardizedFileURL }.values.compactMap(\.first)
@@ -676,13 +686,16 @@ public struct DiffuseGeneratorPlan: Sendable, Equatable {
             levels: settings.sourceResolutionLevels, folder: \.folder, dimensions: { ($0.width, $0.height) })
         let selectedMaterials = Set(selected.map(\.folder)).count
         let trainVisits = selected.reduce(0) {
-            $0 + visitsPerEpoch(for: $1, imageSize: settings.imageSize, highResMultiplier: settings.cropsPerHighResImage)
+            $0 + visitsPerEpoch(for: $1, imageSize: settings.imageSize, highResMultiplier: settings.cropsPerHighResImage,
+                                visitsPerResolution: settings.visitsPerResolution)
         }
         let batches = settings.batchesPerEpoch(pairCount: trainVisits)
         let steps = settings.optimizerStepsPerEpoch(pairCount: trainVisits)
         let totalEpochs = settings.totalPlannedEpochs
         let resolutionRows = TrainingSelectionMath.resolutionBreakdown(sourceImages: uniqueSources,
             eligible: eligible, training: selected, validation: [],
+            imageSize: settings.imageSize, highResMultiplier: settings.cropsPerHighResImage,
+            visitsPerResolution: settings.visitsPerResolution,
             dimensions: { ($0.width, $0.height) })
         return DiffuseGeneratorPlan(categoryImageCount: sourceImageTotal, sourceMaterialCount: sourceMaterials,
             ignoredSourceImageCount: ignoredCount, eligibleCount: eligible.count, eligibleMaterialCount: eligibleMaterials,
@@ -1602,9 +1615,11 @@ private struct DiffusePreparedBatch: Sendable {
     let count: Int
     let names: String
     let sampleIndices: [Int]
+    let items: [DiffusePreparedBatchItem]
+    let offset: Int
     let preparationSeconds: Double
 
-    static func prepareLegacy(items: [DiffusePreparedBatchItem], sampleIndices: [Int], imageSize: Int,
+    static func prepareLegacy(items: [DiffusePreparedBatchItem], sampleIndices: [Int], offset: Int, imageSize: Int,
                               cache: NativeImageCache, cancellation: NativeCancellation) throws -> Self {
         let start = ProcessInfo.processInfo.systemUptime
         let area = imageSize * imageSize
@@ -1622,11 +1637,11 @@ private struct DiffusePreparedBatch: Sendable {
         let names = items.map { $0.sample.folder.lastPathComponent + " / " + $0.sample.file.lastPathComponent }
             .joined(separator: ", ")
         return DiffusePreparedBatch(input: input, target: target, count: items.count,
-            names: names, sampleIndices: sampleIndices,
+            names: names, sampleIndices: sampleIndices, items: items, offset: offset,
             preparationSeconds: ProcessInfo.processInfo.systemUptime - start)
     }
 
-    static func prepareFlowV2(items: [DiffusePreparedBatchItem], sampleIndices: [Int],
+    static func prepareFlowV2(items: [DiffusePreparedBatchItem], sampleIndices: [Int], offset: Int,
                               targetMode: DiffuseGeneratorTargetMode, isCascadeBase: Bool, isRefiner: Bool,
                               circularRoll: Bool, blurConditioning: Bool = false, targetSize: Int,
                               inputChannels: Int, outputChannels: Int,
@@ -1650,7 +1665,7 @@ private struct DiffusePreparedBatch: Sendable {
         let names = items.map { $0.sample.folder.lastPathComponent + " / " + $0.sample.file.lastPathComponent }
             .joined(separator: ", ")
         return DiffusePreparedBatch(input: input, target: target, count: items.count,
-            names: names, sampleIndices: sampleIndices,
+            names: names, sampleIndices: sampleIndices, items: items, offset: offset,
             preparationSeconds: ProcessInfo.processInfo.systemUptime - start)
     }
 }
@@ -1904,14 +1919,18 @@ extension LoomProject {
 
     public func trainDiffuseGenerator(datasetID: String, settings requested: DiffuseGeneratorSettings,
                                       start: TrainingStart = .fresh, runLabel: String = "",
+                                      auditOnStart: Bool = false,
                                       progress: @escaping @Sendable (TrainingEvent) -> Void) async throws -> DiffuseGeneratorRun {
         guard !operationActive else { throw LoomError("Finish the current operation before training a diffuse generator.") }
         let lease = try TrainingQueueLease.requireAvailable(projectFolder: projectFolder)
         defer { withExtendedLifetime(lease) {} }
 
         let runID = UUID().uuidString.lowercased()
+        let folder = projectFolder.appendingPathComponent("diffuse-generators/" + runID, isDirectory: true)
         let token = NativeCancellation()
-        let control = TrainingRunControl(runID: runID, lease: lease)
+        let control = TrainingRunControl(runID: runID, lease: lease,
+            auditRoot: folder.appendingPathComponent("dataset-audits", isDirectory: true),
+            auditOnStart: auditOnStart)
         activeTraining = token
         activeTrainingControl = control
         operationActive = true
@@ -2136,8 +2155,12 @@ extension LoomProject {
         let stamps = initialStamps
         let epochTemplate: [DiffuseVisit] = trainingSamples.indices.flatMap { sampleIndex in
             let repeats = DiffuseGeneratorPlan.visitsPerEpoch(for: trainingSamples[sampleIndex], imageSize: settings.imageSize,
-                                                              highResMultiplier: settings.cropsPerHighResImage)
+                                                              highResMultiplier: settings.cropsPerHighResImage,
+                                                              visitsPerResolution: settings.visitsPerResolution)
             return (0..<repeats).map { DiffuseVisit(sampleIndex: sampleIndex, repeatIndex: $0, repeatsPerEpoch: repeats) }
+        }
+        guard !epochTemplate.isEmpty else {
+            throw LoomError("At least one training resolution must have 1 or more visits per epoch.")
         }
         let proofEntries: [(label: String, urls: [URL])] = trainingSamples.map { sample in
             (label: "\(sample.imageID)|\(sample.width)x\(sample.height)", urls: sample.allFiles)
@@ -2192,8 +2215,11 @@ extension LoomProject {
         }
 
         let cleanLabel = runLabel.trimmingCharacters(in: .whitespacesAndNewlines)
-        let folder = projectFolder.appendingPathComponent("diffuse-generators/" + runID, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        if auditOnStart {
+            let auditDir = try control.startDatasetAudit()
+            progress(.init(type: "dataset_audit", message: "Dataset audit recording EXRs to \(auditDir.lastPathComponent)"))
+        }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(settings).write(to: folder.appendingPathComponent("settings.json"), options: .atomic)
@@ -2415,7 +2441,8 @@ extension LoomProject {
                                   let current = FileStamp.stat(file.path), current.sameContent(as: expected),
                                   let tag = try ImageMetadataStore.read(file),
                                   tag.category.map(ImageMetadataStore.categoryID) == datasetID,
-                                  tag.ignored != true else {
+                                  tag.ignored != true,
+                                  !(tag.excludedTrainers ?? []).contains(.diffuseGenerator) else {
                                 throw LoomError("A training source or tag changed. Refresh and train again.")
                             }
                             try immutableProofs.check(file)
@@ -2745,7 +2772,7 @@ extension LoomProject {
                                     guard nextPrepIndex < pendingBatches.count else { return }
                                     let entry = pendingBatches[nextPrepIndex]
                                     nextPrepIndex += 1
-                                    let items = entry.0, indices = entry.1
+                                    let items = entry.0, indices = entry.1, offset = entry.2
                                     let cropSize = settings.imageSize
                                     let targetMode = settings.targetMode
                                     let circularRoll = settings.circularRoll
@@ -2759,12 +2786,12 @@ extension LoomProject {
                                         }
                                         if isLegacy {
                                             return try DiffusePreparedBatch.prepareLegacy(
-                                                items: items, sampleIndices: indices,
+                                                items: items, sampleIndices: indices, offset: offset,
                                                 imageSize: cropSize, cache: cache, cancellation: workerCancel
                                             )
                                         }
                                         return try DiffusePreparedBatch.prepareFlowV2(
-                                            items: items, sampleIndices: indices,
+                                            items: items, sampleIndices: indices, offset: offset,
                                             targetMode: targetMode, isCascadeBase: isCascadeBase, isRefiner: isRefiner,
                                             circularRoll: circularRoll, blurConditioning: blurConditioning,
                                             targetSize: targetOutputSize,
@@ -2800,6 +2827,25 @@ extension LoomProject {
                                         for idx in prepared.sampleIndices { try verifySample(trainingSamples[idx]) }
                                         tracker.begin(stage: .training, image: prepared.names,
                                             index: min(window + prepared.count, order.count), now: clock())
+                                        if let auditSession = control.activeDatasetAuditDirectory() {
+                                            try DatasetAuditWriter.recordDiffuseBatch(
+                                                sessionDir: auditSession,
+                                                epoch: immutableInherited.epochs + displayEpoch,
+                                                stage: stageName,
+                                                startOrder: prepared.offset + 1,
+                                                samples: prepared.items.map(\.sample),
+                                                crops: prepared.items.map(\.crop),
+                                                times: prepared.items.map(\.stratifiedTime),
+                                                targetMode: settings.targetMode,
+                                                isRefiner: isRefiner,
+                                                size: targetOutputSize,
+                                                inputChannels: architecture.product.inputChannels,
+                                                outputChannels: architecture.outputChannels,
+                                                input: prepared.input,
+                                                target: prepared.target,
+                                                cancellation: token
+                                            )
+                                        }
                                         let tStart = clock()
                                         let stepResult = try session.trainStep(input: prepared.input, target: prepared.target,
                                             batchSize: prepared.count, height: targetOutputSize, width: targetOutputSize,
@@ -2830,6 +2876,25 @@ extension LoomProject {
                                             windowNames.append(prepared.names)
                                             tracker.begin(stage: .training, image: prepared.names,
                                                 index: min(offset + prepared.count, order.count), now: clock())
+                                            if let auditSession = control.activeDatasetAuditDirectory() {
+                                                try DatasetAuditWriter.recordDiffuseBatch(
+                                                    sessionDir: auditSession,
+                                                    epoch: immutableInherited.epochs + displayEpoch,
+                                                    stage: stageName,
+                                                    startOrder: prepared.offset + 1,
+                                                    samples: prepared.items.map(\.sample),
+                                                    crops: prepared.items.map(\.crop),
+                                                    times: prepared.items.map(\.stratifiedTime),
+                                                    targetMode: settings.targetMode,
+                                                    isRefiner: isRefiner,
+                                                    size: targetOutputSize,
+                                                    inputChannels: architecture.product.inputChannels,
+                                                    outputChannels: architecture.outputChannels,
+                                                    input: prepared.input,
+                                                    target: prepared.target,
+                                                    cancellation: token
+                                                )
+                                            }
                                             let tStart = clock()
                                             let loss = try session.train(input: prepared.input, target: prepared.target,
                                                 batchSize: prepared.count, height: targetOutputSize, width: targetOutputSize,

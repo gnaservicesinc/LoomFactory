@@ -20,7 +20,7 @@ enum TrainingPairSelector {
     }
 
     static func select(images: [SourceImage], dataset: String, map: MapRole, size: Int) throws -> [TrainingPair] {
-        let members = images.filter { $0.category == dataset && !$0.ignored }
+        let members = images.filter { $0.category == dataset && !$0.ignored && !$0.excludedTrainers.contains(.pbr) }
         let families = Dictionary(grouping: members, by: \.pairingKey)
         var pairs: [TrainingPair] = []
         for key in families.keys.sorted() {

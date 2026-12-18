@@ -21,8 +21,12 @@ enum NativeFactoryTraining {
         let all = plan.training + plan.validation
         let validationIDs = Set(plan.validation.map(\.id))
         let epochTemplate: [FactoryEpochVisit] = plan.training.flatMap { pair in
-            let repeats = TrainingDataPlan.visitsPerEpoch(for: pair, imageSize: settings.imageSize, highResMultiplier: settings.cropsPerHighResImage)
+            let repeats = TrainingDataPlan.visitsPerEpoch(for: pair, imageSize: settings.imageSize,
+                highResMultiplier: settings.cropsPerHighResImage, visitsPerResolution: settings.visitsPerResolution)
             return (0..<repeats).map { FactoryEpochVisit(pair: pair, repeatIndex: $0, repeatsPerEpoch: repeats) }
+        }
+        guard !epochTemplate.isEmpty else {
+            throw LoomError("At least one training resolution must have 1 or more visits per epoch.")
         }
         let validationVisits: [FactoryValidationVisit] = plan.validation.flatMap { pair in
             factoryValidationCrops(width: pair.input.width, height: pair.input.height,
@@ -473,6 +477,12 @@ enum NativeFactoryTraining {
                                       index: min(window + batch.pairs.count, order.count), now: clock())
                         emit(.init(type: "image_training", message: "Training image \(window + 1) of \(order.count): \(batch.imageNames)",
                                    epoch: epoch + 1, update: update, totalUpdates: totalUpdates))
+                        if let auditSession = control?.activeDatasetAuditDirectory() {
+                            try DatasetAuditWriter.recordPBRBatch(sessionDir: auditSession,
+                                epoch: inherited.epochs + epoch + 1, startOrder: batch.offset + 1,
+                                pairs: batch.pairs, crops: batch.crops, map: map, size: settings.imageSize,
+                                input: prepared.input, target: prepared.target, cancellation: cancellation)
+                        }
                         let trainingStart = clock()
                         let stepResult = try session.trainStep(input: prepared.input, target: prepared.target,
                             batchSize: batch.pairs.count, height: settings.imageSize, width: settings.imageSize,
@@ -508,6 +518,12 @@ enum NativeFactoryTraining {
                                           index: min(offset + batch.pairs.count, order.count), now: clock())
                             emit(.init(type: "image_training", message: "Training image \(offset + 1) of \(order.count): \(batch.imageNames)",
                                        epoch: epoch + 1, update: update, totalUpdates: totalUpdates))
+                            if let auditSession = control?.activeDatasetAuditDirectory() {
+                                try DatasetAuditWriter.recordPBRBatch(sessionDir: auditSession,
+                                    epoch: inherited.epochs + epoch + 1, startOrder: batch.offset + 1,
+                                    pairs: batch.pairs, crops: batch.crops, map: map, size: settings.imageSize,
+                                    input: prepared.input, target: prepared.target, cancellation: cancellation)
+                            }
                             let trainingStart = clock()
                             let loss = try session.train(input: prepared.input, target: prepared.target, batchSize: batch.pairs.count,
                                 height: settings.imageSize, width: settings.imageSize, weight: Float(batch.pairs.count) / Float(end - window))
@@ -726,7 +742,8 @@ enum NativeFactoryTraining {
                   FileManager.default.fileExists(atPath: image.url.path),
                   let metadata = try ImageMetadataStore.read(image.url), metadata.id == image.id,
                   image.pairingKey == pair.input.pairingKey,
-                  metadata.pairingKey == image.pairingKey, metadata.category == dataset, metadata.role == role, metadata.ignored != true else {
+                  metadata.pairingKey == image.pairingKey, metadata.category == dataset, metadata.role == role, metadata.ignored != true,
+                  !(metadata.excludedTrainers ?? []).contains(.pbr) else {
                 throw LoomError("A source pair changed its file, dataset, role, pairing or ignore state: \(image.url.lastPathComponent). Refresh the source folder.")
             }
             if map == .normal && role == .normal && metadata.normalConvention?.lowercased() == "directx" {
@@ -755,6 +772,7 @@ enum NativeFactoryTraining {
          "gradient_accumulation_steps": s.gradientAccumulationSteps, "lr_schedule": s.learningRateSchedule.rawValue,
          "warmup_epochs": s.warmupEpochs, "warmup_updates": s.warmupUpdates, "minimum_lr_ratio": s.minimumLearningRateRatio,
          "crops_per_high_res_image": s.cropsPerHighResImage,
+         "visits_per_resolution": s.visitsPerResolution,
          "validation_crops_per_image": s.validationCropsPerImage,
          "crop_refresh": s.cropRefresh.rawValue, "crop_sampler": "native-origin-permutation-v2", "augmentation_refresh": s.augmentationRefresh.rawValue,
          "validation_fraction": s.validationFraction, "validation_seed": s.validationSeed,

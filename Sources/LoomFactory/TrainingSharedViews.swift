@@ -126,6 +126,7 @@ struct SourceResolutionBreakdownView: View {
                     if showValidation {
                         Text("Validate")
                     }
+                    Text("Visits / epoch")
                 }.font(.caption.weight(.medium)).foregroundStyle(.secondary)
                 ForEach(resolutions) { resolution in
                     GridRow {
@@ -135,6 +136,7 @@ struct SourceResolutionBreakdownView: View {
                         if showValidation {
                             Text(resolution.validationPairCount.formatted())
                         }
+                        Text(resolution.visitsPerEpoch.formatted())
                     }.font(.caption).monospacedDigit()
                         .foregroundStyle(resolution.totalPairCount > 0 ? .primary : .secondary)
                         .accessibilityElement(children: .combine)
@@ -395,8 +397,82 @@ struct RunSettingsControls: View {
     }
 }
 
+struct PerResolutionVisitsControls: View {
+    let resolutions: [TrainingResolutionPlan]
+    let imageSize: Int
+    let defaultHighResVisits: Int
+    @Binding var visitsPerResolution: [String: Int]
+    let identifierPrefix: String
+
+    private var entries: [(id: String, title: String, pairCount: Int, defaultVisits: Int)] {
+        var result = resolutions
+            .filter { $0.trainingPairCount > 0 || visitsPerResolution[$0.id] != nil }
+            .map { res in
+                let isNative = res.width <= imageSize && res.height <= imageSize
+                let suffix = res.width == imageSize && res.height == imageSize ? " (native)" : ""
+                return (
+                    id: res.id,
+                    title: res.displayName + suffix,
+                    pairCount: res.trainingPairCount,
+                    defaultVisits: isNative ? 1 : max(1, defaultHighResVisits)
+                )
+            }
+        let known = Set(result.map(\.id))
+        for key in visitsPerResolution.keys.sorted() where !known.contains(key) {
+            result.append((id: key, title: key, pairCount: 0, defaultVisits: 1))
+        }
+        return result
+    }
+
+    var body: some View {
+        let rows = entries
+        if !rows.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Exposures per epoch by resolution")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if !visitsPerResolution.isEmpty {
+                        Button("Reset to defaults") {
+                            visitsPerResolution = [:]
+                        }
+                        .font(.caption)
+                        .buttonStyle(.link)
+                        .accessibilityIdentifier("\(identifierPrefix).resetResolutionVisits")
+                    }
+                }
+                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 8) {
+                    ForEach(rows, id: \.id) { entry in
+                        let current = visitsPerResolution[entry.id] ?? entry.defaultVisits
+                        let detailText: String = {
+                            if current == 0 { return "Skipped (0 visits per epoch)" }
+                            if entry.pairCount > 0 {
+                                return "\(entry.pairCount.formatted()) × \(current.formatted()) = \((entry.pairCount * current).formatted()) visits/epoch"
+                            }
+                            return "Custom exposure count (0–64)"
+                        }()
+                        TrainingGridRow(title: entry.title, detail: detailText) {
+                            TextField(entry.title, value: Binding(
+                                get: { visitsPerResolution[entry.id] ?? entry.defaultVisits },
+                                set: { visitsPerResolution[entry.id] = $0 }
+                            ), format: .number)
+                            .textFieldStyle(.roundedBorder)
+                            .accessibilityIdentifier("\(identifierPrefix).visits.\(entry.id)")
+                        }
+                    }
+                }
+            }
+            .padding(.top, 2)
+        }
+    }
+}
+
 struct CropsAndOrderControls: View {
     @Binding var cropsPerHighResImage: Int
+    @Binding var visitsPerResolution: [String: Int]
+    let resolutions: [TrainingResolutionPlan]
+    let imageSize: Int
     @Binding var shuffleEachEpoch: Bool
     @Binding var flipCrops: Bool
     @Binding var augmentationRefresh: TrainingRefresh
@@ -413,13 +489,20 @@ struct CropsAndOrderControls: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Each epoch uses new random native crops from larger sources without scaling or rotation. Sources matching Training dimensions use the whole image once per epoch.")
+            Text("Each epoch uses new random native crops from larger sources without scaling or rotation. Set how many times each resolution appears per epoch below (0 skips a resolution).")
                 .font(.caption).foregroundStyle(.secondary)
             Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 11) {
                 TrainingIntRow(title: "Crops per larger image", value: $cropsPerHighResImage,
-                    detail: "Sources matching Training dimensions run once per epoch; larger sources draw this many distinct random crops per epoch.",
+                    detail: "Default exposures per epoch for resolutions larger than Training dimensions when no resolution-specific count is set.",
                     identifier: "\(identifierPrefix).cropsPerHighResImage")
             }
+            PerResolutionVisitsControls(
+                resolutions: resolutions,
+                imageSize: imageSize,
+                defaultHighResVisits: cropsPerHighResImage,
+                visitsPerResolution: $visitsPerResolution,
+                identifierPrefix: identifierPrefix
+            )
             Toggle("Randomize image order each epoch", isOn: $shuffleEachEpoch)
                 .help("Off keeps the image order the same for every epoch.")
                 .accessibilityIdentifier("\(identifierPrefix).shuffle")

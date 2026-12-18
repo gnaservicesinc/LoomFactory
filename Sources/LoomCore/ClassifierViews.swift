@@ -7,6 +7,7 @@ import LoomNative
 struct ClassifierField: Sendable {
     let width: Int
     let height: Int
+    let orientation: Int
     let rgb: [Float]
 
     init(file: URL, minimum: Int, orientation: Int = 0, cancellation: NativeCancellation? = nil) throws {
@@ -15,6 +16,7 @@ struct ClassifierField: Sendable {
             throw LoomError("\(file.lastPathComponent) needs at least \(minimum) native pixels on each side for this classifier and at most 8192.")
         }
         let swap = orientation & 4 != 0
+        self.orientation = orientation
         width = swap ? image.height : image.width
         height = swap ? image.width : image.height
         let dx = (swap ? image.width : 1) * (orientation & 1 == 0 ? 1 : -1)

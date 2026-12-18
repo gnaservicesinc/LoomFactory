@@ -84,13 +84,27 @@ struct PhotoEnhancerSheet: View {
             }
             if model.primaryBusy {
                 HStack { ProgressView().controlSize(.small); Text(model.activityTitle).lineLimit(2); Spacer()
+                    if model.canAuditActiveRun {
+                        Button(model.datasetAuditActive ? "Stop Dataset Audit" : "Record Dataset Audit") {
+                            model.toggleDatasetAudit()
+                        }
+                    }
                     if model.isTraining {
                         Button("Checkpoint") { model.saveCheckpoint() }.disabled(model.checkpointRequestPending)
                         Button("Save & Stop") { model.saveAndStopTraining() }.disabled(model.checkpointRequestPending || !model.hasSaveableTrainingCheckpoint)
                     }
                 }
             }
-            HStack { Button("Close") { dismiss() }.disabled(model.busy && !model.isTraining); Spacer()
+            HStack { Button("Close") { dismiss() }.disabled(model.busy && !model.isTraining)
+                if !model.primaryBusy {
+                    Button(model.datasetAuditArmedForNextRun ? "Cancel Dataset Audit" : "Record Dataset Audit") {
+                        model.toggleDatasetAudit()
+                    }.disabled(model.busy)
+                }
+                if let auditDir = model.lastDatasetAuditDirectory {
+                    Button("Show Audit Folder") { model.reveal(auditDir) }
+                }
+                Spacer()
                 Button("Train Enhancer") {
                     guard let dataset else { return }
                     do { try settings.validate(); issue = nil; model.trainPhotoEnhancer(dataset: dataset, settings: settings, resume: resume) }

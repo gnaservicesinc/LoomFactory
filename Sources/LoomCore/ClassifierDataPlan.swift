@@ -73,7 +73,7 @@ struct ClassifierSources {
     var skipped = [URL]()
 
     init(images: [SourceImage], minimumSize: Int) {
-        let groups = Dictionary(grouping: images.filter { !$0.ignored }) {
+        let groups = Dictionary(grouping: images.filter { !$0.ignored && !$0.excludedTrainers.contains(.classifier) }) {
             $0.url.deletingLastPathComponent().standardizedFileURL
         }
         for folder in groups.keys.sorted(by: { $0.path < $1.path }) {

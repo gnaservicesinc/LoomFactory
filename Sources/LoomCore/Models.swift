@@ -16,6 +16,23 @@ public enum MapRole: String, Codable, CaseIterable, Sendable, Identifiable {
     public static var targets: [MapRole] { [.depth, .roughness, .normal] }
 }
 
+public enum TrainingModelType: String, Codable, CaseIterable, Sendable, Identifiable, Hashable {
+    case pbr = "pbr"
+    case diffuseGenerator = "diffuse_generator"
+    case missingMaps = "missing_maps"
+    case classifier = "classifier"
+
+    public var id: String { rawValue }
+    public var displayName: String {
+        switch self {
+        case .pbr: "PBR"
+        case .diffuseGenerator: "Diffuse Gen"
+        case .missingMaps: "Missing Maps"
+        case .classifier: "Classifier"
+        }
+    }
+}
+
 public struct ProjectSettings: Codable, Sendable, Equatable {
     public var modelName: String
     public var modelVersion: String
@@ -58,16 +75,19 @@ public struct SourceImage: Codable, Identifiable, Sendable, Equatable {
     public let height: Int
     public let normalConvention: String?
     public var mapTypeInference: MapTypeInference?
+    public var excludedTrainers: Set<TrainingModelType>
     public var dimensions: String { "\(width) × \(height)" }
     public init(id: String, url: URL, displayName: String, role: MapRole, category: String?,
                 verified: Bool, note: String, pairingKey: String, width: Int, height: Int, normalConvention: String? = nil,
-                ignored: Bool = false, mapTypeInference: MapTypeInference? = nil) {
+                ignored: Bool = false, mapTypeInference: MapTypeInference? = nil,
+                excludedTrainers: Set<TrainingModelType> = []) {
         self.id = id; self.url = url; self.displayName = displayName; self.role = role
         self.category = category; self.verified = verified; self.note = note
         self.pairingKey = pairingKey; self.width = width; self.height = height
         self.normalConvention = normalConvention
         self.ignored = ignored
         self.mapTypeInference = mapTypeInference
+        self.excludedTrainers = excludedTrainers
     }
 }
 
