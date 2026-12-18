@@ -76,11 +76,11 @@ struct DiffuseGeneratorWorkspace: View {
                 Text("Epochs train the \(configured.baseSize)×\(configured.baseSize) base model; Refiner epochs train the \(configured.imageSize)×\(configured.imageSize) detail refiner.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Text("Base \(configured.baseParameterCount().formatted()) + Refiner \(configured.refinerParameterCount().formatted()) = \(configured.parameterCount().formatted()) parameters · Flow U-Net v2.4")
+                Text("Base \(configured.baseParameterCount().formatted()) + Refiner \(configured.refinerParameterCount().formatted()) = \(configured.parameterCount().formatted()) parameters · \(configured.flowVersion.shortName)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
-                Text("\(configured.parameterCount().formatted()) parameters · Full-res native Flow U-Net v2.4")
+                Text("\(configured.parameterCount().formatted()) parameters · Full-res native \(configured.flowVersion.shortName)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -121,7 +121,7 @@ struct DiffuseGeneratorWorkspace: View {
         model.continuableGeneratorVersions.map { version in
             let clean = version.label.trimmingCharacters(in: .whitespacesAndNewlines)
             let base = clean.isEmpty ? "Run \(version.id.prefix(8))" : clean
-            return (version.id, "\(base) · \(version.totalUpdatesCompleted.formatted()) updates · \(version.createdAt.formatted(date: .abbreviated, time: .shortened))")
+            return (version.id, "\(base) · \(version.settings.flowVersionTag) · \(version.totalUpdatesCompleted.formatted()) updates · \(version.createdAt.formatted(date: .abbreviated, time: .shortened))")
         }
     }
 
@@ -131,7 +131,7 @@ struct DiffuseGeneratorWorkspace: View {
             let stageText = s.architectureMode == .cascaded
                 ? "\(s.width)/\(s.refinerWidth) ch"
                 : "\(s.width) ch"
-            let summary = "\(s.architectureMode.shortName) · \(s.targetMode.shortName) · \(s.optimizer.displayName) · LR \(ModelVersionPresentation.number(s.learningRate)) · batch \(s.batchSize) × \(s.gradientAccumulationSteps) · \(s.imageSize) px · \(stageText)"
+            let summary = "\(s.architectureSummaryLabel) · \(s.targetMode.shortName) · \(s.optimizer.displayName) · LR \(ModelVersionPresentation.number(s.learningRate)) · batch \(s.batchSize) × \(s.gradientAccumulationSteps) · \(s.imageSize) px · \(stageText)"
             return ExperimentalSavedRunSummary(
                 id: version.id,
                 directory: version.directory,
@@ -260,6 +260,28 @@ struct DiffuseGeneratorWorkspace: View {
                         }
                         .disabled(model.continuingGenerator)
                         .accessibilityIdentifier("diffuse.architectureMode")
+
+                        if configured.architectureMode != .legacyCompact {
+                            let versionChoices = DiffuseGeneratorFlowVersion.selectableCases.contains(configured.flowVersion)
+                                ? DiffuseGeneratorFlowVersion.selectableCases
+                                : [configured.flowVersion] + DiffuseGeneratorFlowVersion.selectableCases
+                            Picker("Flow version", selection: Binding(
+                                get: { configured.flowVersion },
+                                set: { model.generatorSettings.flowVersion = $0 }
+                            )) {
+                                ForEach(versionChoices, id: \.self) { version in
+                                    Text(version.displayName).tag(version)
+                                }
+                            }
+                            .disabled(model.continuingGenerator)
+                            .accessibilityIdentifier("diffuse.flowVersion")
+
+                            Text(model.continuingGenerator
+                                 ? "Locked to saved run (\(configured.flowVersion.shortName)). Choose Start fresh to train a different Flow version."
+                                 : configured.flowVersion.summaryDescription)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
 
                         Picker("Targets", selection: Binding(
                             get: { configured.targetMode },
@@ -462,14 +484,14 @@ struct DiffuseGeneratorWorkspace: View {
                                 ForEach(usableVersions) { choice in
                                     let clean = choice.label.trimmingCharacters(in: .whitespacesAndNewlines)
                                     let name = clean.isEmpty ? choice.category : clean
-                                    Text("\(name) · \(choice.totalUpdatesCompleted) updates · \(choice.id.prefix(6))").tag(choice.id)
+                                    Text("\(name) · \(choice.settings.flowVersionTag) · \(choice.totalUpdatesCompleted) updates · \(choice.id.prefix(6))").tag(choice.id)
                                 }
                             }
                             .disabled(model.testControlsLocked)
                             let s = version.settings
                             let seedText = version.requestedSeed == -1 ? "\(s.seed) (from −1)" : String(s.seed)
                             let archDetail = s.architectureMode == .cascaded ? "\(s.width)/\(s.refinerWidth) ch" : "width \(s.width)"
-                            Text("\(version.materialCount) materials · \(s.architectureMode.shortName) · \(s.targetMode.shortName) · \(s.imageSize.formatted()) px · \(archDetail) · seed \(seedText)")
+                            Text("\(version.materialCount) materials · \(s.architectureSummaryLabel) · \(s.targetMode.shortName) · \(s.imageSize.formatted()) px · \(archDetail) · seed \(seedText)")
                                 .font(.caption).textSelection(.enabled)
 
                             ExperimentalWeightSourcePicker(

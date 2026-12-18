@@ -1488,6 +1488,7 @@ final class FactoryModel {
         var resolved = generatorSettings
         if continuingGenerator, let saved = selectedGeneratorContinueVersion?.settings {
             resolved.architectureMode = saved.architectureMode
+            resolved.flowVersion = saved.flowVersion
             resolved.targetMode = saved.targetMode
             resolved.width = saved.width
             resolved.refinerWidth = saved.refinerWidth
@@ -1587,7 +1588,11 @@ final class FactoryModel {
     func setGeneratorStartMode(_ mode: FactoryTrainingStartMode) {
         generatorStartMode = mode
         selectedGeneratorContinueID = ""
-        if mode != .fresh { restoreSelectedGeneratorSettings() }
+        if mode != .fresh {
+            restoreSelectedGeneratorSettings()
+        } else if !DiffuseGeneratorFlowVersion.selectableCases.contains(generatorSettings.flowVersion) {
+            generatorSettings.flowVersion = .latest
+        }
     }
 
     func continueGeneratorVersion(_ version: DiffuseGeneratorVersion, source: FactoryTrainingStartMode) {

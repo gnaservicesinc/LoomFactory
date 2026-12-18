@@ -97,12 +97,31 @@ struct LoomRoomTests {
         let hostResult = try await host(DiffuseGeneratorWorkspace(model: model, snapshot: snapshot), size: NSSize(width: 1120, height: 1100))
         defer { hostResult.window.close() }
         #expect(findControl(in: hostResult.view, identifier: "diffuse.architectureMode") != nil)
+        #expect(findControl(in: hostResult.view, identifier: "diffuse.flowVersion") != nil)
         #expect(findControl(in: hostResult.view, identifier: "diffuse.targetMode") != nil)
+        #expect(model.effectiveGeneratorSettings.flowVersion == .v24)
+        #expect(model.effectiveGeneratorSettings.architectureSummaryLabel == "Single-step Flow v2.4")
+
+        let v24Params = model.effectiveGeneratorSettings.parameterCount()
+        model.generatorSettings.flowVersion = .v23
+        try await Task.sleep(for: .milliseconds(100))
+        hostResult.view.layoutSubtreeIfNeeded()
+        #expect(model.effectiveGeneratorSettings.flowVersion == .v23)
+        #expect(model.effectiveGeneratorSettings.architectureSummaryLabel == "Single-step Flow v2.3")
+        #expect(model.effectiveGeneratorSettings.parameterCount() != v24Params)
+        model.generatorSettings.flowVersion = .v24
+
+        model.generatorSettings.architectureMode = .legacyCompact
+        try await Task.sleep(for: .milliseconds(100))
+        hostResult.view.layoutSubtreeIfNeeded()
+        #expect(findControl(in: hostResult.view, identifier: "diffuse.flowVersion") == nil)
 
         model.generatorSettings.architectureMode = .cascaded
         model.generatorSettings.targetMode = .jointPBR
         model.generatorSettings.imageSize = 128
         try await Task.sleep(for: .milliseconds(100))
+        hostResult.view.layoutSubtreeIfNeeded()
+        #expect(findControl(in: hostResult.view, identifier: "diffuse.flowVersion") != nil)
         #expect(findControl(in: hostResult.view, identifier: "diffuse.refinerWidth") != nil)
         let pbrPlan = model.generatorPlan(for: model.generatorCategory)
         #expect(!pbrPlan.samples.isEmpty)
@@ -130,11 +149,22 @@ struct LoomRoomTests {
 
         model.setGeneratorStartMode(.exportedModel)
         model.generatorSettings.architectureMode = .cascaded
+        model.generatorSettings.flowVersion = .v23
         model.generatorSettings.targetMode = .diffuseOnly
         model.generatorSettings.width = 32
         #expect(model.effectiveGeneratorSettings.architectureMode == .singleStep)
+        #expect(model.effectiveGeneratorSettings.flowVersion == .v24)
         #expect(model.effectiveGeneratorSettings.targetMode == .jointPBR)
         #expect(model.effectiveGeneratorSettings.width == 8)
+
+        let contHost = try await host(DiffuseGeneratorWorkspace(model: model, snapshot: snapshot), size: NSSize(width: 1120, height: 1100))
+        defer { contHost.window.close() }
+        let lockedVersionPicker = try #require(findControl(in: contHost.view, identifier: "diffuse.flowVersion"))
+        #expect(!lockedVersionPicker.isEnabled)
+
+        model.generatorSettings.flowVersion = .v22
+        model.setGeneratorStartMode(.fresh)
+        #expect(model.effectiveGeneratorSettings.flowVersion == .v24)
 
         model.generateDiffuse(run: run, seed: 19, size: 1024, steps: 2, exportLinearEXR: true)
         for _ in 0..<1500 {

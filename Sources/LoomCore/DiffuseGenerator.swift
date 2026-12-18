@@ -10,9 +10,9 @@ public enum DiffuseGeneratorArchitectureMode: String, Codable, CaseIterable, Sen
 
     public var displayName: String {
         switch self {
-        case .singleStep: "Single-step native flow"
-        case .cascaded: "Cascaded flow (256 base → 1024 refiner)"
-        case .legacyCompact: "Legacy Compact NAF v2.1 (v1)"
+        case .singleStep: "Single-step native Flow v2"
+        case .cascaded: "Cascaded Flow v2 (256 base → 1024 refiner)"
+        case .legacyCompact: "Legacy Flow v1 (Compact NAF)"
         }
     }
 
@@ -20,12 +20,105 @@ public enum DiffuseGeneratorArchitectureMode: String, Codable, CaseIterable, Sen
         switch self {
         case .singleStep: "Single-step Flow v2"
         case .cascaded: "Cascaded Flow v2"
-        case .legacyCompact: "Compact NAF v2.1 (v1)"
+        case .legacyCompact: "Legacy Flow v1 (Compact NAF)"
         }
     }
 
     public static var selectableCases: [Self] {
         [.singleStep, .cascaded, .legacyCompact]
+    }
+}
+
+public enum DiffuseGeneratorFlowVersion: String, Codable, CaseIterable, Sendable, Identifiable {
+    case v2 = "v2"
+    case v21 = "v2.1"
+    case v22 = "v2.2"
+    case v23 = "v2.3"
+    case v24 = "v2.4"
+
+    public var id: String { rawValue }
+    public static let latest: Self = .v24
+    public static var selectableCases: [Self] { [.v24, .v23] }
+
+    public var displayName: String {
+        switch self {
+        case .v2: "Flow U-Net v2.0 (Legacy)"
+        case .v21: "Flow U-Net v2.1 (Legacy)"
+        case .v22: "Flow U-Net v2.2 (Legacy)"
+        case .v23: "Flow U-Net v2.3"
+        case .v24: "Flow U-Net v2.4 (Latest)"
+        }
+    }
+
+    public var shortName: String {
+        switch self {
+        case .v2: "Flow v2.0"
+        case .v21: "Flow v2.1"
+        case .v22: "Flow v2.2"
+        case .v23: "Flow v2.3"
+        case .v24: "Flow v2.4"
+        }
+    }
+
+    public var summaryDescription: String {
+        switch self {
+        case .v2: "Patched U-Net with bottleneck self-attention."
+        case .v21: "Patched U-Net with x1-to-velocity prediction and variance-scaled residuals."
+        case .v22: "Full-res native U-Net with direct velocity prediction."
+        case .v23: "EDM preconditioning, AxialContext row/column consensus, and tail-balanced schedule."
+        case .v24: "EDM preconditioning, circular 1×7/7×1 directional strips, toroidal RoPE axial & bottleneck attention, circular 3×3 downsampling, and structural edge loss."
+        }
+    }
+
+    public init?(recordedArchitecture identifier: String?) {
+        guard let identifier, let version = NativeFlowNetwork.spec(for: identifier)?.version else { return nil }
+        switch version {
+        case .v2: self = .v2
+        case .v21: self = .v21
+        case .v22: self = .v22
+        case .v23: self = .v23
+        case .v24: self = .v24
+        }
+    }
+
+    func baseOrSingleStepIdentifier(cascaded: Bool, targetMode: DiffuseGeneratorTargetMode) -> String {
+        switch (self, cascaded, targetMode) {
+        case (.v2, false, .diffuseOnly): NativeArchitecture.diffuseFlowUNetV2Identifier
+        case (.v2, false, .jointPBR): NativeArchitecture.pbrFlowUNetV2Identifier
+        case (.v2, true, .diffuseOnly): NativeArchitecture.diffuseCascadeBaseV2Identifier
+        case (.v2, true, .jointPBR): NativeArchitecture.pbrCascadeBaseV2Identifier
+        case (.v21, false, .diffuseOnly): NativeArchitecture.diffuseFlowUNetV21Identifier
+        case (.v21, false, .jointPBR): NativeArchitecture.pbrFlowUNetV21Identifier
+        case (.v21, true, .diffuseOnly): NativeArchitecture.diffuseCascadeBaseV21Identifier
+        case (.v21, true, .jointPBR): NativeArchitecture.pbrCascadeBaseV21Identifier
+        case (.v22, false, .diffuseOnly): NativeArchitecture.diffuseFlowUNetV22Identifier
+        case (.v22, false, .jointPBR): NativeArchitecture.pbrFlowUNetV22Identifier
+        case (.v22, true, .diffuseOnly): NativeArchitecture.diffuseCascadeBaseV22Identifier
+        case (.v22, true, .jointPBR): NativeArchitecture.pbrCascadeBaseV22Identifier
+        case (.v23, false, .diffuseOnly): NativeArchitecture.diffuseFlowUNetV23Identifier
+        case (.v23, false, .jointPBR): NativeArchitecture.pbrFlowUNetV23Identifier
+        case (.v23, true, .diffuseOnly): NativeArchitecture.diffuseCascadeBaseV23Identifier
+        case (.v23, true, .jointPBR): NativeArchitecture.pbrCascadeBaseV23Identifier
+        case (.v24, false, .diffuseOnly): NativeArchitecture.diffuseFlowUNetV24Identifier
+        case (.v24, false, .jointPBR): NativeArchitecture.pbrFlowUNetV24Identifier
+        case (.v24, true, .diffuseOnly): NativeArchitecture.diffuseCascadeBaseV24Identifier
+        case (.v24, true, .jointPBR): NativeArchitecture.pbrCascadeBaseV24Identifier
+        }
+    }
+
+    func refinerIdentifier(targetMode: DiffuseGeneratorTargetMode) -> String {
+        switch (self, targetMode) {
+        case (.v2, .diffuseOnly): NativeArchitecture.diffuseCascadeRefinerV2Identifier
+        case (.v2, .jointPBR): NativeArchitecture.pbrCascadeRefinerV2Identifier
+        case (.v21, .diffuseOnly): NativeArchitecture.diffuseCascadeRefinerV21Identifier
+        case (.v21, .jointPBR): NativeArchitecture.pbrCascadeRefinerV21Identifier
+        case (.v22, .diffuseOnly): NativeArchitecture.diffuseCascadeRefinerV22Identifier
+        case (.v22, .jointPBR): NativeArchitecture.pbrCascadeRefinerV22Identifier
+        case (.v23, .diffuseOnly): NativeArchitecture.diffuseCascadeRefinerV23Identifier
+        case (.v23, .jointPBR): NativeArchitecture.pbrCascadeRefinerV23Identifier
+        case (.v24, .diffuseOnly): NativeArchitecture.diffuseCascadeRefinerV24Identifier
+        case (.v24, .jointPBR): NativeArchitecture.pbrCascadeRefinerV24Identifier
+        }
     }
 }
 
@@ -56,6 +149,7 @@ public enum DiffuseGeneratorTargetMode: String, Codable, CaseIterable, Sendable,
 
 public struct DiffuseGeneratorSettings: Codable, Equatable, Sendable {
     public var architectureMode: DiffuseGeneratorArchitectureMode = .singleStep
+    public var flowVersion: DiffuseGeneratorFlowVersion = .latest
     public var targetMode: DiffuseGeneratorTargetMode = .diffuseOnly
     public var imageSize = 1024
     /// One selects each material's smallest usable grid; two through five also
@@ -103,7 +197,7 @@ public struct DiffuseGeneratorSettings: Codable, Equatable, Sendable {
         architectureMode != .legacyCompact && circularRoll && weightDecay <= 0.02 && gradientClipPolicy != .off
     }
 
-    /// Recommends Flow U-Net v2.3 training hyperparameters tailored to the
+    /// Recommends Flow U-Net v2 training hyperparameters tailored to the
     /// chosen architecture mode and dataset size while keeping existing data
     /// preferences (image size, crops, cache, device, seed) intact.
     public static func recommendedFlowPreset(
@@ -114,6 +208,9 @@ public struct DiffuseGeneratorSettings: Codable, Equatable, Sendable {
     ) -> DiffuseGeneratorSettings {
         var result = base
         result.architectureMode = architectureMode == .legacyCompact ? .singleStep : architectureMode
+        if !DiffuseGeneratorFlowVersion.selectableCases.contains(result.flowVersion) {
+            result.flowVersion = .latest
+        }
         result.targetMode = targetMode
         result.width = 64
         result.refinerWidth = 64
@@ -221,11 +318,25 @@ public struct DiffuseGeneratorSettings: Codable, Equatable, Sendable {
         return (pairCount - 1) / effectiveBatchSize + 1
     }
 
+    public var flowVersionTag: String {
+        architectureMode == .legacyCompact ? "Flow v1" : flowVersion.shortName
+    }
+
+    public var architectureSummaryLabel: String {
+        switch architectureMode {
+        case .singleStep: "Single-step \(flowVersion.shortName)"
+        case .cascaded: "Cascaded \(flowVersion.shortName)"
+        case .legacyCompact: "Legacy Flow v1 (Compact NAF)"
+        }
+    }
+
     public func normalized(forRecordedArchitecture recordedArchitecture: String?) -> DiffuseGeneratorSettings {
         var copy = self
         if recordedArchitecture == NativeArchitecture.diffuseFlowIdentifier {
             copy.architectureMode = .legacyCompact
             copy.targetMode = .diffuseOnly
+        } else if let recordedVersion = DiffuseGeneratorFlowVersion(recordedArchitecture: recordedArchitecture) {
+            copy.flowVersion = recordedVersion
         }
         return copy
     }
@@ -243,7 +354,7 @@ public struct DiffuseGeneratorSettings: Codable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case architectureMode, targetMode
+        case architectureMode, flowVersion, targetMode
         case imageSize, sourceResolutionLevels, cropsPerHighResImage, visitsPerResolution, epochs, refinerEpochs
         case batchSize, gradientAccumulationSteps
         case width, refinerWidth, blocks
@@ -267,6 +378,8 @@ public struct DiffuseGeneratorSettings: Codable, Equatable, Sendable {
         let d = DiffuseGeneratorSettings()
         architectureMode = try c.decodeIfPresent(DiffuseGeneratorArchitectureMode.self, forKey: .architectureMode)
             ?? d.architectureMode
+        flowVersion = try c.decodeIfPresent(DiffuseGeneratorFlowVersion.self, forKey: .flowVersion)
+            ?? d.flowVersion
         targetMode = try c.decodeIfPresent(DiffuseGeneratorTargetMode.self, forKey: .targetMode)
             ?? d.targetMode
         imageSize = try c.decodeIfPresent(Int.self, forKey: .imageSize)
@@ -324,6 +437,7 @@ public struct DiffuseGeneratorSettings: Codable, Equatable, Sendable {
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(architectureMode, forKey: .architectureMode)
+        try c.encode(flowVersion, forKey: .flowVersion)
         try c.encode(targetMode, forKey: .targetMode)
         try c.encode(imageSize, forKey: .imageSize)
         try c.encode(sourceResolutionLevels, forKey: .sourceResolutionLevels)
@@ -370,13 +484,13 @@ public struct DiffuseGeneratorSettings: Codable, Equatable, Sendable {
         switch architectureMode {
         case .legacyCompact:
             if targetMode != .diffuseOnly {
-                return "Legacy Compact NAF v2.1 supports Diffuse only (RGB). Choose Single-step or Cascaded Flow v2 for Joint PBR."
+                return "Legacy Flow v1 (Compact NAF) supports Diffuse only (RGB). Choose Single-step or Cascaded Flow v2 for Joint PBR."
             }
             if !(32...8192).contains(imageSize) || imageSize % 8 != 0 {
                 return "Training dimensions must be between 32 and 8,192 pixels and multiples of 8."
             }
             if !(8...256).contains(width) || blocks != 1 {
-                return "Channels must be 8–256 for Compact NAF v2.1."
+                return "Channels must be 8–256 for Legacy Flow v1 (Compact NAF)."
             }
         case .singleStep:
             if !(64...8192).contains(imageSize) || imageSize % 64 != 0 {
@@ -486,16 +600,16 @@ public struct DiffuseGeneratorSettings: Codable, Equatable, Sendable {
             defaultIdentifier = NativeArchitecture.diffuseFlowIdentifier
         case (.singleStep, .diffuseOnly):
             product = .diffuseFlowV2
-            defaultIdentifier = NativeArchitecture.diffuseFlowUNetV24Identifier
+            defaultIdentifier = flowVersion.baseOrSingleStepIdentifier(cascaded: false, targetMode: .diffuseOnly)
         case (.singleStep, .jointPBR):
             product = .pbrFlowV2
-            defaultIdentifier = NativeArchitecture.pbrFlowUNetV24Identifier
+            defaultIdentifier = flowVersion.baseOrSingleStepIdentifier(cascaded: false, targetMode: .jointPBR)
         case (.cascaded, .diffuseOnly):
             product = .diffuseFlowV2
-            defaultIdentifier = NativeArchitecture.diffuseCascadeBaseV24Identifier
+            defaultIdentifier = flowVersion.baseOrSingleStepIdentifier(cascaded: true, targetMode: .diffuseOnly)
         case (.cascaded, .jointPBR):
             product = .pbrFlowV2
-            defaultIdentifier = NativeArchitecture.pbrCascadeBaseV24Identifier
+            defaultIdentifier = flowVersion.baseOrSingleStepIdentifier(cascaded: true, targetMode: .jointPBR)
         }
         return try NativeArchitecture(mapKind: product.rawValue, width: width, blocks: blocks,
                                       identifier: recordedIdentifier ?? defaultIdentifier)
@@ -509,9 +623,7 @@ public struct DiffuseGeneratorSettings: Codable, Equatable, Sendable {
         if let issue = validationIssue { throw LoomError(issue) }
         guard architectureMode == .cascaded else { return nil }
         let product: NativeModelProduct = targetMode == .jointPBR ? .pbrCascadeRefinerV2 : .diffuseCascadeRefinerV2
-        let defaultIdentifier = targetMode == .jointPBR
-            ? NativeArchitecture.pbrCascadeRefinerV24Identifier
-            : NativeArchitecture.diffuseCascadeRefinerV24Identifier
+        let defaultIdentifier = flowVersion.refinerIdentifier(targetMode: targetMode)
         return try NativeArchitecture(mapKind: product.rawValue, width: refinerWidth, blocks: blocks,
                                       identifier: recordedIdentifier ?? defaultIdentifier)
     }
@@ -2003,6 +2115,7 @@ extension LoomProject {
             }
             let parentSettings = parentRun.normalizedSettings
             resolved.architectureMode = parentSettings.architectureMode
+            resolved.flowVersion = parentSettings.flowVersion
             resolved.targetMode = parentSettings.targetMode
             resolved.width = parentSettings.width
             resolved.refinerWidth = parentSettings.refinerWidth
@@ -2069,6 +2182,7 @@ extension LoomProject {
                 throw LoomError("The saved checkpoint weights checksum changed. Choose another version.")
             }
             resolved.architectureMode = savedSettings.architectureMode
+            resolved.flowVersion = savedSettings.flowVersion
             resolved.targetMode = savedSettings.targetMode
             resolved.width = savedSettings.width
             resolved.refinerWidth = savedSettings.refinerWidth
@@ -2120,8 +2234,11 @@ extension LoomProject {
                     savedJSON["architectureMode"] = DiffuseGeneratorArchitectureMode.legacyCompact.rawValue
                     savedJSON["targetMode"] = DiffuseGeneratorTargetMode.diffuseOnly.rawValue
                 }
+                if savedJSON["flowVersion"] == nil {
+                    savedJSON["flowVersion"] = savedSettings.flowVersion.rawValue
+                }
                 let optimizerKeys = [
-                    "architectureMode", "targetMode", "width", "refinerWidth", "circularRoll",
+                    "architectureMode", "flowVersion", "targetMode", "width", "refinerWidth", "circularRoll",
                     "optimizer", "weightDecay", "excludeNormAndBiasFromWeightDecay",
                     "beta1", "beta2", "momentum", "seed", "imageSize"
                 ]
@@ -2197,6 +2314,9 @@ extension LoomProject {
             if descriptor["architecture"] as? String == NativeArchitecture.diffuseFlowIdentifier {
                 savedJSON["architectureMode"] = DiffuseGeneratorArchitectureMode.legacyCompact.rawValue
                 savedJSON["targetMode"] = DiffuseGeneratorTargetMode.diffuseOnly.rawValue
+            }
+            if savedJSON["flowVersion"] == nil {
+                savedJSON["flowVersion"] = (DiffuseGeneratorFlowVersion(recordedArchitecture: descriptor["architecture"] as? String) ?? settings.flowVersion).rawValue
             }
             if ExperimentalRunFiles.settingsCompatible(savedJSON, current: settingsDict),
                let cursorObj = descriptor["resume_cursor"] {
@@ -2344,7 +2464,7 @@ extension LoomProject {
                     let totalRunUpdates = totalRunEpochs * stepsPerEpoch
                     let effectiveBatch = settings.effectiveBatchSize
                     let useEMAWeights = settings.useEMA && settings.exportEMAWeights
-                    let totalParamCount = settings.parameterCount()
+                    let totalParamCount = primaryArch.parameterCount + (refinerArch?.parameterCount ?? 0)
 
                     let cache = NativeImageCache(policy: settings.cacheImagesInMemory
                         ? .bounded(byteLimit: settings.imageCacheLimitMB * 1024 * 1024) : .stream)
@@ -2451,7 +2571,7 @@ extension LoomProject {
 
                     let itemNoun = settings.targetMode == .jointPBR ? "aligned PBR sets" : "diffuse maps"
                     emit(.init(type: "start",
-                        message: "\(category) · \(settings.architectureMode.shortName) · \(plan.trainingMaterialCount) materials · \(plan.trainingCount) \(itemNoun) · \(epochTemplate.count) crops/epoch · \(stepsPerEpoch) updates/epoch · seed \(settings.seed)",
+                        message: "\(category) · \(settings.architectureSummaryLabel) · \(plan.trainingMaterialCount) materials · \(plan.trainingCount) \(itemNoun) · \(epochTemplate.count) crops/epoch · \(stepsPerEpoch) updates/epoch · seed \(settings.seed)",
                         progress: totalRunUpdates > 0 ? Double(update) / Double(totalRunUpdates) : 0,
                         update: update, totalUpdates: totalRunUpdates,
                         parameterCount: totalParamCount, effectiveBatchSize: effectiveBatch))

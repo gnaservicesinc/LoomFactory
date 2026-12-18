@@ -95,6 +95,7 @@ final class DiffuseGeneratorTests: XCTestCase {
     func testDefaultsMultiResolutionLevelsDistinctCropsAndLegacyDecoding() async throws {
         let defaults = DiffuseGeneratorSettings()
         XCTAssertEqual(defaults.architectureMode, .singleStep)
+        XCTAssertEqual(defaults.flowVersion, .v24)
         XCTAssertEqual(defaults.targetMode, .diffuseOnly)
         XCTAssertEqual(defaults.imageSize, 1024)
         XCTAssertEqual(defaults.sourceResolutionLevels, 0)
@@ -126,6 +127,7 @@ final class DiffuseGeneratorTests: XCTestCase {
         {"cropSize": 256, "samplesPerMaterial": 4, "flipHorizontal": true, "validationFraction": 0.2, "earlyStoppingPatience": 3, "epochs": 10, "width": 32, "learningRate": 0.0002, "seed": 42}
         """
         let decoded = try JSONDecoder().decode(DiffuseGeneratorSettings.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.flowVersion, .v24)
         XCTAssertEqual(decoded.imageSize, 256)
         XCTAssertEqual(decoded.sourceResolutionLevels, 0)
         XCTAssertEqual(decoded.cropsPerHighResImage, 4)
@@ -1005,5 +1007,98 @@ final class DiffuseGeneratorTests: XCTestCase {
             runID: run.id, source: .model, seed: 12, size: 1024, steps: 2, exportLinearEXR: false
         ) { _ in }
         XCTAssertTrue(FileManager.default.fileExists(atPath: draw.diffusePNG.path))
+    }
+
+    func testFlowVersionSelectionTrainsRequestedVersionAndPreservesLegacyResumeWithoutFlowVersionKey() async throws {
+        XCTAssertEqual(DiffuseGeneratorFlowVersion.selectableCases, [.v24, .v23])
+        XCTAssertEqual(
+            DiffuseGeneratorSettings().normalized(forRecordedArchitecture: NativeArchitecture.diffuseFlowUNetV2Identifier).flowVersion,
+            .v2
+        )
+        XCTAssertEqual(
+            DiffuseGeneratorSettings().normalized(forRecordedArchitecture: NativeArchitecture.diffuseFlowUNetV21Identifier).flowVersion,
+            .v21
+        )
+        XCTAssertEqual(
+            DiffuseGeneratorSettings().normalized(forRecordedArchitecture: NativeArchitecture.diffuseFlowUNetV22Identifier).flowVersion,
+            .v22
+        )
+        XCTAssertEqual(
+            DiffuseGeneratorSettings().normalized(forRecordedArchitecture: NativeArchitecture.diffuseFlowUNetV23Identifier).flowVersion,
+            .v23
+        )
+        XCTAssertEqual(
+            DiffuseGeneratorSettings().normalized(forRecordedArchitecture: NativeArchitecture.diffuseFlowUNetV24Identifier).flowVersion,
+            .v24
+        )
+        XCTAssertEqual(
+            DiffuseGeneratorSettings().normalized(forRecordedArchitecture: NativeArchitecture.diffuseFlowIdentifier).architectureMode,
+            .legacyCompact
+        )
+
+        var v24Settings = DiffuseGeneratorSettings()
+        v24Settings.width = 8
+        var v23Settings = DiffuseGeneratorSettings()
+        v23Settings.flowVersion = .v23
+        v23Settings.width = 8
+        XCTAssertNotEqual(v24Settings.parameterCount(), v23Settings.parameterCount())
+        XCTAssertEqual(v23Settings.architectureSummaryLabel, "Single-step Flow v2.3")
+        XCTAssertEqual(v24Settings.architectureSummaryLabel, "Single-step Flow v2.4")
+
+        var cascaded23 = DiffuseGeneratorSettings()
+        cascaded23.architectureMode = .cascaded
+        cascaded23.flowVersion = .v23
+        cascaded23.width = 8
+        cascaded23.refinerWidth = 8
+        XCTAssertEqual(try cascaded23.primaryArchitecture.identifier, NativeArchitecture.diffuseCascadeBaseV23Identifier)
+        XCTAssertEqual(try cascaded23.refinerArchitecture?.identifier, NativeArchitecture.diffuseCascadeRefinerV23Identifier)
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("flow-version-select-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent("Brick")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let imgURL = folder.appendingPathComponent("brick_diff.png")
+        let rgb = (0..<(3 * 128 * 128)).map { Float(($0 * 17) % 97) / 97 }
+        try ModelTestImage.writePNG(rgb, channels: 3, width: 128, height: 128, to: imgURL)
+        try ImageMetadataStore.write(.init(pairingKey: "brick", role: .diffuse, category: "Bricks"), to: imgURL)
+
+        let project = try LoomProject(sourceFolder: root)
+        let datasetID = ImageMetadataStore.categoryID("Bricks")
+
+        v23Settings.imageSize = 128
+        v23Settings.sourceResolutionLevels = 1
+        v23Settings.cropsPerHighResImage = 1
+        v23Settings.gradientAccumulationSteps = 1
+        v23Settings.epochs = 1
+        v23Settings.seed = 99
+        let v23Run = try await project.trainDiffuseGenerator(datasetID: datasetID, settings: v23Settings) { _ in }
+        XCTAssertEqual(v23Run.architecture, NativeArchitecture.diffuseFlowUNetV23Identifier)
+        XCTAssertEqual(v23Run.sampler, DiffuseFlowV2.v23Identifier)
+        XCTAssertEqual(v23Run.normalizedSettings.flowVersion, .v23)
+
+        // Simulate a legacy saved_stopped checkpoint written before "flowVersion" existed in JSON,
+        // and verify exact cursor/optimizer resume + recorded version preservation.
+        let runDir = project.projectFolder.appendingPathComponent("diffuse-generators/\(v23Run.id)", isDirectory: true)
+        let ckptJSONURL = runDir.appendingPathComponent("checkpoint.json")
+        var rawCkpt = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(contentsOf: ckptJSONURL)) as? [String: Any])
+        var ckptSettings = try XCTUnwrap(rawCkpt["settings"] as? [String: Any])
+        ckptSettings.removeValue(forKey: "flowVersion")
+        rawCkpt["settings"] = ckptSettings
+        rawCkpt["status"] = "saved_stopped"
+        try ExperimentalRunFiles.writeJSON(rawCkpt, to: ckptJSONURL)
+
+        let reopened = try LoomProject(sourceFolder: root)
+        let snap = try await reopened.snapshot()
+        let savedVersions = DiffuseGeneratorVersion.saved(in: snap)
+        XCTAssertEqual(savedVersions.first?.settings.flowVersion, .v23)
+
+        var continueSettings = v23Settings
+        continueSettings.flowVersion = .v24 // Overridden by recorded checkpoint architecture
+        let continued = try await reopened.trainDiffuseGenerator(
+            datasetID: datasetID, settings: continueSettings, start: .checkpoint(runID: v23Run.id)
+        ) { _ in }
+        XCTAssertEqual(continued.architecture, NativeArchitecture.diffuseFlowUNetV23Identifier)
+        XCTAssertEqual(continued.sampler, DiffuseFlowV2.v23Identifier)
+        XCTAssertEqual(continued.normalizedSettings.flowVersion, .v23)
     }
 }
