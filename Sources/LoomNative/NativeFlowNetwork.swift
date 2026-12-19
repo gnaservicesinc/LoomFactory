@@ -493,6 +493,53 @@ public enum NativeFlowNetwork {
 }
 
 extension MPSGraph {
+    /// Numerically stable last-axis softmax built from an O(log N) pairwise
+    /// `maximum` reduction tree plus `exp` / `sum`. Avoids `MPSGraph.softMax`
+    /// whose autodiff fallback leaks Metal buffers on every training step while
+    /// preserving exact Float32 forward and gradient semantics (and avoiding
+    /// `reductionMaximum`, whose MPSGraph gradient is unimplemented).
+    func stableSoftMaxLastAxis(_ x: MPSGraphTensor) -> MPSGraphTensor {
+        let shape = x.shape!.map(\.intValue)
+        let rank = shape.count
+        let lastAxis = rank - 1
+        let strides = Array(repeating: 1, count: rank).map(NSNumber.init(value:))
+        var currentMax = x
+        var length = shape[lastAxis]
+        while length > 1 {
+            let half = length / 2
+            let evenLength = half * 2
+            let startsA = Array(repeating: 0, count: rank).map(NSNumber.init(value:))
+            var endsA = shape
+            endsA[lastAxis] = half
+            var startsB = Array(repeating: 0, count: rank)
+            startsB[lastAxis] = half
+            var endsB = shape
+            endsB[lastAxis] = evenLength
+            let left = sliceTensor(currentMax, starts: startsA,
+                                   ends: endsA.map(NSNumber.init(value:)), strides: strides, name: nil)
+            let right = sliceTensor(currentMax, starts: startsB.map(NSNumber.init(value:)),
+                                    ends: endsB.map(NSNumber.init(value:)), strides: strides, name: nil)
+            var merged = maximum(left, right, name: nil)
+            if evenLength < length {
+                var startsRem = Array(repeating: 0, count: rank)
+                startsRem[lastAxis] = evenLength
+                var endsRem = shape
+                endsRem[lastAxis] = length
+                let remainder = sliceTensor(currentMax, starts: startsRem.map(NSNumber.init(value:)),
+                                            ends: endsRem.map(NSNumber.init(value:)), strides: strides, name: nil)
+                merged = concatTensors([merged, remainder], dimension: lastAxis, name: nil)
+                length = half + 1
+            } else {
+                length = half
+            }
+            currentMax = merged
+        }
+        let shifted = subtraction(x, currentMax, name: nil)
+        let exponents = exponent(with: shifted, name: nil)
+        let denominator = reductionSum(with: exponents, axis: lastAxis, name: nil)
+        return division(exponents, denominator, name: nil)
+    }
+
     /// Dedicated NCHW Float32 Flow U-Net v2 forward graph.
     func flowUNetNetwork(input: MPSGraphTensor, architecture: NativeArchitecture,
                          parameters: [String: MPSGraphTensor]) -> MPSGraphTensor {
@@ -705,7 +752,7 @@ extension MPSGraph {
                 let v = toTokens(parts[2])
                 let qT = transposeTensor(q, dimension: 2, withDimension: 3, name: nil)
                 let scores = scaled(matrixMultiplication(primary: qT, secondary: k, name: nil), attnScale)
-                let attn = softMax(with: scores, axis: -1, name: nil)
+                let attn = stableSoftMaxLastAxis(scores)
                 let attnT = transposeTensor(attn, dimension: 2, withDimension: 3, name: nil)
                 let attended = matrixMultiplication(primary: v, secondary: attnT, name: nil)
                 let restored = reshape(transpose(attended, permutation: [0, 2, 1, 3], name: nil),
@@ -747,7 +794,7 @@ extension MPSGraph {
             let qT = transposeTensor(q, dimension: 2, withDimension: 3, name: nil)
             let attnScale = 1.0 / sqrt(Double(headDim))
             let scores = scaled(matrixMultiplication(primary: qT, secondary: k, name: nil), attnScale)
-            let attn = softMax(with: scores, axis: -1, name: nil)
+            let attn = stableSoftMaxLastAxis(scores)
             let attnT = transposeTensor(attn, dimension: 2, withDimension: 3, name: nil)
             let attended = matrixMultiplication(primary: v, secondary: attnT, name: nil)
             let restored = reshape(attended, shape: [b, c, hb, wb].map(NSNumber.init(value:)), name: nil)

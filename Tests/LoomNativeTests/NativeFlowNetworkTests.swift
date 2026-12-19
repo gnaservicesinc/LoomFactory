@@ -1,6 +1,8 @@
 import CoreML
 import Foundation
 import Metal
+import MetalPerformanceShaders
+import MetalPerformanceShadersGraph
 import XCTest
 @testable import LoomNative
 
@@ -1188,5 +1190,96 @@ final class NativeFlowNetworkTests: XCTestCase {
         }
         let meanCourseColSpan = courseInteriorSpans.reduce(0, +) / Float(courseInteriorSpans.count)
         XCTAssertGreaterThan(meanCourseColSpan, 0.10, "v2.4 sample must preserve vertical head-joint variation within brick courses (colSpan=\(meanCourseColSpan))")
+    }
+
+    func testStableSoftMaxLastAxisMatchesMPSGraphForwardAndGradients() throws {
+        try requireGPU()
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let queue = device.makeCommandQueue() else {
+            throw XCTSkip("Apple GPU command queue is unavailable.")
+        }
+
+        let cases: [(shape: [Int], scale: Float, offset: Float, tiedMax: Bool)] = [
+            ([4, 16, 32, 32], 5.0, 0.0, false),
+            ([1, 4, 64, 64], 10.0, 500.0, false),
+            ([1, 4, 64, 64], 10.0, -500.0, false),
+            ([2, 3, 7, 13], 5.0, 0.0, false),
+            ([4, 8, 16, 16], 5.0, 100.0, true)
+        ]
+
+        var rng = NativeRandom(state: 98765)
+        func nextSignedUnit() -> Float {
+            Float(Int64(bitPattern: rng.next()) >> 40) / Float(1 << 23)
+        }
+
+        for testCase in cases {
+            let shape = testCase.shape
+            let nsShape = shape.map(NSNumber.init(value:))
+            let axes = (0..<shape.count).map(NSNumber.init(value:))
+            let count = shape.reduce(1, *)
+            var xValues = (0..<count).map { _ in nextSignedUnit() * testCase.scale + testCase.offset }
+            if testCase.tiedMax, let cols = shape.last, cols >= 2 {
+                let rows = count / cols
+                for row in 0..<rows {
+                    let tiedValue = testCase.offset + testCase.scale * 2
+                    xValues[row * cols] = tiedValue
+                    xValues[row * cols + 1] = tiedValue
+                }
+            }
+            let weightValues = (0..<count).map { _ in nextSignedUnit() * 0.5 }
+
+            func evaluate(_ buildSoftmax: (MPSGraph, MPSGraphTensor) -> MPSGraphTensor) throws -> (forward: [Float], grad: [Float]) {
+                try autoreleasepool {
+                    let graph = MPSGraph()
+                    let x = graph.placeholder(shape: nsShape, dataType: .float32, name: "x")
+                    let weight = graph.placeholder(shape: nsShape, dataType: .float32, name: "w")
+                    let y = buildSoftmax(graph, x)
+                    let loss = graph.reductionSum(with: graph.multiplication(y, weight, name: nil), axes: axes, name: nil)
+                    let gx = graph.gradients(of: loss, with: [x], name: nil)[x]!
+
+                    let bx = xValues.withUnsafeBytes {
+                        device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared)
+                    }
+                    let bw = weightValues.withUnsafeBytes {
+                        device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared)
+                    }
+                    let by = device.makeBuffer(length: count * MemoryLayout<Float>.size, options: .storageModeShared)
+                    let bgx = device.makeBuffer(length: count * MemoryLayout<Float>.size, options: .storageModeShared)
+                    let rawCmd = queue.makeCommandBuffer()
+                    guard let bx, let bw, let by, let bgx, let rawCmd else {
+                        throw NativeTrainingError.unavailable("Could not allocate Metal test buffers.")
+                    }
+                    let cmd = MPSCommandBuffer(commandBuffer: rawCmd)
+                    graph.encode(
+                        to: cmd,
+                        feeds: [
+                            x: MPSGraphTensorData(bx, shape: nsShape, dataType: .float32),
+                            weight: MPSGraphTensorData(bw, shape: nsShape, dataType: .float32)
+                        ],
+                        targetOperations: nil,
+                        resultsDictionary: [
+                            y: MPSGraphTensorData(by, shape: nsShape, dataType: .float32),
+                            gx: MPSGraphTensorData(bgx, shape: nsShape, dataType: .float32)
+                        ],
+                        executionDescriptor: nil
+                    )
+                    cmd.commit()
+                    cmd.waitUntilCompleted()
+                    let forward = Array(UnsafeBufferPointer(start: by.contents().assumingMemoryBound(to: Float.self), count: count))
+                    let grad = Array(UnsafeBufferPointer(start: bgx.contents().assumingMemoryBound(to: Float.self), count: count))
+                    return (forward, grad)
+                }
+            }
+
+            let reference = try evaluate { graph, x in graph.softMax(with: x, axis: -1, name: nil) }
+            let candidate = try evaluate { graph, x in graph.stableSoftMaxLastAxis(x) }
+            XCTAssertTrue(candidate.forward.allSatisfy(\.isFinite), "Non-finite forward output for shape \(shape)")
+            XCTAssertTrue(candidate.grad.allSatisfy(\.isFinite), "Non-finite gradient for shape \(shape)")
+
+            let maxForwardDiff = zip(reference.forward, candidate.forward).map { abs($0 - $1) }.max() ?? 1
+            let maxGradDiff = zip(reference.grad, candidate.grad).map { abs($0 - $1) }.max() ?? 1
+            XCTAssertLessThan(maxForwardDiff, 1e-5, "Forward mismatch for shape \(shape): \(maxForwardDiff)")
+            XCTAssertLessThan(maxGradDiff, 1e-5, "Gradient mismatch for shape \(shape): \(maxGradDiff)")
+        }
     }
 }
