@@ -97,6 +97,71 @@ final class ModelManagementExportTests: XCTestCase {
         XCTAssertEqual(classifierDescriptor["assembly_fixture_marker"] as? String, "chosen classifier")
     }
 
+    func testSelectedDiffuseModelsPersistAndExportInV2Package() async throws {
+        let fixture = try await Fixture(); defer { fixture.remove() }
+        _ = try await fixture.classifier(marker: "diffuse export classifier")
+        for category in fixture.categories {
+            let depth = try fixture.artifact("depth-" + category.id, category: category, date: .now)
+            try await fixture.project.selectModelVersion(runID: depth.id, datasetID: category.id, map: .depth)
+        }
+        let category = try XCTUnwrap(fixture.categories.first)
+        let first = try fixture.diffuseGenerator(category: category, label: "Brick Alpha", seed: 42, width: 16)
+        let second = try fixture.diffuseGenerator(category: category, label: "Brick Beta", seed: 99, width: 16)
+
+        try await fixture.project.setDiffuseModelSelection(
+            datasetID: category.id, runID: first.id, selected: true,
+            name: "Classic Brick", description: "Running bond red clay brick"
+        )
+        try await fixture.project.setDiffuseModelSelection(
+            datasetID: category.id, runID: second.id, selected: true,
+            name: "Weathered Brick", description: "Worn mortar and mossy corners"
+        )
+        try await fixture.project.updateDiffuseModelSelection(
+            datasetID: category.id, runID: second.id,
+            name: "Weathered Brick v2", description: "Updated worn mortar description"
+        )
+
+        let reopened = try LoomProject(sourceFolder: fixture.root)
+        let snapshot = try await reopened.snapshot()
+        XCTAssertEqual(snapshot.diffusePackageSelections.count, 2)
+        XCTAssertEqual(
+            snapshot.diffusePackageSelections.first { $0.runID == second.id }?.name,
+            "Weathered Brick v2"
+        )
+        XCTAssertEqual(
+            snapshot.diffusePackageSelections.first { $0.runID == second.id }?.description,
+            "Updated worn mortar description"
+        )
+
+        let archive = try await reopened.exportPackage(name: "Diffuse Loom", version: "2.0.0")
+        let unpacked = try fixture.extract(archive)
+        let manifest = try XCTUnwrap(JSONSerialization.jsonObject(
+            with: Data(contentsOf: unpacked.appendingPathComponent("manifest.json"))) as? [String: Any])
+        XCTAssertEqual(manifest["schema"] as? String, "texture-loom.package.v2")
+        let categories = try XCTUnwrap(manifest["categories"] as? [[String: Any]])
+        let target = try XCTUnwrap(categories.first { $0["id"] as? String == category.id })
+        let diffuseModels = try XCTUnwrap(target["diffuseModels"] as? [[String: Any]])
+        XCTAssertEqual(diffuseModels.count, 2)
+
+        let exportedFirst = try XCTUnwrap(diffuseModels.first { $0["id"] as? String == first.id })
+        XCTAssertEqual(exportedFirst["name"] as? String, "Classic Brick")
+        XCTAssertEqual(exportedFirst["description"] as? String, "Running bond red clay brick")
+        XCTAssertEqual(exportedFirst["defaultSeed"] as? Int, -1)
+        XCTAssertEqual(exportedFirst["defaultSteps"] as? Int, 32)
+        XCTAssertEqual(exportedFirst["defaultSize"] as? Int, 1024)
+        let stagedWeights = unpacked.appendingPathComponent(try XCTUnwrap(exportedFirst["weightsPath"] as? String))
+        XCTAssertEqual(try Data(contentsOf: stagedWeights),
+                       try Data(contentsOf: fixture.project.projectFolder.appendingPathComponent("diffuse-generators/\(first.id)/weights.safetensors")))
+
+        let fileEntries = try XCTUnwrap(manifest["files"] as? [[String: String]])
+        XCTAssertTrue(fileEntries.contains { $0["path"] == "diffuse-models/\(category.id)/\(first.id)/generator.mlmodel" })
+        XCTAssertTrue(fileEntries.contains { $0["path"] == "diffuse-models/\(category.id)/\(second.id)/generator.mlmodel" })
+
+        try await reopened.setDiffuseModelSelection(datasetID: category.id, runID: first.id, selected: false)
+        let remaining = try await reopened.selectedDiffuseModels()
+        XCTAssertEqual(remaining.count, 1)
+    }
+
     func testMissingChosenMapDoesNotPromoteNewerCandidateOrExportIt() async throws {
         let fixture = try await Fixture(); defer { fixture.remove() }
         _ = try await fixture.classifier(marker: "classifier")
@@ -201,6 +266,39 @@ final class ModelManagementExportTests: XCTestCase {
                 coreMLPath: "model.mlmodel", weightsPath: "model.safetensors", architecture: NativeArchitecture.identifier)
             try JSONEncoder().encode(artifact).write(to: directory.appendingPathComponent("artifact.json"))
             return artifact
+        }
+
+        func diffuseGenerator(category: (id: String, name: String), label: String, seed: Int, width: Int) throws -> DiffuseGeneratorRun {
+            let runID = UUID().uuidString.lowercased()
+            let folder = project.projectFolder.appendingPathComponent("diffuse-generators/\(runID)", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let weights = folder.appendingPathComponent("weights.safetensors")
+            let coreML = folder.appendingPathComponent("generator.mlmodel")
+            try Data((runID + "-diffuse-weights").utf8).write(to: weights)
+            try Data((runID + "-diffuse-coreml").utf8).write(to: coreML)
+            var settings = DiffuseGeneratorSettings()
+            settings.architectureMode = .singleStep
+            settings.flowVersion = .v24
+            settings.targetMode = .diffuseOnly
+            settings.imageSize = 1024
+            settings.width = width
+            settings.seed = seed
+            let run = DiffuseGeneratorRun(
+                id: runID, projectID: projectID, datasetID: category.id, category: category.name,
+                settings: settings, createdAt: .now, materialCount: 2, sourceImageCount: 2,
+                updates: 10, loss: 0.1,
+                weightsSHA256: try TrainingRunFiles.sha256(weights),
+                coreMLSHA256: try TrainingRunFiles.sha256(coreML),
+                architecture: NativeArchitecture.diffuseFlowUNetV24Identifier,
+                product: NativeModelProduct.diffuseFlowV2.rawValue,
+                sampler: DiffuseFlowV2.v24Identifier,
+                requestedSeed: seed, label: label,
+                epochsCompleted: 1, priorEpochs: 0, priorUpdates: 0,
+                architectureMode: .singleStep, targetMode: .diffuseOnly
+            )
+            let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try encoder.encode(run).write(to: folder.appendingPathComponent("generator.json"), options: .atomic)
+            return run
         }
 
         func classifier(marker: String) async throws -> ModelArtifact {

@@ -57,6 +57,7 @@ extension LoomProject {
             classifierRecord["inputType"] = native.tensorInput ? "multiArray" : "image"
             if native.tensorInput { classifierRecord["inputShape"] = [1, 3, native.height, native.width] }
             var categories: [[String: Any]] = []
+            var includesDiffuseModels = false
             for label in labels {
                 guard let id = label["id"], let categoryName = label["name"] else { throw LoomError("The classifier label format could not be read.") }
                 var models: [[String: Any]] = []
@@ -68,7 +69,32 @@ extension LoomProject {
                     models.append(model)
                 }
                 guard !models.isEmpty else { throw LoomError("Train at least one map model for \(categoryName) before exporting the classifier's datasets.") }
-                categories.append(["id": id, "name": categoryName, "version": version, "models": models])
+                var categoryRecord: [String: Any] = ["id": id, "name": categoryName, "version": version, "models": models]
+                let selectedDiffuse = current.diffusePackageSelections.filter { $0.datasetID == id }
+                if !selectedDiffuse.isEmpty {
+                    let diffuseVersions = try diffuseGeneratorVersions(datasetID: id)
+                    var diffuseRecords: [[String: Any]] = []
+                    for choice in selectedDiffuse {
+                        let cleanName = choice.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !cleanName.isEmpty else {
+                            throw LoomError("Give every selected diffuse model for \(categoryName) a name in Models before exporting.")
+                        }
+                        guard let versionEntry = diffuseVersions.first(where: { $0.id == choice.runID }),
+                              let run = versionEntry.run else {
+                            throw LoomError("A selected diffuse model (\(cleanName)) for \(categoryName) is missing or incomplete. Review it in Models before exporting.")
+                        }
+                        let record = try stageDiffuseGenerator(
+                            run: run, directory: versionEntry.directory, choice: choice,
+                            cleanName: cleanName, destination: stage,
+                            prefix: "diffuse-models/\(id)/\(run.id)",
+                            projectFolder: projectFolder
+                        )
+                        diffuseRecords.append(record)
+                    }
+                    categoryRecord["diffuseModels"] = diffuseRecords
+                    includesDiffuseModels = true
+                }
+                categories.append(categoryRecord)
             }
             if categories.contains(where: { category in
                 (category["models"] as? [[String: Any]])?.contains {
@@ -80,13 +106,15 @@ extension LoomProject {
                 try NativeLicenses.nafNet.write(to: licenses.appendingPathComponent("NAFNet_LICENSE"), atomically: true, encoding: .utf8)
             }
             let files = try packageFiles(stage)
-            let manifest: [String: Any] = ["schema": "texture-loom.package.v1", "id": document.id,
+            let schema = includesDiffuseModels ? "texture-loom.package.v2" : "texture-loom.package.v1"
+            let manifest: [String: Any] = ["schema": schema, "id": document.id,
                 "name": name, "version": version, "classifier": classifierRecord, "categories": categories,
                 "files": files, "createdAt": ISO8601DateFormatter().string(from: .now),
                 "input": ["name": "rgb", "layout": "NCHW", "color": "sRGB", "range": [0, 1]],
                 "normalConvention": "OpenGL"]
             try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted, .sortedKeys])
                 .write(to: stage.appendingPathComponent("manifest.json"), options: .atomic)
+            let diffuseNote = includesDiffuseModels ? "\nSelected category diffuse generator models are included with their display names, descriptions, and default generation parameters (seed -1, steps, size)." : ""
             let card = """
             ---
             library_name: coreml
@@ -98,7 +126,7 @@ extension LoomProject {
             # \(name)
 
             Texture Loom \(version), exported by Loom Factory. The classifier routes images to the matching dataset models.
-            CoreML models are used by Texture Studio. Safetensors weights and architecture descriptors are included for compatible Loom Workshop LoRA training.
+            CoreML models are used by Texture Studio. Safetensors weights and architecture descriptors are included for compatible Loom Workshop LoRA training.\(diffuseNote)
 
             Build integration: supply this .textureloom package to Texture Studio's build. The installed application's base model is immutable.
             Training completion alone does not qualify prediction quality. Review the models on unseen materials before deployment.
@@ -176,6 +204,87 @@ private func stageArtifact(_ artifact: ModelArtifact, destination: URL, prefix: 
     if let weightsPath = artifact.weightsPath {
         record["weightsPath"] = prefix + "/" + URL(fileURLWithPath: weightsPath).lastPathComponent
         record["sha256"] = try fileSHA(artifact.directory.appendingPathComponent(weightsPath))
+    }
+    return record
+}
+private func stageDiffuseGenerator(run: DiffuseGeneratorRun, directory: URL, choice: DiffusePackageSelection,
+                                   cleanName: String, destination: URL, prefix: String,
+                                   projectFolder: URL) throws -> [String: Any] {
+    let owned = try ExperimentalRunFiles.ownedRun(
+        directory, projectFolder: projectFolder, subdirectory: ExperimentalRunFiles.diffuseSubdirectory
+    )
+    let weightsSource = owned.appendingPathComponent("weights.safetensors")
+    let coreMLSource = owned.appendingPathComponent("generator.mlmodel")
+    let descriptorSource = owned.appendingPathComponent("generator.json")
+    for source in [weightsSource, coreMLSource, descriptorSource] {
+        try ManagedArtifactFiles.regularUnlinked(source)
+    }
+    guard try fileSHA(weightsSource) == run.weightsSHA256 else {
+        throw LoomError("The diffuse model weights changed for \(cleanName).")
+    }
+    guard try fileSHA(coreMLSource) == run.coreMLSHA256 else {
+        throw LoomError("The diffuse model Core ML export changed for \(cleanName).")
+    }
+    let isCascaded = run.resolvedArchitectureMode == .cascaded
+    var filesToCopy = ["generator.json", "generator.mlmodel", "weights.safetensors"]
+    let baseContract: (weightsSHA: String, coreMLSHA: String, architecture: String, product: String)?
+    if isCascaded {
+        guard let baseWeightsSHA = run.baseWeightsSHA256,
+              let baseCoreMLSHA = run.baseCoreMLSHA256,
+              let baseArchitecture = run.baseArchitecture,
+              let baseProduct = run.baseProduct else {
+            throw LoomError("The cascaded diffuse model \(cleanName) is missing its Stage 1 base model contract.")
+        }
+        let baseWeightsSource = owned.appendingPathComponent("base-weights.safetensors")
+        let baseCoreMLSource = owned.appendingPathComponent("base.mlmodel")
+        try ManagedArtifactFiles.regularUnlinked(baseWeightsSource)
+        try ManagedArtifactFiles.regularUnlinked(baseCoreMLSource)
+        guard try fileSHA(baseWeightsSource) == baseWeightsSHA else {
+            throw LoomError("The Stage 1 base weights changed for \(cleanName).")
+        }
+        guard try fileSHA(baseCoreMLSource) == baseCoreMLSHA else {
+            throw LoomError("The Stage 1 base Core ML export changed for \(cleanName).")
+        }
+        filesToCopy.append(contentsOf: ["base.mlmodel", "base-weights.safetensors"])
+        baseContract = (baseWeightsSHA, baseCoreMLSHA, baseArchitecture, baseProduct)
+    } else {
+        baseContract = nil
+    }
+    let folder = destination.appendingPathComponent(prefix, isDirectory: true)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    for name in filesToCopy {
+        let source = owned.appendingPathComponent(name)
+        try FileManager.default.copyItem(at: source, to: folder.appendingPathComponent(name))
+    }
+    let settings = run.normalizedSettings
+    var record: [String: Any] = [
+        "id": run.id,
+        "name": cleanName,
+        "description": choice.description.trimmingCharacters(in: .whitespacesAndNewlines),
+        "format": "coreml",
+        "path": "\(prefix)/generator.mlmodel",
+        "weightsPath": "\(prefix)/weights.safetensors",
+        "sha256": run.weightsSHA256,
+        "coremlSha256": run.coreMLSHA256,
+        "architecture": run.architecture,
+        "product": run.product,
+        "sampler": run.sampler,
+        "architectureMode": run.resolvedArchitectureMode.rawValue,
+        "targetMode": run.resolvedTargetMode.rawValue,
+        "defaultSeed": choice.defaultSeed,
+        "defaultSteps": choice.defaultSteps,
+        "defaultSize": choice.defaultSize,
+        "width": settings.width,
+        "blocks": settings.blocks
+    ]
+    if let baseContract {
+        record["refinerWidth"] = settings.refinerWidth
+        record["basePath"] = "\(prefix)/base.mlmodel"
+        record["baseWeightsPath"] = "\(prefix)/base-weights.safetensors"
+        record["baseSha256"] = baseContract.weightsSHA
+        record["baseCoremlSha256"] = baseContract.coreMLSHA
+        record["baseArchitecture"] = baseContract.architecture
+        record["baseProduct"] = baseContract.product
     }
     return record
 }

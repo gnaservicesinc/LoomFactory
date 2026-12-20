@@ -83,12 +83,36 @@ public struct ModelCoverageEntry: Identifiable, Sendable, Equatable {
     public var approvedCount: Int { candidates.filter(\.isApproved).count }
 }
 
+public struct DiffusePackageSelection: Codable, Hashable, Sendable, Identifiable {
+    public let datasetID: String
+    public let runID: String
+    public var name: String
+    public var description: String
+    public var defaultSeed: Int
+    public var defaultSteps: Int
+    public var defaultSize: Int
+
+    public var id: String { "\(datasetID):\(runID)" }
+
+    public init(datasetID: String, runID: String, name: String, description: String = "",
+                defaultSeed: Int = -1, defaultSteps: Int = 32, defaultSize: Int = 1024) {
+        self.datasetID = datasetID
+        self.runID = runID
+        self.name = name
+        self.description = description
+        self.defaultSeed = defaultSeed
+        self.defaultSteps = defaultSteps
+        self.defaultSize = defaultSize
+    }
+}
+
 struct ModelManagement: Codable {
     var schema = "loom-factory-model-management-v1"
     let projectID: String
     var classifierRunID: String?
     var requirements: [Requirement] = []
     var approvals: [Approval] = []
+    var diffuseModels: [DiffusePackageSelection]? = nil
     struct Requirement: Codable { let slot: ModelSlot; let required: Bool }
     struct Approval: Codable {
         let slot: ModelSlot
@@ -147,6 +171,62 @@ extension LoomProject {
         var management = try loadModelManagement()
         management.requirements.removeAll { $0.slot == slot }
         if !required { management.requirements.append(.init(slot: slot, required: false)) }
+        try saveModelManagement(management)
+    }
+
+    public func selectedDiffuseModels() throws -> [DiffusePackageSelection] {
+        try loadModelManagement().diffuseModels ?? []
+    }
+
+    public func setDiffuseModelSelection(datasetID: String, runID: String, selected: Bool,
+                                         name: String? = nil, description: String? = nil,
+                                         defaultSeed: Int? = nil, defaultSteps: Int? = nil, defaultSize: Int? = nil) throws {
+        guard !operationActive else { throw LoomError("Finish or stop the current project operation before changing diffuse models.") }
+        guard !datasetID.isEmpty, !datasetID.contains("\u{0}"), UUID(uuidString: runID) != nil else {
+            throw LoomError("Choose a valid diffuse generator model.")
+        }
+        var management = try loadModelManagement()
+        var models = management.diffuseModels ?? []
+        if selected {
+            let versions = try diffuseGeneratorVersions(datasetID: datasetID)
+            guard let version = versions.first(where: { $0.id == runID }), let run = version.run else {
+                throw LoomError("Choose a completed diffuse generator model from this category.")
+            }
+            let existing = models.first { $0.datasetID == datasetID && $0.runID == runID }
+            let resolvedName = (name ?? existing?.name ?? version.label).trimmingCharacters(in: .whitespacesAndNewlines)
+            let fallbackName = "\(run.category) · \(run.resolvedArchitectureMode.shortName)"
+            let entry = DiffusePackageSelection(
+                datasetID: datasetID,
+                runID: runID,
+                name: resolvedName.isEmpty ? fallbackName : resolvedName,
+                description: (description ?? existing?.description ?? version.notes).trimmingCharacters(in: .whitespacesAndNewlines),
+                defaultSeed: defaultSeed ?? existing?.defaultSeed ?? -1,
+                defaultSteps: max(1, defaultSteps ?? existing?.defaultSteps ?? 32),
+                defaultSize: max(64, defaultSize ?? existing?.defaultSize ?? run.normalizedSettings.imageSize)
+            )
+            models.removeAll { $0.datasetID == datasetID && $0.runID == runID }
+            models.append(entry)
+        } else {
+            models.removeAll { $0.datasetID == datasetID && $0.runID == runID }
+        }
+        management.diffuseModels = models.isEmpty ? nil : models
+        try saveModelManagement(management)
+    }
+
+    public func updateDiffuseModelSelection(datasetID: String, runID: String, name: String, description: String,
+                                            defaultSeed: Int? = nil, defaultSteps: Int? = nil, defaultSize: Int? = nil) throws {
+        guard !operationActive else { throw LoomError("Finish or stop the current project operation before editing diffuse model details.") }
+        var management = try loadModelManagement()
+        var models = management.diffuseModels ?? []
+        guard let index = models.firstIndex(where: { $0.datasetID == datasetID && $0.runID == runID }) else {
+            throw LoomError("Select this diffuse generator model before editing its package name and description.")
+        }
+        models[index].name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        models[index].description = description.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let defaultSeed { models[index].defaultSeed = defaultSeed }
+        if let defaultSteps { models[index].defaultSteps = max(1, defaultSteps) }
+        if let defaultSize { models[index].defaultSize = max(64, defaultSize) }
+        management.diffuseModels = models
         try saveModelManagement(management)
     }
 
@@ -256,13 +336,16 @@ extension LoomProject {
         guard FileManager.default.fileExists(atPath: file.path) else { return ModelManagement(projectID: document.id) }
         try ManagedArtifactFiles.regularUnlinked(file)
         let value = try JSONDecoder().decode(ModelManagement.self, from: Data(contentsOf: file))
+        let diffuseEntries = value.diffuseModels ?? []
         guard value.schema == "loom-factory-model-management-v1", value.projectID == document.id,
               value.classifierRunID.map(TrainingRunFiles.validRunID) ?? true,
               value.requirements.allSatisfy({ $0.slot.isValid && ($0.slot.product != .classifier || $0.required) }),
               Set(value.requirements.map(\.slot)).count == value.requirements.count,
               value.approvals.allSatisfy({ $0.slot.isValid && TrainingRunFiles.validRunID($0.runID) &&
                   $0.fingerprint.count == 64 && $0.fingerprint.allSatisfy { "0123456789abcdef".contains($0) } }),
-              Set(value.approvals.map(\.runID)).count == value.approvals.count else {
+              Set(value.approvals.map(\.runID)).count == value.approvals.count,
+              diffuseEntries.allSatisfy({ !$0.datasetID.isEmpty && !$0.datasetID.contains("\u{0}") && UUID(uuidString: $0.runID) != nil && $0.defaultSteps >= 1 && $0.defaultSize >= 64 }),
+              Set(diffuseEntries.map(\.id)).count == diffuseEntries.count else {
             throw LoomError("The saved model management settings do not belong to this source project.")
         }
         return value

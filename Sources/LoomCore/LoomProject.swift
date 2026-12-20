@@ -124,10 +124,12 @@ public actor LoomProject {
             DatasetCategory(id: $0.id, name: $0.name, imageCount: 0, verifiedCount: 0, pairCounts: [:])
         }).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         let artifacts = try loadArtifacts(), checkpoints = try loadCheckpoints()
+        let diffuseSelections = try loadModelManagement().diffuseModels ?? []
         return ProjectSnapshot(sourceURL: sourceFolder, projectID: document.id, settings: document.settings,
             images: images, datasets: allDatasets, artifacts: artifacts, checkpoints: checkpoints,
             modelVersions: try loadModelVersions(artifacts: artifacts, checkpoints: checkpoints),
-            modelCoverage: try loadModelCoverage(datasets: allDatasets, artifacts: artifacts, checkpoints: checkpoints), closedCategories: closed)
+            modelCoverage: try loadModelCoverage(datasets: allDatasets, artifacts: artifacts, checkpoints: checkpoints),
+            closedCategories: closed, diffusePackageSelections: diffuseSelections)
     }
 
     public func updateSettings(_ settings: ProjectSettings) throws {

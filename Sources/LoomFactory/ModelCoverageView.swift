@@ -148,6 +148,7 @@ struct ModelCoverageView: View {
                             if let classifier = matchingEntries.first(where: { $0.slot.product == .classifier }) {
                                 sharedClassifier(classifier)
                             }
+                            diffuseModelsSection
                         }.padding(12)
                     }.frame(minHeight: 150, idealHeight: 210)
                         .accessibilityIdentifier("coverage.groups")
@@ -333,6 +334,48 @@ struct ModelCoverageView: View {
             }.frame(maxWidth: .infinity, alignment: .leading)
             coverageCell(entry).frame(width: 245)
         }.padding(.top, 6)
+    }
+
+    @ViewBuilder private var diffuseModelsSection: some View {
+        let datasets = model.snapshot?.datasets ?? []
+        let filteredDatasets = datasets.filter { dataset in
+            search.isEmpty ||
+                dataset.name.localizedCaseInsensitiveContains(search) ||
+                "diffuse".localizedCaseInsensitiveContains(search)
+        }
+        let hasAnyDiffuse = filteredDatasets.contains { !model.completedDiffuseVersions(datasetID: $0.id).isEmpty }
+        if !filteredDatasets.isEmpty && hasAnyDiffuse {
+            Divider().padding(.vertical, 4)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Label("Diffuse generator models", systemImage: "photo.artframe").font(.callout.weight(.semibold))
+                    Spacer()
+                    Text("\(model.diffusePackageSelections.count) selected for package")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Text("Select one or more completed diffuse models per category to include in Texture Loom. Name each model and add a description.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                ForEach(filteredDatasets) { dataset in
+                    let versions = model.completedDiffuseVersions(datasetID: dataset.id)
+                    if !versions.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(dataset.name).font(.callout.weight(.medium))
+                            ForEach(versions) { version in
+                                DiffusePackageModelRow(
+                                    model: model,
+                                    datasetID: dataset.id,
+                                    version: version,
+                                    selection: model.diffusePackageSelection(datasetID: dataset.id, runID: version.id)
+                                )
+                            }
+                        }
+                        .padding(10)
+                        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 9))
+                        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Color.primary.opacity(0.08)))
+                    }
+                }
+            }.accessibilityIdentifier("coverage.diffuseModels")
+        }
     }
 
     private func requirementDetail(_ entry: ModelCoverageEntry) -> some View {
@@ -556,5 +599,110 @@ struct ModelCoverageCandidateRow: View {
         }.padding(13).frame(maxWidth: .infinity, alignment: .leading)
             .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 9))
             .accessibilityIdentifier("coverage.candidate.\(candidate.id)")
+    }
+}
+
+struct DiffusePackageModelRow: View {
+    @Bindable var model: FactoryModel
+    let datasetID: String
+    let version: DiffuseGeneratorVersion
+    let selection: DiffusePackageSelection?
+
+    @State private var name = ""
+    @State private var descriptionText = ""
+
+    private var isSelected: Bool { selection != nil }
+    private var defaultName: String {
+        if !version.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return version.label
+        }
+        return "\(version.category) · \(version.run?.resolvedArchitectureMode.shortName ?? "Diffuse")"
+    }
+    private var isDirty: Bool {
+        guard let selection else { return false }
+        return name.trimmingCharacters(in: .whitespacesAndNewlines) != selection.name ||
+            descriptionText.trimmingCharacters(in: .whitespacesAndNewlines) != selection.description
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 10) {
+                Toggle(isOn: Binding(
+                    get: { isSelected },
+                    set: { enabled in
+                        model.setDiffusePackageModelSelected(
+                            datasetID: datasetID,
+                            runID: version.id,
+                            selected: enabled,
+                            name: enabled ? (name.isEmpty ? defaultName : name) : nil,
+                            description: enabled ? (descriptionText.isEmpty ? version.notes : descriptionText) : nil
+                        )
+                    }
+                )) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(isSelected && !(selection?.name.isEmpty ?? true) ? (selection?.name ?? defaultName) : defaultName)
+                            .font(.callout.weight(.semibold))
+                        Text(summaryText)
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .toggleStyle(.checkbox)
+                .disabled(model.busy)
+                .accessibilityIdentifier("coverage.diffuse.toggle.\(version.id)")
+                Spacer()
+                if isSelected {
+                    FactoryStatus(text: "In package", symbol: "shippingbox.fill", color: .accentColor)
+                }
+            }
+            if isSelected {
+                VStack(alignment: .leading, spacing: 6) {
+                    TextField("Model name for Texture Studio", text: $name)
+                        .textFieldStyle(.roundedBorder)
+                        .disabled(model.busy)
+                        .accessibilityIdentifier("coverage.diffuse.name.\(version.id)")
+                    TextField("Description (shown under the button in Texture Studio)", text: $descriptionText)
+                        .textFieldStyle(.roundedBorder)
+                        .disabled(model.busy)
+                        .accessibilityIdentifier("coverage.diffuse.description.\(version.id)")
+                    HStack {
+                        Text("Run \(version.id.prefix(8)) · defaults: seed -1, \(selection?.defaultSteps ?? 32) steps, \(selection?.defaultSize ?? version.settings.imageSize) px")
+                            .font(.caption2).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Save") {
+                            model.updateDiffusePackageModelMetadata(
+                                datasetID: datasetID,
+                                runID: version.id,
+                                name: name,
+                                description: descriptionText
+                            )
+                        }
+                        .controlSize(.small)
+                        .disabled(model.busy || !isDirty || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .accessibilityIdentifier("coverage.diffuse.save.\(version.id)")
+                    }
+                }
+                .padding(.leading, 22)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(isSelected ? Color.accentColor.opacity(0.08) : Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 8))
+        .onAppear(perform: syncFields)
+        .onChange(of: selection?.id) { syncFields() }
+        .onChange(of: selection?.name) { syncFields() }
+        .onChange(of: selection?.description) { syncFields() }
+    }
+
+    private func syncFields() {
+        name = selection?.name ?? defaultName
+        descriptionText = selection?.description ?? version.notes
+    }
+
+    private var summaryText: String {
+        let mode = version.run?.resolvedArchitectureMode.shortName ?? version.settings.architectureMode.shortName
+        let target = version.run?.resolvedTargetMode.shortName ?? version.settings.targetMode.shortName
+        let epochs = version.totalEpochsCompleted
+        let size = version.settings.imageSize
+        return "\(mode) · \(target) · \(size) px · \(epochs.formatted()) \(epochs == 1 ? "epoch" : "epochs")"
     }
 }

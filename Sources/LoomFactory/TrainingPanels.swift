@@ -837,6 +837,7 @@ struct PackagePanel: View {
                 Text("\(version.datasetName) · \(version.map.displayName) · \(ModelVersionPresentation.title(version))")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
+            diffuseModelsSummary
             FactoryActionButton(title: model.hasIncompleteCoverage ? "Export Partial Texture Loom" : "Export Texture Loom", symbol: "shippingbox", prominent: true) { model.exportPackage() }
                 .disabled(model.busy || model.classifier == nil || (model.snapshot?.artifacts.filter { $0.kind == "map" }.isEmpty ?? true) ||
                           model.settings.modelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.settings.modelVersion.isEmpty)
@@ -852,6 +853,50 @@ struct PackagePanel: View {
                 .disabled(model.busy || model.exportedPackage == nil || model.settings.huggingFaceRepository.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             if let url = model.publishedURL { Link("Open on Hugging Face", destination: url).font(.caption) }
         }
+    }
+
+    @ViewBuilder private var diffuseModelsSummary: some View {
+        if !model.diffusePackageSelections.isEmpty {
+            Divider()
+            HStack {
+                Text("Included diffuse models").foregroundStyle(.secondary)
+                Spacer()
+                Text(model.diffusePackageSelections.count.formatted()).fontWeight(.semibold)
+            }.font(.callout)
+            ForEach(model.selectedDiffuseDatasetGroups) { group in
+                diffuseGroupRow(group)
+            }
+        }
+    }
+
+    private func diffuseGroupRow(_ group: FactoryModel.SelectedDiffuseGroup) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(group.name).font(.caption.weight(.semibold))
+            ForEach(group.selections) { choice in
+                diffuseChoiceRow(choice)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func diffuseChoiceRow(_ choice: DiffusePackageSelection) -> some View {
+        let isAvailable = model.completedDiffuseVersions(datasetID: choice.datasetID).contains { $0.id == choice.runID }
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Text(choice.name.isEmpty ? "Unnamed model" : choice.name)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(isAvailable && !choice.name.isEmpty ? Color.primary : Color.orange)
+                if !isAvailable {
+                    Text("(missing)").font(.caption2).foregroundStyle(.red)
+                }
+            }
+            if !choice.description.isEmpty {
+                Text(choice.description)
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.leading, 8)
     }
 
     private func labeledField(_ title: String, text: Binding<String>, prompt: String) -> some View {

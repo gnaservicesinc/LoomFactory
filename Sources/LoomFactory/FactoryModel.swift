@@ -316,6 +316,34 @@ final class FactoryModel {
         selectedModelVersions.filter { $0.artifact?.weightsPath != nil }
     }
     var activeMapVersions: [ModelVersion] { snapshot?.modelVersions.filter { $0.isActive && $0.artifact != nil } ?? [] }
+    var diffusePackageSelections: [DiffusePackageSelection] { snapshot?.diffusePackageSelections ?? [] }
+    func completedDiffuseVersions(datasetID: String) -> [DiffuseGeneratorVersion] {
+        generatorVersions.filter { $0.datasetID == datasetID && $0.run != nil }
+    }
+    func diffusePackageSelection(datasetID: String, runID: String) -> DiffusePackageSelection? {
+        diffusePackageSelections.first { $0.datasetID == datasetID && $0.runID == runID }
+    }
+    struct SelectedDiffuseGroup: Identifiable {
+        let datasetID: String
+        let name: String
+        let selections: [DiffusePackageSelection]
+        var id: String { datasetID }
+    }
+    var selectedDiffuseDatasetGroups: [SelectedDiffuseGroup] {
+        let datasets = snapshot?.datasets ?? []
+        let grouped = Dictionary(grouping: diffusePackageSelections, by: \.datasetID)
+        return grouped.keys.compactMap { datasetID -> SelectedDiffuseGroup? in
+            guard let items = grouped[datasetID], !items.isEmpty else { return nil }
+            let name = datasets.first { $0.id == datasetID }?.name
+                ?? generatorVersions.first { $0.datasetID == datasetID }?.category
+                ?? datasetID
+            return SelectedDiffuseGroup(
+                datasetID: datasetID,
+                name: name,
+                selections: items.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            )
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
     var continuableModelVersions: [ModelVersion] {
         effectiveStartMode == .exportedModel ? exportedModelVersions : selectedModelVersions.filter { $0.checkpoint != nil }
     }
@@ -1616,6 +1644,26 @@ final class FactoryModel {
         }
     }
 
+    func setDiffusePackageModelSelected(datasetID: String, runID: String, selected: Bool,
+                                        name: String? = nil, description: String? = nil) {
+        saveReview { [weak self] project in
+            try await project.setDiffuseModelSelection(
+                datasetID: datasetID, runID: runID, selected: selected,
+                name: name, description: description
+            )
+            self?.invalidateExportedPackage()
+        }
+    }
+
+    func updateDiffusePackageModelMetadata(datasetID: String, runID: String, name: String, description: String) {
+        saveReview { [weak self] project in
+            try await project.updateDiffuseModelSelection(
+                datasetID: datasetID, runID: runID, name: name, description: description
+            )
+            self?.invalidateExportedPackage()
+        }
+    }
+
     func useGeneratorCheckpointAsModel(_ version: DiffuseGeneratorVersion, checkpointID: String? = nil) {
         guard !version.checkpointVersions.isEmpty else { return }
         let current = generation
@@ -2410,7 +2458,8 @@ final class FactoryModel {
         guard generation == current, adoptionSerial == expectedAdoption else { return }
         let previousModels = Set(snapshot?.modelVersions.filter { $0.isActive }.map(\.id) ?? [])
         let currentModels = Set(value.modelVersions.filter { $0.isActive }.map(\.id))
-        if snapshot != nil, previousModels != currentModels || snapshot?.modelCoverage != value.modelCoverage { invalidateExportedPackage() }
+        if snapshot != nil, previousModels != currentModels || snapshot?.modelCoverage != value.modelCoverage ||
+            snapshot?.diffusePackageSelections != value.diffusePackageSelections { invalidateExportedPackage() }
         if generatorVersions != prepared.2 {
             generatorVersions = prepared.2
             generatorRuns = prepared.2.compactMap(\.run)
@@ -2433,7 +2482,8 @@ final class FactoryModel {
         if snapshot?.sourceURL != value.sourceURL || snapshot?.settings != value.settings ||
            imagesChanged || snapshot?.datasets != value.datasets || snapshot?.artifacts != value.artifacts ||
            snapshot?.checkpoints != value.checkpoints || snapshot?.modelVersions != value.modelVersions ||
-           snapshot?.modelCoverage != value.modelCoverage || snapshot?.closedCategories != value.closedCategories {
+           snapshot?.modelCoverage != value.modelCoverage || snapshot?.closedCategories != value.closedCategories ||
+           snapshot?.diffusePackageSelections != value.diffusePackageSelections {
             snapshot = value
             refreshTestOriginalMap()
         }
