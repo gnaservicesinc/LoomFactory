@@ -129,6 +129,42 @@ final class NativeHubPublisherTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(HubMockProtocol.script.remaining, 0)
     }
 
+    func testPublishFilesUploadsManifestAndModelCardTogether() async throws {
+        let modelBytes = Data("coreml-stub-bytes".utf8)
+        let modelURL = FileManager.default.temporaryDirectory.appendingPathComponent("hub-model-" + UUID().uuidString + ".mlmodel")
+        try modelBytes.write(to: modelURL)
+        defer { try? FileManager.default.removeItem(at: modelURL) }
+        let manifest = Data("{\"schema\":\"texture-loom-hf-manifest-v1\"}".utf8)
+        let readme = Data("# Texture Loom\n".utf8)
+        HubMockProtocol.script.configure([
+            .init("GET", "/api/whoami-v2", json: ["name": "native-test"]),
+            .init("POST", "/api/repos/create", status: 409, json: ["error": "Already exists"]),
+            .init("GET", "/api/models/native-test/Texture-Loom", json: ["id": "native-test/Texture-Loom"]),
+            .init("POST", "/api/models/native-test/Texture-Loom/preupload/main", json: ["files": [
+                ["path": "maps/bricks/normal/r1/model.mlmodel", "uploadMode": "regular", "shouldIgnore": false],
+                ["path": "manifest.json", "uploadMode": "regular", "shouldIgnore": false],
+                ["path": "README.md", "uploadMode": "regular", "shouldIgnore": false]]]),
+            .init("POST", "/api/models/native-test/Texture-Loom/commit/main", json: ["commitOid": "abc456", "commitUrl": "https://huggingface.co/native-test/Texture-Loom/commit/abc456"], check: { _, body in
+                let lines = try body.split(separator: 10).map { try JSONSerialization.jsonObject(with: Data($0)) as! [String: Any] }
+                XCTAssertEqual(lines.count, 4)
+                let paths = lines.dropFirst().compactMap { ($0["value"] as? [String: String])?["path"] }
+                XCTAssertEqual(Set(paths), ["maps/bricks/normal/r1/model.mlmodel", "manifest.json", "README.md"])
+            })
+        ])
+        let session = session(); defer { session.invalidateAndCancel() }
+        let url = try await NativeHubPublisher.publishFiles(
+            fileEntries: [(path: "maps/bricks/normal/r1/model.mlmodel", file: modelURL)],
+            byteEntries: [(path: "manifest.json", data: manifest), (path: "README.md", data: readme)],
+            repository: "native-test/Texture-Loom",
+            commitSummary: "Test approved models",
+            commitDescription: "Unit test",
+            token: "test-only-token", session: session, progress: { _ in }
+        )
+        XCTAssertEqual(url.absoluteString, "https://huggingface.co/native-test/Texture-Loom")
+        XCTAssertEqual(HubMockProtocol.script.remaining, 0)
+        XCTAssertEqual(NativeHubPublisher.officialRepository, "alastandy/Texture-Loom")
+    }
+
     private func fixture(_ bytes: Data) throws -> URL {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("native-hub-" + UUID().uuidString + ".textureloom")
         try bytes.write(to: file); return file

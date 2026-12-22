@@ -2224,6 +2224,19 @@ final class FactoryModel {
         }
     }
 
+    func publishApprovedModels() {
+        guard !busy, project != nil else { return }
+        let configured = settings.huggingFaceRepository.trimmingCharacters(in: .whitespacesAndNewlines)
+        let repository = configured.isEmpty ? NativeHubPublisher.officialRepository : configured
+        let current = generation
+        let onProgress = progressHandler()
+        perform("Publishing Approved Models to HF", clearEvents: true) { [weak self] project in
+            let url = try await project.publishApprovedModels(repository: repository, progress: onProgress)
+            guard let self, self.generation == current else { return }
+            self.publishedURL = url
+        }
+    }
+
     var hasSaveableTrainingCheckpoint: Bool {
         isTraining && (lastCheckpointDirectory != nil
             || ((trainingProgress.map { $0.completedSteps > ($0.priorSteps ?? 0) } ?? false)))

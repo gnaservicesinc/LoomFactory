@@ -55,7 +55,7 @@ public struct ProjectSettings: Codable, Sendable, Equatable {
         set { missingMapsSettings = newValue }
     }
     public init(modelName: String = "Texture Loom", modelVersion: String = "1.0.0",
-                huggingFaceRepository: String = "", training: TrainingSettings = .init()) {
+                huggingFaceRepository: String = NativeHubPublisher.officialRepository, training: TrainingSettings = .init()) {
         self.modelName = modelName; self.modelVersion = modelVersion
         self.huggingFaceRepository = huggingFaceRepository; self.training = training
     }

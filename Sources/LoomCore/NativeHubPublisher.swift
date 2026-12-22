@@ -6,6 +6,9 @@ import LoomNative
 /// Protocol references: huggingface_hub/_commit_api.py and huggingface_hub/lfs.py.
 /// No credential is written into the source project, an upload file or a log.
 public enum NativeHubPublisher {
+    /// Default official Hugging Face model registry repository for Texture Loom.
+    public static let officialRepository = "alastandy/Texture-Loom"
+
     public static func publish(package: URL, repository: String,
                                progress: @escaping @Sendable (TrainingEvent) -> Void) async throws -> URL {
         let token = try authenticationToken(environment: ProcessInfo.processInfo.environment)
@@ -15,6 +18,23 @@ public enum NativeHubPublisher {
         let session = URLSession(configuration: configuration, delegate: HubRedirectDelegate(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         return try await publish(package: package, repository: repository, token: token, session: session, progress: progress)
+    }
+
+    public static func publishFiles(fileEntries: [(path: String, file: URL)],
+                                    byteEntries: [(path: String, data: Data)],
+                                    repository: String,
+                                    commitSummary: String = "Publish approved Texture Loom models",
+                                    commitDescription: String = "Incremental approved model files, manifest, and model cards exported by Loom Factory.",
+                                    progress: @escaping @Sendable (TrainingEvent) -> Void) async throws -> URL {
+        let token = try authenticationToken(environment: ProcessInfo.processInfo.environment)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 120
+        configuration.timeoutIntervalForResource = 24 * 60 * 60
+        let session = URLSession(configuration: configuration, delegate: HubRedirectDelegate(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        return try await publishFiles(fileEntries: fileEntries, byteEntries: byteEntries, repository: repository,
+                                      commitSummary: commitSummary, commitDescription: commitDescription,
+                                      token: token, session: session, progress: progress)
     }
 
     static func authenticationToken(environment: [String: String], home: URL = FileManager.default.homeDirectoryForCurrentUser) throws -> String {
@@ -39,16 +59,37 @@ public enum NativeHubPublisher {
 
     static func publish(package: URL, repository: String, token: String, session: URLSession,
                         progress: @escaping @Sendable (TrainingEvent) -> Void) async throws -> URL {
+        let resolved = package.standardizedFileURL.resolvingSymlinksInPath()
+        guard package.isFileURL, resolved.pathExtension == "textureloom",
+              (try resolved.resourceValues(forKeys: [.isRegularFileKey])).isRegularFile == true else {
+            throw LoomError("Export a Texture Loom package before publishing it.")
+        }
+        let card = Data("# Texture Loom\n\nA complete classifier and material-model package created with Loom Factory. Download TextureLoom.textureloom for Texture Studio build integration.\n".utf8)
+        return try await publishFiles(
+            fileEntries: [(path: "TextureLoom.textureloom", file: resolved)],
+            byteEntries: [(path: "README.md", data: card)],
+            repository: repository,
+            commitSummary: "Publish Texture Loom package",
+            commitDescription: "Package and model card exported by Loom Factory.",
+            token: token, session: session, progress: progress
+        )
+    }
+
+    static func publishFiles(fileEntries: [(path: String, file: URL)],
+                             byteEntries: [(path: String, data: Data)],
+                             repository: String,
+                             commitSummary: String,
+                             commitDescription: String,
+                             token: String, session: URLSession,
+                             progress: @escaping @Sendable (TrainingEvent) -> Void) async throws -> URL {
         let components = repository.split(separator: "/", omittingEmptySubsequences: false)
         guard components.count == 2, components.allSatisfy({ component in
             !component.isEmpty && component.count <= 96 && !component.hasPrefix(".") && !component.hasPrefix("-") &&
             !component.hasSuffix(".") && !component.hasSuffix("-") && !component.contains("..") && !component.contains("--") &&
             component.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "._-".contains($0)) }
         }) else { throw LoomError("Use a Hugging Face repository name such as your-account/Texture-Loom.") }
-        let resolved = package.standardizedFileURL.resolvingSymlinksInPath()
-        guard package.isFileURL, resolved.pathExtension == "textureloom",
-              (try resolved.resourceValues(forKeys: [.isRegularFileKey])).isRegularFile == true else {
-            throw LoomError("Export a Texture Loom package before publishing it.")
+        guard !fileEntries.isEmpty || !byteEntries.isEmpty else {
+            throw LoomError("There are no model files to publish.")
         }
         try Task.checkCancellation()
         progress(.init(type: "publish", message: "Checking your Hugging Face sign-in…"))
@@ -63,11 +104,20 @@ public enum NativeHubPublisher {
             _ = try await client.json(path: "/api/models/" + repository, method: "GET")
         } else { try client.requireSuccess(create.response, operation: "create the repository") }
 
-        let card = Data("# Texture Loom\n\nA complete classifier and material-model package created with Loom Factory. Download TextureLoom.textureloom for Texture Studio build integration.\n".utf8)
-        progress(.init(type: "publish", message: "Checking the exported package bytes…"))
-        let task = Task.detached(priority: .userInitiated) { try HubFile(path: "TextureLoom.textureloom", source: .file(resolved)) }
-        let archive = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
-        let files = [archive, try HubFile(path: "README.md", source: .bytes(card))]
+        progress(.init(type: "publish", message: "Preparing \(fileEntries.count + byteEntries.count) file(s) for upload…"))
+        let task = Task.detached(priority: .userInitiated) {
+            var built: [HubFile] = []
+            for entry in fileEntries {
+                try Task.checkCancellation()
+                built.append(try HubFile(path: entry.path, source: .file(entry.file.standardizedFileURL.resolvingSymlinksInPath())))
+            }
+            for entry in byteEntries {
+                try Task.checkCancellation()
+                built.append(try HubFile(path: entry.path, source: .bytes(entry.data)))
+            }
+            return built
+        }
+        let files = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
         let preupload = try await client.json(path: "/api/models/" + repository + "/preupload/main", method: "POST",
             body: ["files": files.map { ["path": $0.path, "sample": $0.sample.base64EncodedString(), "size": $0.size] as [String: Any] }])
         guard let entries = preupload["files"] as? [[String: Any]], entries.count == files.count else {
@@ -82,37 +132,54 @@ public enum NativeHubPublisher {
             }
             modes[path] = mode
         }
-        progress(.init(type: "publish", message: "Uploading the Texture Loom package…", progress: 0.05))
-        for file in files where modes[file.path] == "lfs" {
+        let lfsFiles = files.filter { modes[$0.path] == "lfs" }
+        if !lfsFiles.isEmpty {
+            progress(.init(type: "publish", message: "Uploading \(lfsFiles.count) large file(s)…", progress: 0.05))
             let batch = try await client.json(path: "/" + repository + ".git/info/lfs/objects/batch", method: "POST",
                 body: ["operation": "upload", "transfers": ["basic", "multipart"], "hash_algo": "sha256",
-                    "ref": ["name": "main"], "objects": [["oid": file.sha256, "size": file.size]]],
+                    "ref": ["name": "main"], "objects": lfsFiles.map { ["oid": $0.sha256, "size": $0.size] as [String: Any] }],
                 contentType: "application/vnd.git-lfs+json")
-            guard let objects = batch["objects"] as? [[String: Any]], objects.count == 1,
-                  let object = objects.first, object["oid"] as? String == file.sha256,
-                  (object["size"] as? NSNumber)?.uint64Value == file.size, object["error"] == nil else {
+            guard let objects = batch["objects"] as? [[String: Any]], objects.count == lfsFiles.count else {
                 throw LoomError("Hugging Face could not prepare the large-file upload.")
             }
-            if let actions = object["actions"] as? [String: Any] {
-                guard let upload = actions["upload"] as? [String: Any] else { throw LoomError("The large-file upload instructions are incomplete.") }
-                try await client.upload(file: file, action: upload, progress: progress)
-                if let verify = actions["verify"] as? [String: Any] {
-                    let url = try client.actionURL(verify)
-                    let headers = (verify["header"] as? [String: String]) ?? [:]
-                    let result = try await client.request(url: url, method: "POST", body: ["oid": file.sha256, "size": file.size],
-                        headers: headers, authenticated: url.host == "huggingface.co")
-                    try client.requireSuccess(result.response, operation: "verify the large-file upload")
+            var objectsByOID: [String: [String: Any]] = [:]
+            for object in objects {
+                guard let oid = object["oid"] as? String, object["error"] == nil else {
+                    throw LoomError("Hugging Face could not prepare the large-file upload.")
+                }
+                objectsByOID[oid] = object
+            }
+            var seenOIDs = Set<String>()
+            for (index, file) in lfsFiles.enumerated() {
+                guard let object = objectsByOID[file.sha256],
+                      (object["size"] as? NSNumber)?.uint64Value == file.size else {
+                    throw LoomError("Hugging Face could not prepare the large-file upload.")
+                }
+                if seenOIDs.contains(file.sha256) { continue }
+                seenOIDs.insert(file.sha256)
+                if let actions = object["actions"] as? [String: Any] {
+                    guard let upload = actions["upload"] as? [String: Any] else { throw LoomError("The large-file upload instructions are incomplete.") }
+                    progress(.init(type: "publish", message: "Uploading \(file.path) (\(index + 1)/\(lfsFiles.count))…",
+                                   progress: 0.05 + 0.78 * Double(index) / Double(max(1, lfsFiles.count))))
+                    try await client.upload(file: file, action: upload, progress: progress)
+                    if let verify = actions["verify"] as? [String: Any] {
+                        let url = try client.actionURL(verify)
+                        let headers = (verify["header"] as? [String: String]) ?? [:]
+                        let result = try await client.request(url: url, method: "POST", body: ["oid": file.sha256, "size": file.size],
+                            headers: headers, authenticated: url.host == "huggingface.co")
+                        try client.requireSuccess(result.response, operation: "verify the large-file upload")
+                    }
                 }
             }
         }
         try Task.checkCancellation()
-        progress(.init(type: "publish", message: "Checking package integrity before publishing…", progress: 0.85))
-        try archive.verifyUnchanged()
+        progress(.init(type: "publish", message: "Checking file integrity before publishing…", progress: 0.85))
+        for file in files { try file.verifyUnchanged() }
         let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("loom-hub-commit-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: temporary) }
-        try writeCommit(files: files, modes: modes, to: temporary)
-        try archive.verifyUnchanged()
-        progress(.init(type: "publish", message: "Saving the package and model card on Hugging Face…", progress: 0.9))
+        try writeCommit(files: files, modes: modes, summary: commitSummary, description: commitDescription, to: temporary)
+        for file in files { try file.verifyUnchanged() }
+        progress(.init(type: "publish", message: "Saving models and model cards on Hugging Face…", progress: 0.9))
         var request = client.urlRequest(url: URL(string: "https://huggingface.co/api/models/" + repository + "/commit/main")!, method: "POST", authenticated: true)
         request.setValue("application/x-ndjson", forHTTPHeaderField: "Content-Type")
         let committed = try await client.upload(request: request, from: temporary)
@@ -125,14 +192,15 @@ public enum NativeHubPublisher {
         return URL(string: "https://huggingface.co/" + repository)!
     }
 
-    private static func writeCommit(files: [HubFile], modes: [String: String], to destination: URL) throws {
+    private static func writeCommit(files: [HubFile], modes: [String: String],
+                                    summary: String, description: String, to destination: URL) throws {
         guard FileManager.default.createFile(atPath: destination.path, contents: nil) else { throw LoomError("The upload payload could not be prepared.") }
         let output = try FileHandle(forWritingTo: destination); defer { try? output.close() }
         func line(_ value: [String: Any]) throws {
             var bytes = try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]); bytes.append(10)
             try output.write(contentsOf: bytes)
         }
-        try line(["key": "header", "value": ["summary": "Publish Texture Loom package", "description": "Package and model card exported by Loom Factory."]])
+        try line(["key": "header", "value": ["summary": summary, "description": description]])
         for file in files {
             try Task.checkCancellation()
             if modes[file.path] == "lfs" {

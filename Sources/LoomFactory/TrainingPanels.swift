@@ -847,7 +847,10 @@ struct PackagePanel: View {
                 }.buttonStyle(.plain).foregroundStyle(.green)
             }
             Divider()
-            labeledField("Hugging Face repository", text: $model.settings.huggingFaceRepository, prompt: "Account/Texture-Loom")
+            labeledField("Hugging Face repository", text: $model.settings.huggingFaceRepository, prompt: NativeHubPublisher.officialRepository)
+            Button("Push Approved Models to HF", systemImage: "icloud.and.arrow.up") { model.publishApprovedModels() }
+                .frame(maxWidth: .infinity).buttonStyle(.borderedProminent).controlSize(.large)
+                .disabled(model.busy || model.activeMapVersions.isEmpty)
             Button("Publish Exported Package", systemImage: "arrow.up.circle") { model.publishPackage() }
                 .frame(maxWidth: .infinity).buttonStyle(.bordered).controlSize(.large)
                 .disabled(model.busy || model.exportedPackage == nil || model.settings.huggingFaceRepository.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
