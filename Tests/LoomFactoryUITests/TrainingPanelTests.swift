@@ -264,6 +264,55 @@ struct TrainingPanelTests {
         #expect(model.settings.training.epochs == 15)
     }
 
+    @Test @MainActor
+    func continuingRandomSeedRunAutoFillsResolvedSeedAndFreshResetsToNegativeOne() async throws {
+        let fixture = try TrainingPanelFixture()
+        defer { fixture.remove() }
+        let model = FactoryModel(rememberSourceFolder: false)
+        try await load(model, source: fixture.source)
+        let snapshot = try #require(model.snapshot)
+        let dataset = try #require(snapshot.datasets.first)
+        model.selectedDatasetID = dataset.id
+        let directory = fixture.source.appendingPathComponent(".loom-factory/runs/random-seed-depth", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let checkpoint: [String: Any] = [
+            "schema": "loom-factory-checkpoint-v1", "project_id": snapshot.projectID,
+            "kind": "map", "dataset_id": dataset.id, "map": "depth",
+            "architecture": "loom-factory-material-residual-v1",
+            "architecture_config": ["id": "loom-factory-material-residual-v1", "width": 24, "blocks": 2],
+            "settings": ["image_size": 256, "exaggerate_features": false,
+                "optimizer": "adamw", "learning_rate": 0.0002, "epochs": 5, "batch_size": 1,
+                "gradient_accumulation_steps": 1, "flip_crops": false, "rotate_crops": false,
+                "crop_refresh": "per_epoch", "augmentation_refresh": "per_epoch", "source_resolution_levels": 1,
+                "validation_fraction": 0.0, "validation_seed": 42, "seed": 12345, "requested_seed": -1,
+                "lr_schedule": "constant", "warmup_epochs": 0, "minimum_lr_ratio": 0.1,
+                "early_stopping_patience": 0, "checkpoint_every_epochs": 1],
+            "epochs_completed": 2, "status": "cancelled"
+        ]
+        try JSONSerialization.data(withJSONObject: checkpoint).write(to: directory.appendingPathComponent("checkpoint.json"))
+        try Data([0]).write(to: directory.appendingPathComponent("checkpoint.safetensors"))
+        await model.pollFolder()
+        let version = try #require(model.selectedModelVersions.first)
+        #expect(model.settings.training.seed == -1)
+
+        model.continueModelVersion(version, source: .checkpoint)
+        #expect(model.settings.training.seed == 12345)
+        #expect(model.effectiveTrainingSettings.seed == 12345)
+
+        // User can override with -1 for a fresh random seed when continuing.
+        model.settings.training.seed = -1
+        #expect(model.effectiveTrainingSettings.seed == -1)
+
+        // Restoring saved settings brings back the resolved seed from the first run.
+        model.restoreSelectedTrainingSettings()
+        #expect(model.settings.training.seed == 12345)
+
+        // Switching back to a new model resets the default seed to -1.
+        model.setTrainingStartMode(.fresh)
+        #expect(model.settings.training.seed == -1)
+        #expect(model.effectiveTrainingSettings.seed == -1)
+    }
+
     @Test
     func progressMeasurementsSurviveStatusAndCheckpointEvents() {
         let metrics = TrainingRunMetrics(events: [

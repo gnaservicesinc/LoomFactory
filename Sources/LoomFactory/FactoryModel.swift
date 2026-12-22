@@ -876,7 +876,10 @@ final class FactoryModel {
 
     func setTrainingStartMode(_ mode: FactoryTrainingStartMode) {
         trainingScalarLossOverride = nil
-        if mode == .fresh { settings.training.useFullResolutionForFreshRun(map: selectedMap) }
+        if mode == .fresh {
+            settings.training.useFullResolutionForFreshRun(map: selectedMap)
+            settings.training.seed = -1
+        }
         trainingStartMode = mode == .fresh ? .checkpoint : mode
         settings.training.continueLatestWeights = mode != .fresh
         selectedTrainingVersionID = ""
@@ -896,7 +899,7 @@ final class FactoryModel {
         trainingScalarLossOverride = nil
         guard continuingTraining, let saved = selectedTrainingVersion?.savedSettings else { return }
         var restored = saved
-        restored.seed = saved.requestedSeed ?? saved.seed
+        // Auto-fill the resolved seed from the first run so continued training resumes with it unless overridden.
         restored.continueLatestWeights = true
         settings.training = restored
     }
@@ -1618,8 +1621,11 @@ final class FactoryModel {
         selectedGeneratorContinueID = ""
         if mode != .fresh {
             restoreSelectedGeneratorSettings()
-        } else if !DiffuseGeneratorFlowVersion.selectableCases.contains(generatorSettings.flowVersion) {
-            generatorSettings.flowVersion = .latest
+        } else {
+            generatorSettings.seed = -1
+            if !DiffuseGeneratorFlowVersion.selectableCases.contains(generatorSettings.flowVersion) {
+                generatorSettings.flowVersion = .latest
+            }
         }
     }
 
@@ -1633,9 +1639,8 @@ final class FactoryModel {
 
     func restoreSelectedGeneratorSettings() {
         guard continuingGenerator, let version = selectedGeneratorContinueVersion else { return }
-        var restored = version.settings
-        restored.seed = version.requestedSeed ?? restored.seed
-        generatorSettings = restored
+        // Auto-fill the resolved seed from the first run so continued training resumes with it unless overridden.
+        generatorSettings = version.settings
     }
 
     func updateGeneratorVersionMetadata(_ version: DiffuseGeneratorVersion, name: String, notes: String) {
@@ -1739,7 +1744,11 @@ final class FactoryModel {
     func setMissingMapsStartMode(_ mode: FactoryTrainingStartMode) {
         missingMapsStartMode = mode
         selectedMissingMapsContinueID = ""
-        if mode != .fresh { restoreSelectedMissingMapsSettings() }
+        if mode != .fresh {
+            restoreSelectedMissingMapsSettings()
+        } else {
+            missingMapsSettings.seed = -1
+        }
     }
 
     func continueMissingMapsVersion(_ version: MissingMapsVersion, source: FactoryTrainingStartMode) {
@@ -1752,9 +1761,8 @@ final class FactoryModel {
 
     func restoreSelectedMissingMapsSettings() {
         guard continuingMissingMaps, let version = selectedMissingMapsContinueVersion else { return }
-        var restored = version.settings
-        restored.seed = version.requestedSeed ?? restored.seed
-        missingMapsSettings = restored
+        // Auto-fill the resolved seed from the first run so continued training resumes with it unless overridden.
+        missingMapsSettings = version.settings
     }
 
     func updateMissingMapsVersionMetadata(_ version: MissingMapsVersion, name: String, notes: String) {
