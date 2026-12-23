@@ -108,7 +108,7 @@ extension LoomProject {
         if interface.tensorInput && interface.inputName == "native_rgb" {
             guard interface.outputName == "category", interface.width == interface.height,
                   [1024, 2048].contains(interface.width) else {
-                throw LoomError("Native Classifier V2 models require the native_rgb tensor, category output, and a 1K or 2K minimum square grid.")
+                throw LoomError("Native material classifiers require the native_rgb tensor, category output, and a 1K or 2K minimum square grid.")
             }
         }
         let current = try snapshot()

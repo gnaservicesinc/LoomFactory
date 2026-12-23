@@ -810,6 +810,7 @@ struct TrainingOverviewPanel: View {
 }
 
 struct PackagePanel: View {
+    @State private var pendingCleanup: PublishedCheckpointReview?
     @Bindable var model: FactoryModel
 
     var body: some View {
@@ -850,11 +851,39 @@ struct PackagePanel: View {
             labeledField("Hugging Face repository", text: $model.settings.huggingFaceRepository, prompt: NativeHubPublisher.officialRepository)
             Button("Push Approved Models to HF", systemImage: "icloud.and.arrow.up") { model.publishApprovedModels() }
                 .frame(maxWidth: .infinity).buttonStyle(.borderedProminent).controlSize(.large)
-                .disabled(model.busy || model.activeMapVersions.isEmpty)
+                .disabled(model.busy || (model.activeMapVersions.isEmpty && model.diffusePackageSelections.isEmpty && model.classifier == nil))
+            publishedCleanup
             Button("Publish Exported Package", systemImage: "arrow.up.circle") { model.publishPackage() }
                 .frame(maxWidth: .infinity).buttonStyle(.bordered).controlSize(.large)
                 .disabled(model.busy || model.exportedPackage == nil || model.settings.huggingFaceRepository.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             if let url = model.publishedURL { Link("Open on Hugging Face", destination: url).font(.caption) }
+        }
+    }
+
+    private var publishedCleanup: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Push includes \(model.activeMapVersions.filter(\.isApproved).count) of \(model.activeMapVersions.count) active maps with approval, the selected or approved classifier and selected diffuse exports. Review older diffuse checkpoints after upload to reclaim disk space.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Button("Review Published Checkpoints", systemImage: "internaldrive") { model.reviewPublishedCheckpoints() }
+                .disabled(model.busy || model.diffusePackageSelections.isEmpty)
+            ForEach(model.publishedReviews.filter { $0.repository == model.hubRepository }) { review in
+                Button("Free \(review.summary.formattedSize) · \(review.name) · \(review.id.prefix(8))…") {
+                    pendingCleanup = review
+                }.disabled(model.busy)
+            }
+            if let status = model.publishedReviewStatus {
+                Text(status).font(.caption).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .alert("Remove older training checkpoints?", isPresented: Binding(
+            get: { pendingCleanup != nil }, set: { if !$0 { pendingCleanup = nil } }
+        ), presenting: pendingCleanup) { review in
+            Button("Remove \(review.summary.checkpointCount) permanently", role: .destructive) {
+                model.cleanupPublishedCheckpoints(review)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { review in
+            Text("\(review.name) · \(review.id.prefix(8)) · \(review.summary.formattedSize)\n\nKeep the latest resumable checkpoint, exported model, history, samples and sources. Older training states cannot be recovered from Hugging Face. The export will be verified again against \(review.repository) at \(review.revision.prefix(8)).")
         }
     }
 

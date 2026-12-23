@@ -31,7 +31,7 @@ private struct ClassifierTrainingPanel: View {
 
     var body: some View {
         let plan = model.classifierPlan
-        FactoryPanel("Loom Classifier V2", subtitle: "Learn surface detail from native diffuse maps in this source folder.") {
+        FactoryPanel("Loom Classifier", subtitle: "Learn surface detail from native diffuse maps in this source folder.") {
             HStack(spacing: 18) {
                 metric("Categories", plan.categories.count)
                 metric("Materials", plan.materialCount)
@@ -40,20 +40,43 @@ private struct ClassifierTrainingPanel: View {
                 metric("Views / epoch", plan.examplesPerEpoch)
             }
             Divider()
-            Text("All five convolution layers keep the original pixel grid across 3–31 px texture scales, pooling centered RGB first and second moments plus each layer’s mean and mean-absolute contrast energy. Every pixel contributes, including the edges of rectangular maps.")
+            Picker("Classifier", selection: $settings.network) {
+                Text("V3 · Multiscale texture statistics").tag(ClassifierNetwork.textureStatistics)
+                Text("V2 · Texture CNN").tag(ClassifierNetwork.textureCNN)
+            }.disabled(model.busy)
+            Text(settings.network == .textureStatistics
+                 ? "V3 measures grain, edge direction and contrast across the whole material at eight scales from 2 to 256 pixels. It learns category scores from these measurements. Start with a learning rate of 0.005."
+                 : "V2 learns five convolution layers at 3–31 pixel scales and averages their responses over the full image.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if settings.network == .textureStatistics {
+                Button("Apply V3 training settings") {
+                    var preset = ClassifierSettings()
+                    preset.network = .textureStatistics
+                    preset.imageSize = settings.imageSize
+                    preset.validationPercent = settings.validationPercent
+                    preset.seed = settings.seed
+                    preset.width = settings.width
+                    preset.patience = 0
+                    preset.transform = false
+                    settings = preset
+                }
+                .disabled(model.busy)
+                .help("Use 50 epochs, batches of 16, learning rate 0.005, decay 0.01, balancing and one unmodified view. Keep minimum size, validation percentage and seed.")
+            }
             Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 12) {
                 GridRow {
                     Text("Minimum side")
                     Picker("Minimum side", selection: $settings.imageSize) {
                         ForEach([1024, 2048], id: \.self) { Text("\($0) px").tag($0) }
                     }.labelsHidden()
-                    Text("Model width")
-                    Picker("Model width", selection: $settings.width) {
-                        ForEach([8, 16, 32], id: \.self) { width in
-                            Text("\(width) channels").tag(width)
-                        }
-                    }.labelsHidden()
+                    if settings.network == .textureCNN {
+                        Text("Model width")
+                        Picker("Model width", selection: $settings.width) {
+                            ForEach([8, 16, 32], id: \.self) { width in
+                                Text("\(width) channels").tag(width)
+                            }
+                        }.labelsHidden()
+                    }
                 }
                 GridRow {
                     number("Epochs", $settings.epochs)
@@ -215,7 +238,7 @@ struct ClassifierModelPanel: View {
                     if let report = artifact.classifierReport { results(report) }
                     HStack {
                         Button("Show Model", systemImage: "folder") { model.reveal(artifact.directory) }
-                        if !inPackage, let report = artifact.classifierReport, report.settings.network == .textureCNN {
+                        if !inPackage, let report = artifact.classifierReport, report.settings.network.trainable {
                             Button("Reuse Settings") { model.settings.classifier = report.settings }.disabled(model.busy)
                         }
                     }
@@ -238,6 +261,7 @@ struct ClassifierModelPanel: View {
         let score = artifact.classifierReport?.validationAccuracy.map { " · \($0.formatted(.percent.precision(.fractionLength(1))))" } ?? ""
         let name = artifact.classifierReport.map { report in
             switch report.settings.network {
+            case .textureStatistics: "V3 · " + (report.savedEpoch == report.completedEpochs ? "Final" : "Best")
             case .textureCNN: "V2 · " + (report.savedEpoch == report.completedEpochs ? "Final" : "Best")
             case .textureV1: "Texture CNN V1"
             case .legacy: "Legacy"
@@ -250,11 +274,12 @@ struct ClassifierModelPanel: View {
         let total = report.categories.reduce(0) { $0 + $1.validation }
         let correct = report.correctByCategory.values.reduce(0, +)
         let size = report.settings.imageSize
-        let details = report.settings.network == .textureCNN ? "\(size) px min · \(report.settings.width) channels" : "Legacy model"
+        let details = report.settings.network == .textureStatistics ? "\(size) px min · 8 texture scales"
+            : report.settings.network == .textureCNN ? "\(size) px min · \(report.settings.width) channels" : "Legacy model"
         VStack(alignment: .leading, spacing: 8) {
             Text("\(details) · epoch \(report.savedEpoch) of \(report.completedEpochs)")
                 .foregroundStyle(.secondary)
-            if report.settings.network == .textureCNN {
+            if report.settings.network.trainable {
                 let seedLabel = report.requestedSeed == -1 ? "\(report.settings.seed) (from −1)" : String(report.settings.seed)
                 LabeledContent("Run seed", value: seedLabel).textSelection(.enabled)
             }

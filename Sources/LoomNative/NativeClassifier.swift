@@ -2,33 +2,42 @@ import Foundation
 import Metal
 import MetalPerformanceShadersGraph
 
-/// Keep stored architecture IDs distinct. Only V2 is trained.
+/// Stored IDs describe the actual encoder, including older read-only models.
 public enum ClassifierNetwork: String, Codable, Sendable {
     case textureCNN = "loom-factory-texture-cnn-v2"
+    case textureStatistics = "loom-factory-texture-statistics-v3"
     case textureV1 = "loom-factory-texture-cnn-v1"
     case legacy = "loom-factory-vision-mlp-v1"
+    public var trainable: Bool { self == .textureCNN || self == .textureStatistics }
 }
 
-/// A bounded local texture encoder with one response per input pixel at every
-/// layer. Centered RGB moments plus per-layer signed mean and mean-absolute
-/// contrast energy keep every pixel's contribution strictly bounded across
-/// native tile passes.
+/// Both encoders classify the whole RGB field. V2 fits dilated filters on
+/// native tiles. V3 pools fixed directional responses across eight scales.
 public struct NativeClassifier: Sendable {
-    public var identifier: String { ClassifierNetwork.textureCNN.rawValue }
+    public let network: ClassifierNetwork
+    public var identifier: String { network.rawValue }
+    public static let scales = 8
+    public static let statisticsCount = 6 + scales * 5 * 3
     public let size: Int
     public let width: Int
     public let labels: [String]
     public static let dilations = [1, 1, 2, 4, 8]
     let shapes: [String: [Int]]
 
-    public init(size: Int, width: Int, labels: [String]) throws {
-        guard [1024, 2048].contains(size), [8, 16, 32].contains(width),
+    public init(size: Int, width: Int, labels: [String], network: ClassifierNetwork = .textureCNN) throws {
+        guard network.trainable, [1024, 2048].contains(size), [8, 16, 32].contains(width),
               labels.count >= 2, Set(labels).count == labels.count, !labels.contains("") else {
             throw NativeTrainingError.invalid("Choose a 1K or 2K minimum, a supported width and at least two distinct categories.")
         }
+        self.network = network
         self.size = size
         self.width = width
         self.labels = labels
+        if network == .textureStatistics {
+            shapes = ["center": [Self.statisticsCount], "scale": [Self.statisticsCount],
+                      "head.weight": [labels.count, Self.statisticsCount, 1, 1], "head.bias": [labels.count]]
+            return
+        }
         var shapes = [String: [Int]]()
         for i in Self.dilations.indices {
             shapes["stage\(i).weight"] = [width, i == 0 ? 3 : width, 3, 3]
@@ -143,6 +152,9 @@ public final class NativeClassifierSession {
     public private(set) var updates = 0
 
     public init(model: NativeClassifier, seed: UInt64, weightDecay: Double) throws {
+        guard model.network == .textureCNN else {
+            throw NativeTrainingError.invalid("The convolutional training session requires Loom Classifier V2.")
+        }
         guard let queue = MTLCreateSystemDefaultDevice()?.makeCommandQueue() else {
             throw NativeTrainingError.unavailable("Classifier training requires a Metal GPU.")
         }

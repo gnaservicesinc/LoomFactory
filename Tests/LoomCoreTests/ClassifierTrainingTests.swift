@@ -8,6 +8,88 @@ import XCTest
 
 @MainActor
 final class ClassifierTrainingTests: XCTestCase {
+    func testTextureFeaturesSeparateGrainScaleAndDirectionAtIdenticalColorHistogram() throws {
+        let encoder = try NativeClassifier(size: 1024, width: 8, labels: ["A", "B"], network: .textureStatistics)
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mlmodel")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try encoder.exportStatistics(to: file)
+        let compiled = try MLModel.compileModel(at: file)
+        defer { try? FileManager.default.removeItem(at: compiled) }
+        let config = MLModelConfiguration()
+        config.computeUnits = .cpuOnly
+        let model = try MLModel(contentsOf: compiled, configuration: config)
+        func bands(period: Int, horizontal: Bool) throws -> [Float] {
+            let grid = try MLMultiArray(shape: [1, 3, 1024, 1152], dataType: .float32)
+            let pointer = grid.dataPointer.assumingMemoryBound(to: Float.self)
+            for i in 0..<grid.count {
+                let coordinate = horizontal ? i / 1152 % 1024 : i % 1152
+                pointer[i] = (coordinate / period) % 2 == 0 ? 0.25 : 0.75
+            }
+            let input = try MLDictionaryFeatureProvider(dictionary: ["native_rgb": MLFeatureValue(multiArray: grid)])
+            let response = try XCTUnwrap(model.prediction(from: input).featureValue(for: "features")?.multiArrayValue)
+            return (0..<response.count).map { response[$0].floatValue }
+        }
+        let fine = try bands(period: 1, horizontal: false)
+        let rotated = try bands(period: 1, horizontal: true)
+        let wide = try bands(period: 32, horizontal: false)
+        XCTAssertEqual(fine.count, 126)
+        XCTAssertEqual(fine.prefix(6), rotated.prefix(6))
+        XCTAssertEqual(fine.prefix(6), wide.prefix(6))
+        XCTAssertGreaterThan(fine[6], rotated[6] + 0.4)
+        XCTAssertGreaterThan(rotated[7], fine[7] + 0.4)
+        XCTAssertGreaterThan(fine[6], wide[6] + 0.4)
+        XCTAssertGreaterThan(wide[6 + 5 * 15], fine[6 + 5 * 15] + 0.4)
+    }
+
+    func testTextureStatisticsTrainingAndCoreMLExport() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        var settings = fixture.settings
+        settings.network = .textureStatistics
+        settings.epochs = 4
+        let artifact = try await fixture.project.trainClassifier(settings: settings) { _ in }
+        XCTAssertEqual(artifact.architecture, settings.network.rawValue)
+        let report = try XCTUnwrap(artifact.classifierReport)
+        XCTAssertEqual(report.settings.network, .textureStatistics)
+        XCTAssertNotNil(report.validationAccuracy)
+        let weights = try NativeWeights.read(from: artifact.directory.appendingPathComponent("weights.safetensors"))
+        XCTAssertEqual(weights["head.weight"]?.shape, [2, NativeClassifier.statisticsCount, 1, 1])
+        XCTAssertTrue(try XCTUnwrap(weights["scale"]).values.allSatisfy { $0.isFinite && $0 > 0 })
+        try await fixture.project.selectClassifierVersion(runID: artifact.id)
+    }
+
+    // The source project supplies inputs only. Checkpoints and candidate
+    // exports stay in the evaluation directory, outside the active registry.
+    func testTextureStatisticsRealMaterialComparisonWhenConfigured() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let source = env["LOOM_TEXTURE_EVALUATION_SOURCE"],
+              let output = env["LOOM_TEXTURE_EVALUATION_OUTPUT"] else { throw XCTSkip("Set evaluation source and output") }
+        let project = try LoomProject(sourceFolder: URL(fileURLWithPath: source))
+        let images = try await project.scanImages()
+        let root = URL(fileURLWithPath: output).appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        var settings = ClassifierSettings()
+        settings.network = .textureStatistics
+        settings.seed = Int(env["LOOM_TEXTURE_EVALUATION_SEED"] ?? "") ?? 536277435
+        settings.validationPercent = 50
+        settings.epochs = 50
+        settings.patience = 0
+        settings.transform = false
+        let trainer = try ClassifierTraining(source: ClassifierSources(images: images, minimumSize: settings.imageSize),
+            settings: settings, requestedSeed: settings.seed, projectID: UUID().uuidString,
+            runID: UUID().uuidString.lowercased(), stage: root, checkpoints: root.appendingPathComponent("checkpoints"),
+            runs: root, cancellation: NativeCancellation(), progress: { _ in })
+        let results = try trainer.run()
+        for result in results {
+            let report = try XCTUnwrap(result.classifierReport)
+            print("HELDOUT V3 seed \(settings.seed) epoch \(report.savedEpoch) correct \(report.correctByCategory.values.reduce(0,+))/\(trainer.plan.validation.count) loss \(report.validationLoss ?? -1) run \(result.id)")
+        }
+        if let baseline = env["LOOM_TEXTURE_EVALUATION_BASELINE"] {
+            let v2 = try trainer.evaluateExport(at: URL(fileURLWithPath: baseline))
+            print("HELDOUT baseline correct \(v2.correct.values.reduce(0,+))/\(trainer.plan.validation.count) loss \(v2.loss ?? -1)")
+        }
+    }
+
     func testPlanUsesWholeMaterialsAndStratifiedRepeatableHoldout() throws {
         func image(_ folder: String, _ name: String, _ category: String?, _ side: Int = 1024,
                    role: MapRole = .diffuse, ignored: Bool = false) -> SourceImage {
@@ -225,22 +307,31 @@ final class ClassifierTrainingTests: XCTestCase {
     }
 
     func testTrainTextureCNNRestoreChoiceCategorizeAndPackage() async throws {
+        try await checkTrainingAndPackage(.textureCNN)
+    }
+
+    func testTrainTextureStatisticsRestoreChoiceCategorizeAndPackage() async throws {
+        try await checkTrainingAndPackage(.textureStatistics)
+    }
+
+    private func checkTrainingAndPackage(_ network: ClassifierNetwork) async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
         let project = fixture.project
         let data = try Data(contentsOf: fixture.first)
         var settings = fixture.settings
+        settings.network = network
         var preferences = ProjectSettings()
         preferences.classifier = settings
         try await project.updateSettings(preferences)
         let trained = try await project.trainClassifier(settings: settings) { _ in }
         let report = try XCTUnwrap(trained.classifierReport)
-        XCTAssertEqual(trained.architecture, ClassifierNetwork.textureCNN.rawValue)
+        XCTAssertEqual(trained.architecture, network.rawValue)
         XCTAssertNotNil(report.validationAccuracy)
         XCTAssertEqual(report.categories.map(\.validation), [1, 1])
         XCTAssertTrue((1...settings.epochs).contains(report.savedEpoch))
         let weights = try NativeWeights.read(from: trained.directory.appendingPathComponent("weights.safetensors"))
-        XCTAssertEqual(weights["stage0.weight"]?.shape, [8, 3, 3, 3])
+        if network == .textureCNN { XCTAssertEqual(weights["stage0.weight"]?.shape, [8, 3, 3, 3]) }
         try await project.selectClassifierVersion(runID: trained.id)
         settings.validationPercent = 0
         let second = try await project.trainClassifier(settings: settings) { _ in }

@@ -206,6 +206,12 @@ final class FactoryModel {
     private(set) var lastCheckpointDirectory: URL?
     private(set) var exportedPackage: URL?
     private(set) var publishedURL: URL?
+    private(set) var publishedReviews: [PublishedCheckpointReview] = []
+    private(set) var publishedReviewStatus: String?
+    var hubRepository: String {
+        let value = settings.huggingFaceRepository.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? NativeHubPublisher.officialRepository : value
+    }
     private(set) var sourceIssue: String?
     var errorMessage: String?
 
@@ -636,6 +642,8 @@ final class FactoryModel {
         settings = ProjectSettings()
         exportedPackage = nil
         publishedURL = nil
+        publishedReviews = []
+        publishedReviewStatus = nil
         lastSyntheticPhotoDirectory = nil
         lastPhotoEnhancerDirectory = nil
         photoDatasetSummary = "Choose or import a photo-pair dataset."
@@ -1444,6 +1452,8 @@ final class FactoryModel {
     private func invalidateExportedPackage() {
         exportedPackage = nil
         publishedURL = nil
+        publishedReviews = []
+        publishedReviewStatus = nil
         packageNeedsExport = true
     }
 
@@ -1991,7 +2001,7 @@ final class FactoryModel {
         let panel = NSOpenPanel()
         panel.title = "Export Classifier Dataset"
         let minimum = settings.classifier.imageSize
-        panel.message = "Link the original diffuse maps used by Classifier V2, at least \(minimum) pixels on both sides."
+        panel.message = "Link the original diffuse maps used by the material classifier, at least \(minimum) pixels on both sides."
         panel.prompt = "Export Data"
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
@@ -2234,14 +2244,50 @@ final class FactoryModel {
 
     func publishApprovedModels() {
         guard !busy, project != nil else { return }
-        let configured = settings.huggingFaceRepository.trimmingCharacters(in: .whitespacesAndNewlines)
-        let repository = configured.isEmpty ? NativeHubPublisher.officialRepository : configured
+        let repository = hubRepository
+        publishedReviews = []
+        publishedReviewStatus = nil
         let current = generation
         let onProgress = progressHandler()
         perform("Publishing Approved Models to HF", clearEvents: true) { [weak self] project in
             let url = try await project.publishApprovedModels(repository: repository, progress: onProgress)
             guard let self, self.generation == current else { return }
             self.publishedURL = url
+            guard !self.diffusePackageSelections.isEmpty else { return }
+            do {
+                try await self.loadPublishedReviews(project: project, repository: repository)
+            } catch {
+                guard self.generation == current else { return }
+                self.publishedReviewStatus = "Published. Disk review could not finish. \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func loadPublishedReviews(project: LoomProject, repository: String) async throws {
+        let current = generation
+        let reviews = try await project.reviewPublishedCheckpoints(repository: repository, progress: progressHandler())
+        guard current == generation, repository == hubRepository else { return }
+        publishedReviews = reviews
+        publishedReviewStatus = reviews.isEmpty ? "No older checkpoints eligible for removal were verified." : nil
+    }
+
+    func reviewPublishedCheckpoints() {
+        let repository = hubRepository
+        publishedReviews = []
+        publishedReviewStatus = nil
+        perform("Verifying published diffuse models") { [weak self] project in
+            try await self?.loadPublishedReviews(project: project, repository: repository)
+        }
+    }
+
+    func cleanupPublishedCheckpoints(_ review: PublishedCheckpointReview) {
+        guard review.repository == hubRepository, publishedReviews.contains(review) else { return }
+        let current = generation
+        perform("Removing older checkpoints for \(review.name)") { [weak self] project in
+            let summary = try await project.cleanupPublishedCheckpoints(review)
+            guard let self, self.generation == current else { return }
+            self.publishedReviews.removeAll { $0.id == review.id }
+            self.publishedReviewStatus = "Removed \(summary.checkpointCount) older checkpoints from \(review.name) (\(summary.formattedSize))."
         }
     }
 

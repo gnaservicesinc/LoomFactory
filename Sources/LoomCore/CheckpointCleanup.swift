@@ -179,6 +179,64 @@ enum CheckpointCleanup {
                 } else { protected.insert(try TrainingRunFiles.containedFile(path, directory: directory)) }
             }
         }
+        return try planRevisions(directory: directory, archives: archives, latest: latest,
+            protected: protected, compactLog: logExists) { descriptor in
+            try validateIdentity(descriptor, artifact: artifact, projectID: projectID)
+        }
+    }
+
+    /// Only a completed export with a complete latest recovery point is eligible.
+    /// Keep all logs, samples, base files and incoming refiner state intact.
+    static func diffusePlan(run: DiffuseGeneratorRun, directory: URL) throws -> Plan {
+        try validateRoot(directory)
+        let archives = try CheckpointArchive.descriptors(in: directory).filter { $0.lastPathComponent != "checkpoint.json" }
+        guard archives.count > 1 else { return Plan(directory: directory, checkpointCount: 0, files: [], byteCount: 0) }
+        let latest = try NativeFactoryTraining.json(TrainingRunFiles.containedFile("checkpoint.json", directory: directory))
+        guard let id = latest["checkpoint_id"] as? String,
+              archives.contains(where: { $0.lastPathComponent == "checkpoint-\(id).json" }),
+              latest["status"] as? String == "completed",
+              latest["optimizer_path"] as? String != nil,
+              (latest["optimizer_updates"] as? Int ?? 0) > 0,
+              let settings = ExperimentalRunFiles.decodeSettings(DiffuseGeneratorSettings.self, from: latest["settings"]),
+              settings.normalized(forRecordedArchitecture: run.architecture) == run.normalizedSettings,
+              !run.settings.useEMA || latest["ema_weights_path"] as? String != nil,
+              latest["architecture"] as? String == run.architecture,
+              latest["product"] as? String == run.product,
+              latest["updates"] as? Int == run.updates - (run.priorUpdates ?? 0),
+              run.updates > 0, run.id == directory.lastPathComponent else {
+            throw LoomError("The latest checkpoint is incomplete or differs from the published generator.")
+        }
+        if run.resolvedArchitectureMode == .cascaded {
+            guard latest["stage"] as? String == "refiner",
+                  latest["base_weights_path"] as? String == "base-weights.safetensors",
+                  latest["base_coreml_path"] as? String == "base.mlmodel",
+                  latest["base_weights_sha256"] as? String == run.baseWeightsSHA256,
+                  latest["base_coreml_sha256"] as? String == run.baseCoreMLSHA256 else {
+                throw LoomError("The refiner checkpoint is missing its matching base model.")
+            }
+        }
+        let protected = try referencedFiles(latest, directory: directory)
+        return try planRevisions(directory: directory, archives: archives, latest: latest,
+            protected: protected, compactLog: false) { d in
+            guard d["schema"] as? String == "loom-factory-checkpoint-v1", d["kind"] as? String == "experimental",
+                  d["project_id"] as? String == run.projectID, d["dataset_id"] as? String == run.datasetID,
+                  d["run_id"] as? String == run.id,
+                  let updates = d["updates"] as? Int, updates > 0,
+                  let revision = d["checkpoint_id"] as? String, UUID(uuidString: revision) != nil,
+                  let arch = d["architecture"] as? String, arch == run.architecture || arch == run.baseArchitecture else {
+                throw LoomError("A checkpoint does not belong to this published generator.")
+            }
+            for (key, prefix) in [("weights", "checkpoint"), ("optimizer", "optimizer"), ("ema_weights", "ema"), ("best_weights", "best")] {
+                if let path = d[key + "_path"] as? String, path != "\(prefix)-\(revision).safetensors" {
+                    throw LoomError("A diffuse checkpoint points outside its own revision.")
+                }
+            }
+        }
+    }
+
+    private static func planRevisions(directory: URL, archives: [URL], latest: [String: Any],
+                                      protected: Set<URL>, compactLog: Bool,
+                                      validate: ([String: Any]) throws -> Void) throws -> Plan {
         let latestID = latest["checkpoint_id"] as? String
         var tensors: Set<URL> = [], descriptors: [URL] = []
         let historyURL = directory.appendingPathComponent("pruned-checkpoints.json")
@@ -199,7 +257,7 @@ enum CheckpointCleanup {
                   try CheckpointArchive.filename(id) == archive.lastPathComponent else {
                 throw LoomError("A checkpoint revision has an invalid identity; no checkpoints were removed.")
             }
-            try validateIdentity(descriptor, artifact: artifact, projectID: projectID)
+            try validate(descriptor)
             if id == latestID {
                 guard NSDictionary(dictionary: descriptor).isEqual(to: latest) else {
                     throw LoomError("The latest checkpoint and its saved revision disagree; no checkpoints were removed.")
@@ -233,7 +291,7 @@ enum CheckpointCleanup {
         var compactedLogURL: URL?
         var compactedLogData: Data?
         var compactedLogSavedBytes: Int64 = 0
-        if logExists {
+        if compactLog {
             let logFile = try TrainingRunFiles.containedFile("training.log", directory: directory)
             let preservingSteps = (latest["updates"] as? Int).map { $0 + (latest["prior_updates"] as? Int ?? 0) }
             if let compacted = try TrainingLogCompactor.compactedData(for: logFile, preservingCompletedSteps: preservingSteps) {

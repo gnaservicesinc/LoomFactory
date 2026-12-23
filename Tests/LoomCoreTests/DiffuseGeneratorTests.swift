@@ -57,6 +57,9 @@ final class DiffuseGeneratorTests: XCTestCase {
         let after = try NativeWeights.read(from: dir.appendingPathComponent("weights.safetensors"))
         XCTAssertNotEqual(before["output.bias"], after["output.bias"])
         if cascaded {
+            let plan = try CheckpointCleanup.diffusePlan(run: second, directory: dir)
+            XCTAssertGreaterThan(plan.checkpointCount, 0)
+            XCTAssertFalse(plan.files.contains { $0.lastPathComponent.hasPrefix("base") })
             // Reopen at a real base save from the second run. Its refiner already
             // had two updates before this run, even though the base started at zero.
             let baseSave = try XCTUnwrap(try CheckpointArchive.descriptors(in: dir)
@@ -81,6 +84,45 @@ final class DiffuseGeneratorTests: XCTestCase {
             } catch {
                 XCTAssertTrue(error.localizedDescription.contains("Stage 2 refiner"), error.localizedDescription)
             }
+        } else {
+            let ema = dir.appendingPathComponent(try XCTUnwrap(saved["ema_weights_path"] as? String))
+            let bytes = try Data(contentsOf: ema)
+            try Data("corrupt".utf8).write(to: ema)
+            XCTAssertThrowsError(try CheckpointCleanup.diffusePlan(run: second, directory: dir))
+            try bytes.write(to: ema)
+            let plan = try CheckpointCleanup.diffusePlan(run: second, directory: dir)
+            XCTAssertGreaterThan(plan.checkpointCount, 0)
+            let prefix = "diffuse/stone/demo/" + second.id
+            var blobs = [PublishedRegistry.Info.Blob]()
+            var files = [PublishedRegistry.Manifest.Entry.File]()
+            for filename in ["generator.json", "generator.mlmodel", "weights.safetensors"] {
+                let url = dir.appendingPathComponent(filename)
+                let size = Int64(try Data(contentsOf: url).count)
+                let sha = try NativeFileHash.sha256(url)
+                let path = prefix + "/" + filename
+                blobs.append(.init(rfilename: path, size: size, blobId: "", lfs: .init(sha256: sha)))
+                files.append(.init(path: path, sha256: sha, size: size))
+            }
+            let manifest = PublishedRegistry.Manifest(projectID: second.projectID, schema: "texture-loom-hf-manifest-v1",
+                repository: "fixture/models", diffuse: [.init(datasetID: category, runID: second.id,
+                architecture: second.architecture, pathPrefix: prefix, files: files)])
+            let registry = PublishedRegistry(info: .init(sha: "fixture", siblings: blobs), manifest: manifest)
+            try registry.verify(second, directory: dir)
+            let incomplete = PublishedRegistry(info: .init(sha: "fixture", siblings: Array(blobs.dropLast())), manifest: manifest)
+            XCTAssertThrowsError(try incomplete.verify(second, directory: dir))
+            let invalid = blobs.removeLast()
+            blobs.append(.init(rfilename: invalid.rfilename, size: invalid.size, blobId: "", lfs: .init(sha256: "mismatch")))
+            let corrupt = PublishedRegistry(info: .init(sha: "fixture", siblings: blobs), manifest: manifest)
+            XCTAssertThrowsError(try corrupt.verify(second, directory: dir))
+            let removed = try CheckpointCleanup.execute([plan])
+            XCTAssertEqual(removed.checkpointCount, plan.checkpointCount)
+            XCTAssertEqual(try CheckpointCleanup.diffusePlan(run: second, directory: dir).checkpointCount, 0)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appendingPathComponent("pruned-checkpoints.json").path))
+            XCTAssertEqual(try Data(contentsOf: ema), bytes)
+            try registry.verify(second, directory: dir)
+            let third = try await project.trainDiffuseGenerator(datasetID: category, settings: settings,
+                start: .checkpoint(runID: second.id)) { _ in }
+            XCTAssertEqual(third.priorUpdates, second.updates)
         }
     }
 

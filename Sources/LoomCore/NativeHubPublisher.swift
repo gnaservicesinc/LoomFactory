@@ -67,12 +67,43 @@ public enum NativeHubPublisher {
         let card = Data("# Texture Loom\n\nA complete classifier and material-model package created with Loom Factory. Download TextureLoom.textureloom for Texture Studio build integration.\n".utf8)
         return try await publishFiles(
             fileEntries: [(path: "TextureLoom.textureloom", file: resolved)],
-            byteEntries: [(path: "README.md", data: card)],
+            byteEntries: repository.lowercased() == officialRepository.lowercased() ? [] : [(path: "README.md", data: card)],
             repository: repository,
             commitSummary: "Publish Texture Loom package",
             commitDescription: "Package and model card exported by Loom Factory.",
             token: token, session: session, progress: progress
         )
+    }
+
+    private static func repositoryComponents(_ repository: String) throws -> [Substring] {
+        let components = repository.split(separator: "/", omittingEmptySubsequences: false)
+        guard components.count == 2, components.allSatisfy({ component in
+            !component.isEmpty && component.count <= 96 && !component.hasPrefix(".") && !component.hasPrefix("-") &&
+            !component.hasSuffix(".") && !component.hasSuffix("-") && !component.contains("..") && !component.contains("--") &&
+            component.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "._-".contains($0)) }
+        }) else { throw LoomError("Use a Hugging Face repository name such as your-account/Texture-Loom.") }
+        return components
+    }
+
+    static func publishedRegistry(repository: String) async throws -> PublishedRegistry {
+        _ = try repositoryComponents(repository)
+        let token = try authenticationToken(environment: ProcessInfo.processInfo.environment)
+        let session = URLSession(configuration: .ephemeral, delegate: HubRedirectDelegate(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        let client = HubClient(session: session, token: token)
+        let metadata = try await client.request(path: "/api/models/\(repository)?blobs=true", method: "GET")
+        try client.requireSuccess(metadata.response, operation: "verify published models")
+        let info = try JSONDecoder().decode(PublishedRegistry.Info.self, from: metadata.data)
+        guard info.sha.count == 40, info.sha.allSatisfy({ $0.isHexDigit }) else {
+            throw LoomError("Hugging Face returned an invalid release revision.")
+        }
+        let result = try await client.request(path: "/\(repository)/raw/\(info.sha)/manifest.json", method: "GET")
+        try client.requireSuccess(result.response, operation: "read the published manifest")
+        let manifest = try JSONDecoder().decode(PublishedRegistry.Manifest.self, from: result.data)
+        guard manifest.repository == repository, manifest.schema == "texture-loom-hf-manifest-v1" else {
+            throw LoomError("The manifest does not match this Texture Loom repository.")
+        }
+        return PublishedRegistry(info: info, manifest: manifest)
     }
 
     static func publishFiles(fileEntries: [(path: String, file: URL)],
@@ -82,12 +113,7 @@ public enum NativeHubPublisher {
                              commitDescription: String,
                              token: String, session: URLSession,
                              progress: @escaping @Sendable (TrainingEvent) -> Void) async throws -> URL {
-        let components = repository.split(separator: "/", omittingEmptySubsequences: false)
-        guard components.count == 2, components.allSatisfy({ component in
-            !component.isEmpty && component.count <= 96 && !component.hasPrefix(".") && !component.hasPrefix("-") &&
-            !component.hasSuffix(".") && !component.hasSuffix("-") && !component.contains("..") && !component.contains("--") &&
-            component.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "._-".contains($0)) }
-        }) else { throw LoomError("Use a Hugging Face repository name such as your-account/Texture-Loom.") }
+        let components = try repositoryComponents(repository)
         guard !fileEntries.isEmpty || !byteEntries.isEmpty else {
             throw LoomError("There are no model files to publish.")
         }

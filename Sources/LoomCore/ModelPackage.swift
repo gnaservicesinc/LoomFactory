@@ -182,118 +182,91 @@ extension LoomProject {
         var fileEntries: [(path: String, file: URL)] = []
         var byteEntries: [(path: String, data: Data)] = []
 
-        var classifierEntry: [String: Any]?
-        if let classifier = try selectedClassifierArtifact(artifacts: current.artifacts) {
-            let prefix = "classifier/\(classifier.id)"
-            var files: [[String: Any]] = []
-            for fn in ["last.safetensors", "run.json", "metrics.csv", "model.mlmodel", "model.json"] {
-                let candidate = classifier.directory.appendingPathComponent(fn)
-                if FileManager.default.fileExists(atPath: candidate.path) {
-                    let path = "\(prefix)/\(fn)"
-                    let size = (try FileManager.default.attributesOfItem(atPath: candidate.path)[.size] as? NSNumber)?.int64Value ?? 0
-                    fileEntries.append((path: path, file: candidate))
-                    files.append(["path": path, "size": size, "sha256": try fileSHA(candidate)])
-                }
+        var descriptors: [String: HubModelCards.Record] = [:]
+        func recordDescriptor(_ file: URL, id: String) throws {
+            let data = try Data(contentsOf: file)
+            guard let object = try JSONSerialization.jsonObject(with: data) as? HubModelCards.Record else {
+                throw LoomError("The selected export has an invalid model description.")
             }
+            descriptors[id] = object
+        }
+        func addFiles(directory: URL, prefix: String, required: [String], optional: [String],
+                      checksums: [String: String] = [:]) throws -> [[String: Any]] {
+            var files: [[String: Any]] = []
+            for name in required + optional {
+                try Task.checkCancellation()
+                let candidate = directory.appendingPathComponent(name)
+                if !required.contains(name), !FileManager.default.fileExists(atPath: candidate.path) { continue }
+                let file = try TrainingRunFiles.containedFile(name, directory: directory)
+                let path = "\(prefix)/\(name)"
+                let hash = try NativeFileHash.sha256(file, checkCancellation: { try Task.checkCancellation() })
+                guard let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                      (checksums[name] ?? hash) == hash else {
+                    throw LoomError("The export \(path) changed. Check the selected version before publishing.")
+                }
+                fileEntries.append((path, file))
+                files.append(["path": path, "size": size, "sha256": hash])
+            }
+            return files
+        }
+        let management = try loadModelManagement()
+        var classifierEntry: [String: Any]?
+        if let classifier = try selectedClassifierArtifact(artifacts: current.artifacts),
+           management.classifierRunID == classifier.id || modelApprovalState(for: classifier, management: management).approved {
+            let prefix = "classifier/\(classifier.id)"
+            _ = try ManagedArtifactFiles.fingerprint(classifier, projectFolder: projectFolder, projectID: document.id)
+            let files = try addFiles(directory: classifier.directory, prefix: prefix,
+                required: ["model.mlmodel", "model.json"], optional: ["weights.safetensors", "metrics.csv"])
             if !files.isEmpty {
-                let card = "# Texture Loom Material Classifier (`\(classifier.id)`)\n\nArchitecture: `\(classifier.architecture)`\n"
-                byteEntries.append((path: "\(prefix)/README.md", data: Data(card.utf8)))
+                try recordDescriptor(classifier.directory.appendingPathComponent("model.json"), id: classifier.id)
                 classifierEntry = ["runID": classifier.id, "architecture": classifier.architecture, "pathPrefix": prefix, "files": files]
             }
         }
 
         var mapEntries: [[String: Any]] = []
-        var mapRows: [String] = []
         for dataset in current.datasets.sorted(by: { $0.name < $1.name }) {
             let dsSlug = slug(dataset.name)
             for map in MapRole.targets {
                 guard let artifact = try selectedModelArtifact(datasetID: dataset.id, map: map, artifacts: current.artifacts) else { continue }
+                guard modelApprovalState(for: artifact, management: management).approved else { continue }
                 let prefix = "maps/\(dsSlug)/\(map.rawValue)/\(artifact.id)"
-                var files: [[String: Any]] = []
-                for fn in ["model.mlmodel", "model.safetensors", "artifact.json", "run-version.json", "model.json"] {
-                    let candidate = artifact.directory.appendingPathComponent(fn)
-                    if FileManager.default.fileExists(atPath: candidate.path) {
-                        let path = "\(prefix)/\(fn)"
-                        let size = (try FileManager.default.attributesOfItem(atPath: candidate.path)[.size] as? NSNumber)?.int64Value ?? 0
-                        fileEntries.append((path: path, file: candidate))
-                        files.append(["path": path, "size": size, "sha256": try fileSHA(candidate)])
-                    }
-                }
-                guard !files.isEmpty else { continue }
-                let card = """
-                ---
-                library_name: coreml
-                tags:
-                  - texture-loom
-                  - pbr
-                  - \(map.rawValue)
-                  - \(dsSlug)
-                ---
-
-                # \(dataset.name) — \(map.displayName) Map Generator
-
-                - Run ID: `\(artifact.id)`
-                - Architecture: `\(artifact.architecture)`
-                - Dataset: \(dataset.name) (`\(dataset.id)`)
-                - On-demand download: `hf download \(targetRepo) --include "\(prefix)/*"`
-                """
-                byteEntries.append((path: "\(prefix)/README.md", data: Data(card.utf8)))
+                let files = try addFiles(directory: artifact.directory, prefix: prefix,
+                    required: ["model.mlmodel", "model.safetensors", "model.json"], optional: ["artifact.json", "run-version.json"])
+                try recordDescriptor(artifact.directory.appendingPathComponent("model.json"), id: artifact.id)
                 mapEntries.append([
                     "datasetID": dataset.id, "datasetName": dataset.name, "datasetSlug": dsSlug,
                     "product": map.rawValue, "runID": artifact.id, "architecture": artifact.architecture,
                     "pathPrefix": prefix, "files": files
                 ])
-                mapRows.append("| \(dataset.name) | `\(map.rawValue)` | `\(artifact.architecture)` | [`\(artifact.id.prefix(8))`](\(prefix)/README.md) |")
             }
         }
 
         var diffuseEntries: [[String: Any]] = []
-        var diffuseRows: [String] = []
+        let versions = try diffuseGeneratorVersions()
         for choice in current.diffusePackageSelections {
-            let versions = (try? diffuseGeneratorVersions(datasetID: choice.datasetID)) ?? []
-            guard let version = versions.first(where: { $0.id == choice.runID }),
+            guard let version = versions.first(where: { $0.id == choice.runID && $0.datasetID == choice.datasetID }),
                   let run = version.run else { continue }
             let catName = current.datasets.first(where: { $0.id == choice.datasetID })?.name ?? choice.datasetID
             let catSlug = slug(catName)
             let nameSlug = slug(choice.name.isEmpty ? run.id : choice.name)
             let prefix = "diffuse/\(catSlug)/\(nameSlug)/\(run.id)"
-            var files: [[String: Any]] = []
-            for fn in ["generator.mlmodel", "weights.safetensors", "generator.json", "settings.json", "run-version.json"] {
-                let candidate = version.directory.appendingPathComponent(fn)
-                if FileManager.default.fileExists(atPath: candidate.path) {
-                    let path = "\(prefix)/\(fn)"
-                    let size = (try FileManager.default.attributesOfItem(atPath: candidate.path)[.size] as? NSNumber)?.int64Value ?? 0
-                    fileEntries.append((path: path, file: candidate))
-                    files.append(["path": path, "size": size, "sha256": try fileSHA(candidate)])
-                }
+            var required = ["generator.mlmodel", "weights.safetensors", "generator.json"]
+            var hashes = ["generator.mlmodel": run.coreMLSHA256, "weights.safetensors": run.weightsSHA256]
+            if run.resolvedArchitectureMode == .cascaded {
+                required += ["base.mlmodel", "base-weights.safetensors"]
+                hashes["base.mlmodel"] = run.baseCoreMLSHA256
+                hashes["base-weights.safetensors"] = run.baseWeightsSHA256
             }
-            guard !files.isEmpty else { continue }
+            let files = try addFiles(directory: version.directory, prefix: prefix, required: required,
+                optional: ["settings.json", "run-version.json"], checksums: hashes)
             let displayName = choice.name.isEmpty ? run.id : choice.name
-            let card = """
-            ---
-            library_name: coreml
-            tags:
-              - texture-loom
-              - diffuse-generator
-              - \(catSlug)
-            ---
-
-            # \(displayName) — Diffuse Texture Generator (\(catName))
-
-            \(choice.description)
-
-            - Run ID: `\(run.id)`
-            - Architecture: `\(run.architecture)`
-            - On-demand download: `hf download \(targetRepo) --include "\(prefix)/*"`
-            """
-            byteEntries.append((path: "\(prefix)/README.md", data: Data(card.utf8)))
+            try recordDescriptor(version.directory.appendingPathComponent("generator.json"), id: run.id)
             diffuseEntries.append([
                 "name": displayName, "description": choice.description, "datasetID": choice.datasetID,
                 "category": catName, "runID": run.id, "architecture": run.architecture,
                 "defaultSize": choice.defaultSize, "defaultSteps": choice.defaultSteps,
                 "pathPrefix": prefix, "files": files
             ])
-            diffuseRows.append("| \(displayName) | \(catName) | `\(run.architecture)` | [`\(run.id.prefix(8))`](\(prefix)/README.md) |")
         }
 
         guard classifierEntry != nil || !mapEntries.isEmpty || !diffuseEntries.isEmpty else {
@@ -312,39 +285,13 @@ extension LoomProject {
         let manifestData = try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted, .sortedKeys])
         byteEntries.append((path: "manifest.json", data: manifestData))
 
-        let rootCard = """
-        ---
-        library_name: coreml
-        tags:
-          - texture-loom
-          - pbr
-          - material-maps
-          - coreml
-          - safetensors
-          - loom-factory
-        ---
-
-        # Texture Loom — Official Approved Models
-
-        Published directly from Loom Factory. Clients fetch [`manifest.json`](manifest.json) and download only the models they need.
-
-        ## Approved PBR Map Models (\(mapEntries.count))
-
-        | Category | Map | Architecture | Model Card |
-        |---|---|---|---|
-        \(mapRows.joined(separator: "\n"))
-
-        ## Approved Diffuse Generators (\(diffuseEntries.count))
-
-        | Name | Category | Architecture | Model Card |
-        |---|---|---|---|
-        \(diffuseRows.joined(separator: "\n"))
-
-        - Generated: `\(nowISO)`
-        - Source Project ID: `\(document.id)`
-        - Schema: `texture-loom-hf-manifest-v1`
-        """
-        byteEntries.append((path: "README.md", data: Data(rootCard.utf8)))
+        let cards = HubModelCards.render(manifest: manifest, descriptors: descriptors)
+        for path in cards.keys.sorted() { byteEntries.append((path, Data(cards[path]!.utf8))) }
+        guard let example = Bundle.main.url(forResource: "HubExample.swift", withExtension: "txt") ??
+            Bundle.module.url(forResource: "HubExample.swift", withExtension: "txt") else {
+            throw LoomError("The Hub usage example is missing from Loom Factory.")
+        }
+        byteEntries.append(("examples/loom.swift", try Data(contentsOf: example)))
         progress(.init(type: "publish", message: "Publishing \(mapEntries.count) map model(s) and \(diffuseEntries.count) diffuse model(s) to \(targetRepo)…"))
         return try await NativeHubPublisher.publishFiles(fileEntries: fileEntries, byteEntries: byteEntries, repository: targetRepo, progress: progress)
     }

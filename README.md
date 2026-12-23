@@ -71,7 +71,11 @@ for saved-weight evidence, cost and quality limits.
 
 See [checkpoint and Materials validation](Docs/Validation/checkpoint-materials-usability-2026-10-14.md) for the measured checks and remaining installed/live verification boundary.
 
-Loom Factory can publish the export to one Hugging Face model repository using the account's existing Hugging Face authentication. Publishing happens when you choose **Publish**.
+In **Package**, **Push Approved Models to HF** publishes a selective download manifest, model cards and a Swift inference example. It includes approved active maps, an explicitly selected or approved classifier and selected diffuse exports. **Publish Exported Package** uploads a complete Texture Loom archive separately. Both use your existing Hugging Face sign-in.
+
+Each model push checks for older local diffuse checkpoints. You can also choose **Review Published Checkpoints** for an existing release. Pick one named run to see the space estimate and confirm permanent removal. Factory verifies the published export and the latest local recovery files again before deleting older revisions. The latest resumable checkpoint, inference exports, history, samples and source images stay local. The Hub cannot restore discarded optimizer states.
+
+See [training a material classifier](Docs/Classifier.md) for the V3 multiscale texture option and the V2 convolutional model.
 
 A separate [map-type export utility](Scripts/README.md) creates one image per type per material folder for Create ML, using saved map-type tags. It does not train or integrate a map-type classifier.
 

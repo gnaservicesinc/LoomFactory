@@ -1,4 +1,4 @@
-# Loom Classifier V2
+# Loom material classifier
 
 Use **Classifier** in Loom Room to train a material category model. This model routes a finished diffuse to a category such as Snow or Concrete. The separate map-type classifier identifies the role of a file, such as diffuse or normal.
 
@@ -16,7 +16,15 @@ The validation percentage sets a single rounded budget across all eligible mater
 
 Factory hashes same-length files at run start. Byte-identical copies stay together in training to prevent validation leakage. This can reduce the validation count when unique materials are scarce. Conflicting labels on identical inputs stop the run. The start message and saved report show the actual split. Check for near-duplicates and re-encoded copies separately.
 
-## Train on fine details
+## V3 · Multiscale texture statistics
+
+Choose **V3 · Multiscale texture statistics** to learn from grain, seams and repeated surface patterns. The model uses no bounding boxes or object locations. It measures color moments and five directional luminance contrasts at each of eight scales spanning 2 to 256 pixels. Mean absolute contrast, squared energy and soft edge occupancy help distinguish a few strong edges from widespread grain. All 126 measurements describe one material.
+
+Factory computes each orientation once per run with the same Core ML feature extractor used in the export. It fits the center and scale using only the original training fields, bounds the normalized responses with `tanh`, then learns a linear softmax classifier with AdamW. Model width only applies to V2. V3 can still confuse unrelated surfaces with similar colors and structure. A different physical scale per pixel can also change its prediction.
+
+For a first comparison, use 1K minimum side, one view, transforms off, balancing on, 50 epochs, batch size 16, learning rate 0.005, weight decay 0.01 and patience 0. Freeze the folder and seed before comparing. Select a validation budget that leaves enough training examples in each category. Keep a separate set of new materials for a final check.
+
+## V2 · Texture CNN
 
 Five stride-one convolution layers keep the native spatial resolution with bounded `tanh` activations. Their dilation rates are 1, 1, 2, 4 and 8, giving a dense 31-pixel local receptive field without downsampling. Most first-layer filters start as local contrast detectors. The classifier collects whole-field centered RGB first and second moments plus each layer's signed mean and mean-absolute contrast energy into the linear category readout. It has no resized inputs, cropped training views, spatial downsampling or image pyramids.
 
@@ -34,6 +42,6 @@ With validation, Factory chooses the epoch with the most correct predictions, br
 
 Saved validation results come from running the compiled Core ML export on the reserved materials. Training accuracy counts predictions made during updates. Validation helps select the epoch, so check additional unseen materials before approving a model. **Models** records approval separately.
 
-Completed models live under `.loom-factory/runs`. Architecture `loom-factory-texture-cnn-v2` takes a Float32 `native_rgb` tensor shaped [1, 3, height, width] and returns `category` and `probabilities`. Older models retain their original interfaces and reports. New training always uses V2. Classifier weights cannot serve as a material LoRA base.
+Completed models live under `.loom-factory/runs`. Both `loom-factory-texture-cnn-v2` and `loom-factory-texture-statistics-v3` take a Float32 `native_rgb` tensor shaped [1, 3, height, width] and return `category` and `probabilities`. Older models retain their original interfaces and reports. V2 remains the default. Classifier weights cannot serve as a material LoRA base.
 
 In Texture Studio use **Import Diffuse** for a finished square map. A manual category choice bypasses classification, including when the source is below the classifier's minimum. The choice is saved with the recipe.

@@ -15,7 +15,7 @@ let package = Package(
         .target(name: "LoomNative"),
         .executableTarget(name: "LoomNativeProbe", dependencies: ["LoomNative"]),
         .executableTarget(name: "LoomTrainingQueue", dependencies: ["LoomCore", "LoomNative"]),
-        .target(name: "LoomCore", dependencies: ["LoomNative"], resources: [.copy("Resources/BlenderExport.py")]),
+        .target(name: "LoomCore", dependencies: ["LoomNative"], resources: [.copy("Resources/BlenderExport.py"), .copy("Resources/HubExample.swift.txt")]),
         .executableTarget(name: "LoomFactory", dependencies: ["LoomCore"]),
         .testTarget(name: "LoomNativeTests", dependencies: ["LoomNative", "LoomCore"], path: "Tests/LoomNativeTests"),
         .testTarget(name: "LoomCoreTests", dependencies: ["LoomCore", "LoomNative"], path: "Tests/LoomCoreTests"),

@@ -44,6 +44,11 @@ struct ClassifierField: Sendable {
     }
 }
 
+struct ClassifierView: Sendable {
+    let orientation: Int
+    let field: ClassifierField?
+}
+
 struct ClassifierViews {
     let size: Int
 
@@ -51,11 +56,12 @@ struct ClassifierViews {
     /// All random decisions are made before dispatch for repeatable training.
     func forEach(_ examples: [ClassifierExample], transform: Bool,
                  random: inout FactoryRandom, cancellation: NativeCancellation,
-                 consume: (Int, ClassifierExample, ClassifierField) throws -> Void) throws {
+                 cached: (URL, Int) -> Bool,
+                 consume: (Int, ClassifierExample, ClassifierView) throws -> Void) throws {
         guard !examples.isEmpty else { return }
         let largest = examples.reduce(1) { max($0, $1.sample.width * $1.sample.height) }
         let depth = min(4, max(1, (128 * 1024 * 1024) / (largest * 3 * MemoryLayout<Float>.stride)))
-        let pipeline = NativePreparationPipeline<ClassifierField>(cancellation: cancellation, capacity: depth)
+        let pipeline = NativePreparationPipeline<ClassifierView>(cancellation: cancellation, capacity: depth)
         defer { pipeline.close() }
         var orientations = [URL: [Int]]()
         var next = 0
@@ -68,15 +74,17 @@ struct ClassifierViews {
                 orientations[sample.file] = Array(0..<8).shuffled(using: &random)
             }
             let orientation = transform ? orientations[sample.file]!.removeLast() : 0
+            let reuse = cached(sample.file, orientation)
             next += 1
             try pipeline.submit { token in
                 try autoreleasepool {
+                    if reuse { return ClassifierView(orientation: orientation, field: nil) }
                     let field = try ClassifierField(file: sample.file, minimum: size, orientation: orientation, cancellation: token)
                     guard field.width == (orientation & 4 == 0 ? sample.width : sample.height),
                           field.height == (orientation & 4 == 0 ? sample.height : sample.width) else {
                         throw LoomError("A classifier source changed dimensions. Refresh the project.")
                     }
-                    return field
+                    return ClassifierView(orientation: orientation, field: field)
                 }
             }
         }

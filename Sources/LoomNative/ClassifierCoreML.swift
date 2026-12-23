@@ -1,14 +1,21 @@
 import Foundation
 
 extension NativeClassifier {
-    /// Variable native NCHW input. Preserve every feature grid until the
-    /// final per-channel texture statistics are collected.
+    /// The trainer and the published classifier use the same feature graph.
+    public func exportStatistics(to url: URL) throws {
+        guard network == .textureStatistics else { throw NativeIOError.invalid("Expected a V3 classifier.") }
+        try writeGraph(weights: [:], featuresOnly: true, to: url)
+    }
+
     public func export(weights: [String: NativeTensor], to url: URL) throws {
         guard weights.mapValues(\.shape) == shapes else {
             throw NativeIOError.invalid("The classifier weights have incompatible shapes.")
         }
         for (key, tensor) in weights { try NativeWeights.validate(tensor, name: key) }
+        try writeGraph(weights: weights, featuresOnly: false, to: url)
+    }
 
+    private func writeGraph(weights: [String: NativeTensor], featuresOnly: Bool, to url: URL) throws {
         var network = CoreMLWire()
         network.integer(5, 1)
         network.integer(6, 1)
@@ -42,21 +49,22 @@ extension NativeClassifier {
             pool.integer(2, 1)
             return operation(name, [input], 1280, pool)
         }
-        func convolution(_ name: String, _ input: String, dilation: Int) {
-            let tensor = weights[name + ".weight"]!
+        func convolution(_ name: String, _ input: String, dilation: Int = 1, fixed: NativeTensor? = nil, stride: Int = 1) {
+            let tensor = fixed ?? weights[name + ".weight"]!
             let kernel = tensor.values
-            let bias = weights[name + ".bias"]!.values
+            let bias = fixed == nil ? weights[name + ".bias"]!.values : [Float](repeating: 0, count: tensor.shape[0])
             let size = tensor.shape[2]
             var params = CoreMLWire()
             params.integer(1, tensor.shape[0])
             params.integer(2, tensor.shape[1])
             params.integer(10, 1)
             params.integers(20, [size, size])
-            params.integers(30, [1, 1])
+            params.integers(30, [stride, stride])
             params.integers(40, [dilation, dilation])
             var edge = CoreMLWire()
-            edge.integer(1, size / 2 * dilation)
-            edge.integer(2, size / 2 * dilation)
+            let pad = fixed == nil ? size / 2 * dilation : 0
+            edge.integer(1, pad)
+            edge.integer(2, pad)
             var borders = CoreMLWire()
             borders.message(10, edge)
             borders.message(10, edge)
@@ -84,21 +92,80 @@ extension NativeClassifier {
         let rgbSqPixels = operation("rgb.sq_pixels", [source, source], 900)
         let rgbSq = mean("rgb.sq", rgbSqPixels, axes: [2, 3])
         var pooled = [rgbMean, rgbSq]
-        for (i, d) in Self.dilations.enumerated() {
-            let name = "stage\(i)"
-            convolution(name, source, dilation: d)
-            var tanhActivation = CoreMLWire()
-            tanhActivation.message(30, CoreMLWire())
-            let activated = name + ".activated"
-            layer(activated, [name], 130, tanhActivation)
-            source = activated
-            pooled.append(mean(name + ".mean", activated, axes: [2, 3]))
-            var absParams = CoreMLWire()
-            absParams.integer(1, 6)
-            let absPixels = operation(name + ".abs", [activated], 220, absParams)
-            pooled.append(mean(name + ".abs_mean", absPixels, axes: [2, 3]))
+        if self.network == .textureStatistics {
+            convolution("luma", source, fixed: NativeTensor(shape: [1, 3, 1, 1], values: [0.299, 0.587, 0.114]))
+            source = "luma"
+            // Haar detail bands and the two diagonal differences. A second
+            // moment and soft edge occupancy distinguish isolated seams from
+            // dense grain even when their mean contrast is identical.
+            let filters = NativeTensor(shape: [5, 1, 2, 2], values: [
+                -1, 1, -1, 1, -1, -1, 1, 1, 1, -1, -1, 1, -2, 0, 0, 2, 0, -2, 2, 0
+            ].map { Float($0) * 0.25 })
+            for i in 0..<Self.scales {
+                let name = "detail\(i)"
+                convolution(name, source, fixed: filters, stride: 2)
+                var abs = CoreMLWire()
+                abs.integer(1, 6)
+                let magnitudes = operation(name + ".abs", [name], 220, abs)
+                let energy = operation(name + ".square", [name, name], 900)
+                var scale = CoreMLWire(), activation = CoreMLWire(), bounded = CoreMLWire()
+                scale.float(1, 16)
+                activation.message(5, scale)
+                bounded.message(30, CoreMLWire())
+                let strong = operation(name + ".strong", [magnitudes], 130, activation)
+                let occupancy = operation(name + ".occupancy", [strong], 130, bounded)
+                for band in [magnitudes, energy, occupancy] {
+                    pooled.append(mean(band + ".mean", band, axes: [2, 3]))
+                }
+                if i + 1 < Self.scales {
+                    var pool = CoreMLWire()
+                    pool.integer(1, 1)
+                    pool.integers(10, [2, 2])
+                    pool.integers(20, [2, 2])
+                    pool.message(31, CoreMLWire()) // SAME, including odd edge pixels
+                    pool.integer(50, 1)
+                    source = operation("average\(i)", [source], 120, pool)
+                }
+            }
+        } else {
+            for (i, d) in Self.dilations.enumerated() {
+                let name = "stage\(i)"
+                convolution(name, source, dilation: d)
+                var tanhActivation = CoreMLWire()
+                tanhActivation.message(30, CoreMLWire())
+                let activated = name + ".activated"
+                layer(activated, [name], 130, tanhActivation)
+                source = activated
+                pooled.append(mean(name + ".mean", activated, axes: [2, 3]))
+                var absParams = CoreMLWire()
+                absParams.integer(1, 6)
+                let absPixels = operation(name + ".abs", [activated], 220, absParams)
+                pooled.append(mean(name + ".abs_mean", absPixels, axes: [2, 3]))
+            }
         }
-        let features = operation("features", pooled, 320)
+        var features = operation("features", pooled, 320)
+        if featuresOnly {
+            var array = CoreMLWire(), description = CoreMLWire(), model = CoreMLWire()
+            array.integers(1, [1, Self.statisticsCount, 1, 1])
+            array.integer(2, 65568)
+            description.message(1, inputImage)
+            description.message(10, feature(features, 5, array))
+            model.integer(1, 8)
+            model.message(2, description)
+            model.message(500, network)
+            try model.data.write(to: url, options: .atomic)
+            return
+        }
+        if self.network == .textureStatistics {
+            let shape = [1, Self.statisticsCount, 1, 1]
+            let center = constant("offset", weights["center"]!.values.map { -$0 }, shape: shape)
+            let scale = constant("scale", weights["scale"]!.values, shape: shape)
+            let shifted = operation("shifted", [features, center], 880)
+            let scaled = operation("scaled", [shifted, scale], 900)
+            var tanh = CoreMLWire()
+            tanh.message(30, CoreMLWire())
+            features = operation("normalized", [scaled], 130, tanh)
+        }
         convolution("head", features, dilation: 1)
         layer("predictions", ["head"], 175, CoreMLWire())
         var classes = CoreMLWire()

@@ -80,7 +80,7 @@ extension LoomProject {
     }
 }
 
-private struct ClassifierTraining {
+struct ClassifierTraining {
     let settings: ClassifierSettings
     let requestedSeed: Int
     let projectID: String
@@ -137,7 +137,8 @@ private struct ClassifierTraining {
         guard plan.categories.count >= 2 else {
             throw LoomError("Tag qualifying diffuse images in separate material folders with at least two different categories.")
         }
-        model = try NativeClassifier(size: settings.imageSize, width: settings.width, labels: plan.categories.map(\.id))
+        model = try NativeClassifier(size: settings.imageSize, width: settings.width, labels: plan.categories.map(\.id),
+                                     network: settings.network)
     }
 
     static func verify(_ stamps: [URL: FileStamp]) throws {
@@ -159,7 +160,13 @@ private struct ClassifierTraining {
 
     func run() throws -> [ModelArtifact] {
         try cancellation.check()
-        let session = try NativeClassifierSession(model: model, seed: UInt64(settings.seed), weightDecay: settings.weightDecay)
+        let session: ClassifierFit
+        if settings.network == .textureStatistics {
+            session = .statistics(try TextureStatisticsTraining(model: model, weightDecay: settings.weightDecay,
+                training: plan.training, cancellation: cancellation, progress: progress))
+        } else {
+            session = .cnn(try NativeClassifierSession(model: model, seed: UInt64(settings.seed), weightDecay: settings.weightDecay))
+        }
         let batchSize = settings.batchSize
         let steps = (plan.examplesPerEpoch + batchSize - 1) / batchSize
         let total = steps * settings.epochs
@@ -189,17 +196,21 @@ private struct ClassifierTraining {
                 let examples = plan.epoch(using: &random, views: settings.views)
                 var loss = 0.0, batchLoss = 0.0, correct = 0
                 try images.forEach(examples, transform: settings.transform, random: &random,
-                                   cancellation: cancellation) { index, example, image in
+                                   cancellation: cancellation, cached: { file, orientation in
+                    control?.activeDatasetAuditDirectory() == nil && session.cached(file, orientation)
+                }) { index, example, view in
                     let remaining = examples.count - index - 1
                     let count = min(batchSize, examples.count - (index / batchSize) * batchSize)
                     if let auditSession = control?.activeDatasetAuditDirectory() {
+                        let image = try view.field ?? ClassifierField(file: example.sample.file, minimum: model.size,
+                            orientation: view.orientation, cancellation: cancellation)
                         try DatasetAuditWriter.recordClassifierSample(
                             sessionDir: auditSession, epoch: epoch, order: index + 1,
                             sample: example.sample, view: example.view, orientation: image.orientation,
                             rgb: image.rgb, width: image.width, height: image.height, cancellation: cancellation
                         )
                     }
-                    let result = try session.run(rgb: image.rgb, width: image.width, height: image.height,
+                    let result = try session.run(example.sample.file, view,
                         label: example.label, batchCount: count, cancellation: cancellation)
                     loss += result.loss!
                     batchLoss += result.loss!
@@ -227,8 +238,8 @@ private struct ClassifierTraining {
                 let accuracy = Double(correct) / Double(examples.count)
                 var validationCorrect = 0, validationLoss = 0.0
                 try images.forEach(validation, transform: false, random: &random,
-                                   cancellation: cancellation) { index, example, image in
-                    let scores = try session.run(rgb: image.rgb, width: image.width, height: image.height,
+                                   cancellation: cancellation, cached: session.cached) { index, example, view in
+                    let scores = try session.run(example.sample.file, view,
                                                  cancellation: cancellation).probabilities
                     validationLoss -= log(max(1e-30, Double(scores[example.label])))
                     if winner(scores) == example.label { validationCorrect += 1 }
@@ -282,12 +293,17 @@ private struct ClassifierTraining {
             architecture: model.identifier, classifierReport: report)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let config: [String: Any] = model.network == .textureStatistics
+            ? ["id": model.identifier, "image_size": model.size, "scales": NativeClassifier.scales,
+               "features": NativeClassifier.statisticsCount, "pooling": "directional-haar-mean-energy-occupancy",
+               "normalization": "training-only-tanh", "head": "linear-softmax"]
+            : ["id": model.identifier, "width": model.width, "image_size": model.size,
+               "dilations": NativeClassifier.dilations, "stride": 1,
+               "activation": "tanh", "pooling": "rgb-moments-stage-mean-abs-v2"]
         let descriptor: [String: Any] = [
             "schema": "loom-factory-model-v1", "kind": "classifier", "status": "completed",
             "project_id": projectID, "origin": "loom-factory", "created_at": ISO8601DateFormatter().string(from: artifact.createdAt),
-            "architecture": model.identifier, "architecture_config": ["id": model.identifier, "width": model.width,
-                "image_size": model.size, "dilations": NativeClassifier.dilations, "stride": 1,
-                "activation": "tanh", "pooling": "rgb-moments-stage-mean-abs-v2"],
+            "architecture": model.identifier, "architecture_config": config,
             "coreml_path": nativeURL.lastPathComponent, "coreml_sha256": try NativeFileHash.sha256(nativeURL),
             "weights_path": weightsURL.lastPathComponent, "weights_sha256": try NativeFileHash.sha256(weightsURL),
             "input_type": "multiArray", "input_layout": "NCHW", "input_name": "native_rgb", "input_color_space": "RGB",
@@ -302,7 +318,7 @@ private struct ClassifierTraining {
         return artifact
     }
 
-    private func evaluateExport(at url: URL) throws -> (correct: [String: Int], loss: Double?) {
+    func evaluateExport(at url: URL) throws -> (correct: [String: Int], loss: Double?) {
         try cancellation.check()
         let compiled = try MLModel.compileModel(at: url)
         defer { try? FileManager.default.removeItem(at: compiled) }

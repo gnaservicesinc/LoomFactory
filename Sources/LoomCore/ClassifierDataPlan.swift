@@ -4,10 +4,10 @@ import LoomNative
 public struct ClassifierSettings: Codable, Sendable, Equatable {
     // Keep the recorded architecture on old reports, but migrate editable
     // preferences and any copied settings before starting a new run.
-    public private(set) var network: ClassifierNetwork = .textureCNN
+    public var network: ClassifierNetwork = .textureCNN
     var forTraining: Self {
         var copy = self
-        if network != .textureCNN {
+        if !network.trainable {
             copy.network = .textureCNN
             copy.imageSize = 1024
             copy.views = 1

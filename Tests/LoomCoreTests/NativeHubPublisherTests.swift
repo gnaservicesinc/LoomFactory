@@ -4,6 +4,42 @@ import XCTest
 @testable import LoomCore
 
 final class NativeHubPublisherTests: XCTestCase, @unchecked Sendable {
+    func testPublishedGeneratorMatchesLocalExportWhenConfigured() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let folder = env["LOOM_VERIFY_GENERATOR"], let repo = env["LOOM_VERIFY_REPOSITORY"] else {
+            throw XCTSkip("Set the local generator directory and published repository to verify live hashes.")
+        }
+        let directory = URL(fileURLWithPath: folder, isDirectory: true)
+        let registry = try await NativeHubPublisher.publishedRegistry(repository: repo)
+        let run = try DiffuseGeneratorRun.load(from: directory, projectID: registry.manifest.projectID)
+        try registry.verify(run, directory: directory)
+        if let expected = env["LOOM_VERIFY_PRUNABLE_COUNT"].flatMap(Int.init) {
+            let plan = try CheckpointCleanup.diffusePlan(run: run, directory: directory)
+            XCTAssertEqual(plan.checkpointCount, expected)
+        }
+    }
+
+    func testHubCardsUseManifestPathsCoverageAndValidationCounts() throws {
+        let classifier: [String: Any] = ["pathPrefix": "classifier/abc", "runID": "abc",
+            "architecture": "loom-factory-texture-cnn-v2"]
+        let diffuse: [String: Any] = ["pathPrefix": "diffuse/test", "runID": "test", "name": "Test Diffuse",
+            "category": "Sand", "architecture": "loom-factory-diffuse-flow-unet-v2.4",
+            "files": [["path": "diffuse/test/generator.mlmodel"]]]
+        let map: [String: Any] = ["pathPrefix": "maps/test", "runID": "map", "datasetName": "Sand",
+            "product": "depth", "files": [["path": "maps/test/model.mlmodel"]]]
+        let training: [String: Any] = ["categories": [["id": "sand", "validation": 4]], "correctByCategory": ["sand": 1]]
+        let cards = HubModelCards.render(manifest: ["repository": "fixture/texture", "generatedAt": "2026-10-11",
+            "maps": [map], "diffuse": [diffuse], "classifier": classifier], descriptors: [
+            "test": ["materialCount": 1], "map": ["image_size": 1024], "abc": ["training": training]])
+        let root = try XCTUnwrap(cards["README.md"])
+        XCTAssertEqual(cards.count, 4)
+        XCTAssertTrue(root.contains("0 categories have all three maps"))
+        XCTAssertTrue(root.contains("1 of 4 held-out materials (25.0%)"))
+        XCTAssertTrue(root.contains("./loom \"diffuse/test/generator.mlmodel\" diffuse.png 42 32"))
+        XCTAssertTrue(root.contains("./loom \"maps/test/model.mlmodel\" diffuse.png depth.png"))
+        XCTAssertTrue(try XCTUnwrap(cards["diffuse/test/README.md"]).contains("one source material"))
+    }
+
     func testNativeRegularCommitStreamsArchiveAndModelCardTogether() async throws {
         let package = try fixture(Data((0..<3_145_735).map { UInt8($0 % 251) }))
         defer { try? FileManager.default.removeItem(at: package) }

@@ -1,0 +1,121 @@
+// Texture Loom • macOS and Xcode Command Line Tools
+// xcrun swiftc -O loom.swift -o loom
+// ./loom generator.mlmodel diffuse.png 42 32
+// ./loom model.mlmodel diffuse.png depth.png
+import CoreML
+import CoreGraphics
+import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+
+struct ExampleError: LocalizedError {
+    let errorDescription: String?
+    init(_ text: String) { errorDescription = text }
+}
+let side = 1024, area = side * side
+let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+func readRGB(_ url: URL) throws -> [Float] {
+    guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+          let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+          image.width == side, image.height == side else {
+        throw ExampleError("Choose a 1024 × 1024 RGB diffuse image.")
+    }
+    var bytes = [UInt8](repeating: 0, count: area * 4)
+    try bytes.withUnsafeMutableBytes { data in
+        guard let ctx = CGContext(data: data.baseAddress, width: side, height: side, bitsPerComponent: 8,
+            bytesPerRow: 4 * side, space: srgb, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
+            throw ExampleError("Cannot decode RGB.")
+        }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
+    }
+    return (0..<(area * 3)).map { Float(bytes[4 * ($0 % area) + $0 / area]) / 255 }
+}
+func writePreview(_ pixels: [Float], to url: URL, color: Bool) throws {
+    guard !FileManager.default.fileExists(atPath: url.path) else { throw ExampleError("Choose a new output filename.") }
+    var bytes = [UInt8](repeating: 255, count: area * 4)
+    for i in 0..<area {
+        for c in 0..<3 {
+            let v = pixels[pixels.count == area ? i : c * area + i]
+            bytes[4 * i + c] = UInt8((min(1, max(0, v)) * 255).rounded())
+        }
+    }
+    guard let provider = CGDataProvider(data: Data(bytes) as CFData),
+          let image = CGImage(width: side, height: side, bitsPerComponent: 8, bitsPerPixel: 32,
+            bytesPerRow: 4 * side, space: color ? srgb : CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent),
+          let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil)
+    else { throw ExampleError("Cannot create PNG.") }
+    CGImageDestinationAddImage(destination, image, nil)
+    guard CGImageDestinationFinalize(destination) else { throw ExampleError("Cannot save PNG.") }
+}
+
+func predict(_ model: MLModel, pixels: [Float], time: Float? = nil) throws -> [Float] {
+    try autoreleasepool {
+        let channels = time == nil ? 3 : 4
+        let a = try MLMultiArray(shape: [1, NSNumber(value: channels), 1024, 1024], dataType: .float32)
+        pixels.withUnsafeBytes { a.dataPointer.copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        if let time { a.dataPointer.assumingMemoryBound(to: Float.self).advanced(by: pixels.count).update(repeating: time, count: area) }
+        let key = time == nil ? "rgb" : "noisy_rgb_time"
+        let input = try MLDictionaryFeatureProvider(dictionary: [key: MLFeatureValue(multiArray: a)])
+        let prediction = try model.prediction(from: input)
+        guard let out = prediction.featureValue(for: time == nil ? "material_map" : "velocity")?.multiArrayValue,
+              out.dataType == .float32, out.shape.count == 4, out.shape[0] == 1,
+              out.shape[2] == 1024, out.shape[3] == 1024,
+              (out.shape[1] == 3 || (time == nil && out.shape[1] == 1)) else { throw ExampleError("Unexpected model output.") }
+        let strides = out.strides.map(\.intValue)
+        let p = out.dataPointer.assumingMemoryBound(to: Float.self)
+        var values = [Float](repeating: 0, count: out.count)
+        for i in values.indices { values[i] = p[(i / area) * strides[1] + (i / side % side) * strides[2] + (i % side) * strides[3]] }
+        guard values.allSatisfy(\.isFinite) else { throw ExampleError("Nonfinite prediction.") }
+        return values
+    }
+}
+func draw(_ model: MLModel, seed: UInt64, steps: Int) throws -> [Float] {
+    var state = seed
+    func uniform() -> Float {
+        state &+= 0x9e3779b97f4a7c15
+        var v = state
+        v = (v ^ (v >> 30)) &* 0xbf58476d1ce4e5b9
+        v = (v ^ (v >> 27)) &* 0x94d049bb133111eb
+        return Float((v ^ (v >> 31)) >> 40) / 16777216
+    }
+    var x = [Float](repeating: 0, count: area * 3)
+    for i in stride(from: 0, to: x.count, by: 2) {
+        let radius = sqrt(-2 * log(max(1e-7, uniform())))
+        let angle = 2 * Float.pi * uniform()
+        x[i] = radius * cos(angle)
+        x[i + 1] = radius * sin(angle)
+    }
+    func time(_ i: Int) -> Float {
+        let u = Float(i) / Float(steps)
+        return u / (u + 2 * (1 - u))
+    }
+    for i in 0..<steps {
+        print("Sampling \(i + 1)/\(steps)")
+        let dt = time(i + 1) - time(i)
+        let v = try predict(model, pixels: x, time: time(i))
+        let proposal = x.indices.map { x[$0] + dt * v[$0] }
+        if i + 1 == steps { x = proposal; break }
+        let correction = try predict(model, pixels: proposal, time: time(i + 1))
+        for j in x.indices { x[j] += 0.5 * dt * (v[j] + correction[j]) }
+    }
+    return x.map { 0.5 * ($0 + 1) }
+}
+func run() throws {
+    let a = CommandLine.arguments
+    guard a.count == 4 || a.count == 5 else { throw ExampleError("Use ./loom generator.mlmodel out.png SEED STEPS or ./loom model.mlmodel diffuse.png map.png") }
+    let compiled = try MLModel.compileModel(at: URL(fileURLWithPath: a[1]))
+    defer { try? FileManager.default.removeItem(at: compiled) }
+    let config = MLModelConfiguration()
+    config.computeUnits = .cpuAndGPU
+    let model = try MLModel(contentsOf: compiled, configuration: config)
+    if a.count == 5 {
+        guard let seed = UInt64(a[3]), let steps = Int(a[4]), (2...128).contains(steps) else { throw ExampleError("Choose a nonnegative seed and 2–128 steps.") }
+        try writePreview(draw(model, seed: seed, steps: steps), to: URL(fileURLWithPath: a[2]), color: true)
+    } else {
+        let rgb = try readRGB(URL(fileURLWithPath: a[2]))
+        try writePreview(predict(model, pixels: rgb), to: URL(fileURLWithPath: a[3]), color: false)
+    }
+}
+do { try run() } catch { print(error.localizedDescription); exit(1) }
