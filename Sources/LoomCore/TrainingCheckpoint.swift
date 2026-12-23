@@ -367,10 +367,16 @@ struct TrainingCheckpointCursor: Codable, Sendable {
     var stoppedEarly: Bool? = nil
 
     static func compatibleSettings(_ saved: [String: Any], current: [String: Any], keys: [String]? = nil) -> Bool {
-        let executionOnly: Set<String> = [
-            "checkpoint_every_epochs", "requested_seed", "cache_images_in_memory", "image_cache_limit_mb",
-            "export_ema_weights", "validation_crops_per_image"
+        var executionOnly: Set<String> = [
+            "checkpoint_every_epochs", "requested_seed", "cache_images_in_memory", "image_cache_limit_mb"
         ]
+        // Best weights and patience are meaningful only for the same validation
+        // crops and the same choice of live versus averaged predictions.
+        if (current["validation_fraction"] as? Double ?? 0) == 0 {
+            executionOnly.formUnion(["export_ema_weights", "validation_crops_per_image"])
+        } else if current["use_ema"] as? Bool != true {
+            executionOnly.insert("export_ema_weights")
+        }
         let selected = keys ?? current.keys.filter { !executionOnly.contains($0) }
         var saved = saved
         if saved["scalar_loss"] == nil, current["scalar_loss"] != nil {
@@ -380,6 +386,8 @@ struct TrainingCheckpointCursor: Codable, Sendable {
             ("exclude_norm_and_bias_from_weight_decay", false),
             ("use_ema", false),
             ("ema_decay", 0.995),
+            ("export_ema_weights", true),
+            ("validation_crops_per_image", 1),
             ("warmup_updates", 0),
             ("crops_per_high_res_image", 1),
             ("visits_per_resolution", [String: Int]())

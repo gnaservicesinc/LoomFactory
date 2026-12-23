@@ -727,6 +727,33 @@ public struct DiffuseGeneratorSample: Sendable, Equatable {
     public var allFiles: [URL] {
         [file, normalFile, roughnessFile, depthFile].compactMap { $0 }
     }
+
+    fileprivate var proofEntry: (label: String, urls: [URL]) {
+        ("\(imageID)|\(width)x\(height)", allFiles)
+    }
+
+    /// Check the same physical maps used to prepare the batch. A review may
+    /// update notes, but a new pairing or normal convention changes the target.
+    func verifyTrainingTags(jointPBR: Bool) throws {
+        func read(_ url: URL?, id: String?, role: MapRole) throws -> ImageMetadata {
+            guard let url, let id, let tag = try ImageMetadataStore.read(url),
+                  tag.id == id, tag.role == role,
+                  tag.category.map(ImageMetadataStore.categoryID) == categoryID,
+                  tag.ignored != true, !(tag.excludedTrainers ?? []).contains(.diffuseGenerator) else {
+                throw LoomError("A training source or tag changed. Refresh and train again.")
+            }
+            return tag
+        }
+        let diffuse = try read(file, id: imageID, role: .diffuse)
+        guard jointPBR else { return }
+        let normal = try read(normalFile, id: normalImageID, role: .normal)
+        let roughness = try read(roughnessFile, id: roughnessImageID, role: .roughness)
+        let depth = try read(depthFile, id: depthImageID, role: .depth)
+        guard [normal, roughness, depth].allSatisfy({ $0.pairingKey == diffuse.pairingKey }),
+              normal.normalConvention?.lowercased() != "directx" else {
+            throw LoomError("The PBR pairing or normal convention changed for \(file.lastPathComponent). Refresh and train again.")
+        }
+    }
 }
 
 public struct DiffuseGeneratorPlan: Sendable, Equatable {
@@ -804,6 +831,10 @@ public struct DiffuseGeneratorPlan: Sendable, Equatable {
         let eligibleMaterials = Set(eligible.map(\.folder)).count
         let selected = TrainingSelectionMath.selectSourceResolutions(items: eligible,
             levels: settings.sourceResolutionLevels, folder: \.folder, dimensions: { ($0.width, $0.height) })
+            .filter {
+                visitsPerEpoch(for: $0, imageSize: settings.imageSize, highResMultiplier: settings.cropsPerHighResImage,
+                               visitsPerResolution: settings.visitsPerResolution) > 0
+            }
         let selectedMaterials = Set(selected.map(\.folder)).count
         let trainVisits = selected.reduce(0) {
             $0 + visitsPerEpoch(for: $1, imageSize: settings.imageSize, highResMultiplier: settings.cropsPerHighResImage,
@@ -1724,6 +1755,53 @@ enum DiffuseFlowV2 {
     }
 }
 
+/// A checkpoint's moments, EMA and bias-correction counter belong to one network.
+/// A continued cascade may already have trained refiner weights while the base
+/// is still running. Keep that starting state once per run for base-stage saves.
+private struct DiffuseStageState: Sendable {
+    var weights: [String: NativeTensor]?
+    var optimizer: [String: NativeTensor]?
+    var ema: [String: NativeTensor]?
+    var updates = 0
+
+    struct PendingRefiner: Codable, Sendable {
+        let weights: String
+        let optimizer: String?
+        let ema: String?
+        let updates: Int
+    }
+
+    func savePendingRefiner(in folder: URL) throws -> PendingRefiner? {
+        guard let weights else { return nil }
+        func save(_ tensors: [String: NativeTensor], _ name: String) throws -> String {
+            let url = folder.appendingPathComponent("initial-refiner-" + name + ".safetensors")
+            try NativeWeights.write(tensors, to: url)
+            return try NativeFileHash.sha256(url)
+        }
+        return try PendingRefiner(weights: save(weights, "weights"),
+            optimizer: optimizer.map { try save($0, "optimizer") },
+            ema: ema.map { try save($0, "ema") }, updates: updates)
+    }
+
+    static func pendingRefiner(from record: Any, in folder: URL, restoreOptimizer: Bool, useEMA: Bool) throws -> Self {
+        let saved = try JSONDecoder().decode(PendingRefiner.self, from: JSONSerialization.data(withJSONObject: record))
+        func load(_ name: String, _ hash: String) throws -> [String: NativeTensor] {
+            let url = try TrainingRunFiles.containedFile("initial-refiner-" + name + ".safetensors", directory: folder)
+            guard try NativeFileHash.sha256(url) == hash else {
+                throw LoomError("The saved starting state for the Stage 2 refiner changed. Choose another checkpoint.")
+            }
+            return try NativeWeights.read(from: url)
+        }
+        var state = Self(weights: try load("weights", saved.weights))
+        if restoreOptimizer, let hash = saved.optimizer {
+            state.optimizer = try load("optimizer", hash)
+            state.updates = saved.updates
+            if useEMA, let ema = saved.ema { state.ema = try load("ema", ema) }
+        }
+        return state
+    }
+}
+
 private struct DiffuseVisit: Sendable {
     let sampleIndex: Int
     let repeatIndex: Int
@@ -2081,11 +2159,8 @@ extension LoomProject {
 
         var resolved = requested
         let requestedSeed = requested.seed
-        var preparedStage1Weights: [String: NativeTensor]? = nil
-        var preparedStage2Weights: [String: NativeTensor]? = nil
-        var preparedOptimizerState: [String: NativeTensor]? = nil
-        var preparedEMAWeights: [String: NativeTensor]? = nil
-        var preparedUpdateCount = 0
+        var primaryState = DiffuseStageState()
+        var refinerState = DiffuseStageState()
         var preparedLineage: TrainingLineage? = nil
         var sourceDescriptor: [String: Any]? = nil
         var sourceKind: TrainingWeightSource? = nil
@@ -2129,13 +2204,13 @@ extension LoomProject {
                 guard try NativeFileHash.sha256(baseFile) == baseSHA else {
                     throw LoomError("The selected cascaded generator Stage 1 weights checksum changed.")
                 }
-                preparedStage1Weights = try NativeWeights.read(from: baseFile)
-                preparedStage2Weights = try NativeWeights.read(from: file)
+                primaryState.weights = try NativeWeights.read(from: baseFile)
+                refinerState.weights = try NativeWeights.read(from: file)
                 recordedPrimaryArch = parentRun.baseArchitecture
                     ?? DiffuseGeneratorSettings.matchingBaseIdentifier(forRefinerIdentifier: parentRun.architecture, targetMode: parentSettings.targetMode)
                 recordedRefinerArch = parentRun.architecture
             } else {
-                preparedStage1Weights = try NativeWeights.read(from: file)
+                primaryState.weights = try NativeWeights.read(from: file)
                 recordedPrimaryArch = parentRun.architecture
             }
             preparedLineage = TrainingLineage(parentRunID: parentID, source: .model, weightsSHA256: hash)
@@ -2203,19 +2278,19 @@ extension LoomProject {
                     throw LoomError("The saved Stage 1 base model files changed. Choose another version.")
                 }
                 verifiedBaseBundle = (baseWURL, baseWeightsSHA, baseCURL, baseCoreMLSHA)
-                preparedStage1Weights = try NativeWeights.read(from: baseWURL)
-                preparedStage2Weights = try NativeWeights.read(from: weightsFile)
+                primaryState.weights = try NativeWeights.read(from: baseWURL)
+                refinerState.weights = try NativeWeights.read(from: weightsFile)
                 recordedPrimaryArch = (descriptor["base_architecture"] as? String)
                     ?? DiffuseGeneratorSettings.matchingBaseIdentifier(forRefinerIdentifier: recordedArch, targetMode: savedSettings.targetMode)
                 recordedRefinerArch = recordedArch
             } else if savedSettings.architectureMode == .cascaded {
-                preparedStage1Weights = try NativeWeights.read(from: weightsFile)
+                primaryState.weights = try NativeWeights.read(from: weightsFile)
                 recordedPrimaryArch = recordedArch
                 recordedRefinerArch = DiffuseGeneratorSettings.matchingRefinerIdentifier(
                     forBaseIdentifier: recordedArch, targetMode: savedSettings.targetMode
                 )
             } else {
-                preparedStage1Weights = try NativeWeights.read(from: weightsFile)
+                primaryState.weights = try NativeWeights.read(from: weightsFile)
                 recordedPrimaryArch = recordedArch
             }
 
@@ -2251,8 +2326,9 @@ extension LoomProject {
                           let count = descriptor["optimizer_updates"] as? Int, count >= 0 else {
                         throw LoomError("The saved checkpoint's optimizer state or checksum is invalid. Choose another saved version.")
                     }
-                    preparedOptimizerState = try NativeWeights.read(from: optFile)
-                    preparedUpdateCount = count
+                    var state = verifiedBaseBundle == nil ? primaryState : refinerState
+                    state.optimizer = try NativeWeights.read(from: optFile)
+                    state.updates = count
                     if tempSettings.useEMA,
                        let emaPath = descriptor["ema_weights_path"] as? String,
                        let emaSHA = descriptor["ema_weights_sha256"] as? String {
@@ -2260,9 +2336,14 @@ extension LoomProject {
                         guard try NativeFileHash.sha256(emaFile) == emaSHA else {
                             throw LoomError("The saved EMA weights checksum is invalid. Choose another saved version.")
                         }
-                        preparedEMAWeights = try NativeWeights.read(from: emaFile)
+                        state.ema = try NativeWeights.read(from: emaFile)
                     }
+                    if verifiedBaseBundle == nil { primaryState = state } else { refinerState = state }
                 }
+            }
+            if checkpointStage == "base", let record = descriptor["pending_refiner"] {
+                refinerState = try DiffuseStageState.pendingRefiner(from: record, in: parentFolder,
+                    restoreOptimizer: primaryState.optimizer != nil, useEMA: resolved.useEMA)
             }
         }
 
@@ -2277,6 +2358,9 @@ extension LoomProject {
             DiffuseGeneratorPlan.plan(images: try scanImages(), datasetID: datasetID, settings: settings)
         }
         let plan = DiffuseGeneratorPlan.plan(images: initialSnapshot.images, datasetID: datasetID, settings: settings)
+        if plan.eligibleCount > 0 && plan.epochTrainingVisits == 0 {
+            throw LoomError("At least one training resolution must have 1 or more visits per epoch.")
+        }
         guard !plan.training.isEmpty, let category = plan.training.first?.category else {
             let needed = settings.targetMode == .jointPBR ? "aligned 4-map PBR sets" : "tagged diffuse maps"
             throw LoomError("Choose a category with \(needed) at least \(settings.imageSize) × \(settings.imageSize).")
@@ -2297,17 +2381,12 @@ extension LoomProject {
                                                               visitsPerResolution: settings.visitsPerResolution)
             return (0..<repeats).map { DiffuseVisit(sampleIndex: sampleIndex, repeatIndex: $0, repeatsPerEpoch: repeats) }
         }
-        guard !epochTemplate.isEmpty else {
-            throw LoomError("At least one training resolution must have 1 or more visits per epoch.")
-        }
-        let proofEntries: [(label: String, urls: [URL])] = trainingSamples.map { sample in
-            (label: "\(sample.imageID)|\(sample.width)x\(sample.height)", urls: sample.allFiles)
-        }
+        let proofEntries = trainingSamples.map(\.proofEntry)
         let proofs = try NativeSourceProofStore(urls: trainingSamples.flatMap(\.allFiles), cancellation: token)
 
         var restoredCursor: ExperimentalCheckpointCursor? = nil
         var restoredDescriptor: [String: Any]? = nil
-        if preparedOptimizerState != nil,
+        if primaryState.optimizer != nil || refinerState.optimizer != nil,
            let descriptor = sourceCheckpointDescriptor,
            descriptor["status"] as? String != "completed",
            var savedJSON = sourceDescriptorSettings {
@@ -2320,13 +2399,24 @@ extension LoomProject {
             }
             if ExperimentalRunFiles.settingsCompatible(savedJSON, current: settingsDict),
                let cursorObj = descriptor["resume_cursor"] {
-                let cursor = try JSONDecoder().decode(
+                var cursor = try JSONDecoder().decode(
                     ExperimentalCheckpointCursor.self,
                     from: JSONSerialization.data(withJSONObject: cursorObj)
                 )
                 let expectedFingerprint = try proofs.fingerprint(entries: proofEntries, cancellation: token)
-                guard cursor.sourceFingerprint == expectedFingerprint else {
-                    throw LoomError("The source maps changed since this checkpoint. Continue exported model weights or start with random seed −1.")
+                if cursor.sourceFingerprint != expectedFingerprint {
+                    // Older Flow checkpoints hashed zero-visit sources too. Verify
+                    // that entire original set before migrating the cursor.
+                    var legacy = settings
+                    legacy.visitsPerResolution = [:]
+                    let oldSamples = DiffuseGeneratorPlan.plan(images: initialSnapshot.images, datasetID: datasetID,
+                                                               settings: legacy).training
+                    guard oldSamples.count > trainingSamples.count,
+                          try NativeSourceProofStore(urls: oldSamples.flatMap(\.allFiles), cancellation: token)
+                            .fingerprint(entries: oldSamples.map(\.proofEntry), cancellation: token) == cursor.sourceFingerprint else {
+                        throw LoomError("The source maps changed since this checkpoint. Continue exported model weights or start with random seed −1.")
+                    }
+                    cursor.sourceFingerprint = expectedFingerprint
                 }
                 let effectiveBatch = settings.effectiveBatchSize
                 let stepsPerEpoch = plan.optimizerStepsPerEpoch
@@ -2335,7 +2425,9 @@ extension LoomProject {
                 let stageEpochs = isRefinerResume ? settings.refinerEpochs : settings.epochs
                 let expectedPriorEpochs = isRefinerResume ? settings.epochs : 0
                 let expectedPriorUpdates = isRefinerResume ? (settings.epochs * stepsPerEpoch) : 0
-                guard cursor.epoch >= 0, cursor.epoch <= stageEpochs,
+                guard cursor.stage == descriptor["stage"] as? String,
+                      isRefinerResume == (verifiedBaseBundle != nil),
+                      cursor.epoch >= 0, cursor.epoch <= stageEpochs,
                       cursor.order.isEmpty || cursor.epoch < stageEpochs,
                       cursor.nextWindow >= 0, cursor.nextWindow <= epochTemplate.count,
                       (cursor.order.isEmpty && cursor.nextWindow == 0)
@@ -2425,11 +2517,8 @@ extension LoomProject {
         let projectID = document.id
         let immutableStamps = stamps
         let immutableProofs = proofs
-        let immutableStage1Weights = preparedStage1Weights
-        let immutableStage2Weights = preparedStage2Weights
-        let immutableOptimizerState = preparedOptimizerState
-        let immutableEMAWeights = preparedEMAWeights
-        let immutableInitialUpdateCount = preparedUpdateCount
+        let initialPrimary = primaryState
+        let initialRefiner = refinerState
         let immutableCursor = restoredCursor
         let immutableBaseBundle = verifiedBaseBundle
         let restoredUpdatesCount = restoredDescriptor?["updates"] as? Int ?? 0
@@ -2476,6 +2565,7 @@ extension LoomProject {
                         startSeconds: clock())
 
                     let resumingRefiner = isCascaded && immutableCursor?.stage == "refiner"
+                    let pendingRefiner = resumingRefiner ? nil : try initialRefiner.savePendingRefiner(in: folder)
                     var update = immutableCursor != nil ? restoredUpdatesCount : 0
                     var history: [[String: Any]] = immutableCursor != nil ? restoredLocalHistory : []
                     var lastLoss = (history.last?["loss"] as? Double) ?? 0.0
@@ -2579,26 +2669,12 @@ extension LoomProject {
                     func verifySample(_ sample: DiffuseGeneratorSample) throws {
                         for file in sample.allFiles {
                             guard let expected = immutableStamps[file],
-                                  let current = FileStamp.stat(file.path), current.sameContent(as: expected),
-                                  let tag = try ImageMetadataStore.read(file),
-                                  tag.category.map(ImageMetadataStore.categoryID) == datasetID,
-                                  tag.ignored != true,
-                                  !(tag.excludedTrainers ?? []).contains(.diffuseGenerator) else {
+                                  let current = FileStamp.stat(file.path), current.sameContent(as: expected) else {
                                 throw LoomError("A training source or tag changed. Refresh and train again.")
                             }
                             try immutableProofs.check(file)
                         }
-                        if let diffTag = try ImageMetadataStore.read(sample.file),
-                           diffTag.id != sample.imageID || diffTag.role != .diffuse {
-                            throw LoomError("A diffuse source or tag changed. Refresh and train again.")
-                        }
-                        if settings.targetMode == .jointPBR {
-                            guard let normURL = sample.normalFile, let normTag = try ImageMetadataStore.read(normURL), normTag.role == .normal,
-                                  let roughURL = sample.roughnessFile, let roughTag = try ImageMetadataStore.read(roughURL), roughTag.role == .roughness,
-                                  let depthURL = sample.depthFile, let depthTag = try ImageMetadataStore.read(depthURL), depthTag.role == .depth else {
-                                throw LoomError("A PBR source map or tag changed. Refresh and train again.")
-                            }
-                        }
+                        try sample.verifyTrainingTags(jointPBR: settings.targetMode == .jointPBR)
                     }
 
                     func writeProgress(_ status: String) throws {
@@ -2626,10 +2702,7 @@ extension LoomProject {
                         stageEpochs: Int,
                         epochOffset: Int,
                         targetOutputSize: Int,
-                        initialWeights: [String: NativeTensor]?,
-                        initialOptimizer: [String: NativeTensor]?,
-                        initialEMA: [String: NativeTensor]?,
-                        initialOptUpdateCount: Int,
+                        initial: DiffuseStageState,
                         restoringCursor: ExperimentalCheckpointCursor?,
                         seedOffset: Int,
                         baseWeightsSHA: String?,
@@ -2646,9 +2719,9 @@ extension LoomProject {
                             excludeNormAndBiasFromWeightDecay: settings.excludeNormAndBiasFromWeightDecay,
                             emaDecay: settings.useEMA ? settings.emaDecay : 0)
                         let session = try NativeTrainingSession(architecture: architecture, options: options,
-                            seed: UInt64(settings.seed), weights: initialWeights,
-                            optimizerState: initialOptimizer, initialUpdateCount: initialOptUpdateCount,
-                            device: settings.device.rawValue, cancellation: token, emaWeights: initialEMA)
+                            seed: UInt64(settings.seed), weights: initial.weights,
+                            optimizerState: initial.optimizer, initialUpdateCount: initial.updates,
+                            device: settings.device.rawValue, cancellation: token, emaWeights: initial.ema)
 
                         let fuseBaseWindow = isCascadeBase && targetOutputSize <= 512
                             && settings.batchSize == 1 && settings.gradientAccumulationSteps > 1
@@ -2661,7 +2734,10 @@ extension LoomProject {
                         defer { preparation.close() }
 
                         let stageTotalUpdates = stageEpochs * stepsPerEpoch
-                        var stageUpdate = initialOptUpdateCount
+                        // Adam and EMA keep their lifetime counters. Only an exact cursor
+                        // continues the learning-rate schedule within this stage.
+                        var stageUpdate = (restoringCursor?.epoch ?? 0) * stepsPerEpoch
+                            + (restoringCursor?.epochUpdates ?? 0)
                         var augmentation = restoringCursor?.augmentation ?? NativeAugmentationPlan(
                             seed: settings.seed, cropRefresh: "per_epoch",
                             augmentationRefresh: settings.augmentationRefresh.rawValue
@@ -2669,11 +2745,7 @@ extension LoomProject {
                         if restoringCursor == nil && (immutableInherited.epochs + seedOffset) > 0 {
                             augmentation.setContinuationEpochOffset(immutableInherited.epochs + seedOffset)
                         }
-                        var random = FactoryRandom(seed: UInt64(settings.seed))
-                        if restoringCursor == nil && (immutableInherited.epochs + seedOffset) > 0 {
-                            random.state ^= UInt64(immutableInherited.epochs + seedOffset) &* 0x9e3779b97f4a7c15
-                            _ = random.next()
-                        }
+                        var random = FactoryRandom(seed: UInt64(settings.seed), priorEpochs: immutableInherited.epochs + seedOffset)
                         if let savedState = restoringCursor?.randomState { random.state = savedState }
                         var cursor = restoringCursor
                         let flowVersion = DiffuseFlowV2.scheduleVersion(for: architecture)
@@ -2694,7 +2766,8 @@ extension LoomProject {
                         }
 
                         func checkpoint(_ status: String, epochComplete: Bool = true) throws {
-                            guard update > 0 else { return }
+                            // Completed base steps cannot qualify an untrained refiner.
+                            guard stageUpdate > 0 else { return }
                             try autoreleasepool {
                                 let ckptStart = clock()
                                 if fingerprint == nil {
@@ -2733,6 +2806,9 @@ extension LoomProject {
                                     "saved_at": timestampFormatter.string(from: Date())
                                 ]
                                 if let stageName { descriptor["stage"] = stageName }
+                                if isCascadeBase, let pendingRefiner {
+                                    descriptor["pending_refiner"] = try ExperimentalRunFiles.encodeDictionary(pendingRefiner)
+                                }
                                 if isRefiner, let baseWeightsSHA, let baseCoreMLSHA {
                                     descriptor["base_weights_path"] = "base-weights.safetensors"
                                     descriptor["base_weights_sha256"] = baseWeightsSHA
@@ -2778,7 +2854,7 @@ extension LoomProject {
                         }
 
                         func serviceCheckpointRequest() throws {
-                            guard update > 0 else { return }
+                            guard stageUpdate > 0 else { return }
                             guard let stop = control.beginRequest() else {
                                 control.servicePendingTest()
                                 return
@@ -3117,10 +3193,7 @@ extension LoomProject {
                                     sourceFingerprint: fingerprint ?? "",
                                     stage: stageName
                                 )
-                                let isFinalStage = !isCascaded || isRefiner
-                                if (stageEpoch + 1) % settings.checkpointEveryEpochs == 0
-                                    || (stageEpoch + 1 == stageEpochs && !isFinalStage)
-                                    || (stageEpoch + 1 == stageEpochs && isFinalStage) {
+                                if (stageEpoch + 1) % settings.checkpointEveryEpochs == 0 || stageEpoch + 1 == stageEpochs {
                                     automaticCheckpoint("training", epochComplete: true)
                                 }
                                 if logBytesWritten > TrainingLogCompactor.activeRunByteLimit {
@@ -3128,7 +3201,13 @@ extension LoomProject {
                                         log, at: logURL, preservingCompletedSteps: immutableInherited.updates + update
                                     )
                                 }
-                                let metricLabel = isLegacy ? "velocity structure error" : "velocity MSE"
+                                let metricLabel = if architecture.flowSpec?.usesStructuralEdgeLoss == true {
+                                    "EDM velocity and structural loss"
+                                } else if architecture.flowSpec?.usesEDMPreconditioning == true {
+                                    "EDM-weighted velocity MSE"
+                                } else {
+                                    isLegacy ? "velocity structure error" : "velocity MSE"
+                                }
                                 emit(.init(type: "epoch",
                                     message: "Epoch \(immutableInherited.epochs + displayEpoch) · \(metricLabel) \(lastLoss)",
                                     epoch: displayEpoch, loss: lastLoss,
@@ -3138,16 +3217,19 @@ extension LoomProject {
                             }
                             try serviceCheckpointRequest()
                             if stageName == nil || isRefiner {
-                                tracker.begin(stage: .verifyingSources, now: clock())
-                                emit(.init(type: "status", message: "Verifying original training maps before export…"))
-                                for sample in trainingSamples {
+                                func verifySources(_ phase: String) throws {
+                                    tracker.begin(stage: .verifyingSources, now: clock())
+                                    emit(.init(type: "status", message: "Verifying original training maps \(phase) export…"))
+                                    for sample in trainingSamples {
+                                        try token.check()
+                                        try serviceCheckpointRequest()
+                                        try verifySample(sample)
+                                    }
+                                    try immutableProofs.verifyAll(cancellation: token) { _ in try serviceCheckpointRequest() }
                                     try serviceCheckpointRequest()
-                                    try verifySample(sample)
+                                    try token.check()
                                 }
-                                try immutableProofs.verifyAll(cancellation: token) { _ in try serviceCheckpointRequest() }
-                                try serviceCheckpointRequest()
-                            }
-                            if stageName == nil || isRefiner {
+                                try verifySources("before")
                                 tracker.begin(stage: .exporting, now: clock())
                                 let finalWeights = try selectedStageWeights()
                                 try NativeWeights.write(finalWeights, to: weights, metadata: [
@@ -3157,6 +3239,7 @@ extension LoomProject {
                                 let compiled = try NativeCoreML.export(weights: finalWeights, architecture: architecture,
                                     imageSize: exportSize, to: coreML)
                                 try? FileManager.default.removeItem(at: compiled)
+                                try verifySources("after")
                                 automaticCheckpoint("completed", epochComplete: true)
                                 try writeProgress("completed")
                                 tracker.begin(stage: .completed, now: clock())
@@ -3199,10 +3282,7 @@ extension LoomProject {
                                 stageEpochs: settings.epochs,
                                 epochOffset: 0,
                                 targetOutputSize: baseSize,
-                                initialWeights: immutableStage1Weights,
-                                initialOptimizer: immutableOptimizerState,
-                                initialEMA: immutableEMAWeights,
-                                initialOptUpdateCount: immutableInitialUpdateCount,
+                                initial: initialPrimary,
                                 restoringCursor: immutableCursor,
                                 seedOffset: 0,
                                 baseWeightsSHA: nil,
@@ -3228,10 +3308,7 @@ extension LoomProject {
                             stageEpochs: settings.refinerEpochs,
                             epochOffset: settings.epochs,
                             targetOutputSize: settings.imageSize,
-                            initialWeights: immutableStage2Weights,
-                            initialOptimizer: resumingRefiner ? immutableOptimizerState : nil,
-                            initialEMA: resumingRefiner ? immutableEMAWeights : nil,
-                            initialOptUpdateCount: resumingRefiner ? immutableInitialUpdateCount : 0,
+                            initial: initialRefiner,
                             restoringCursor: resumingRefiner ? immutableCursor : nil,
                             seedOffset: settings.epochs,
                             baseWeightsSHA: baseWeightsSHA,
@@ -3246,10 +3323,7 @@ extension LoomProject {
                             stageEpochs: settings.epochs,
                             epochOffset: 0,
                             targetOutputSize: settings.imageSize,
-                            initialWeights: immutableStage1Weights,
-                            initialOptimizer: immutableOptimizerState,
-                            initialEMA: immutableEMAWeights,
-                            initialOptUpdateCount: immutableInitialUpdateCount,
+                            initial: initialPrimary,
                             restoringCursor: immutableCursor,
                             seedOffset: 0,
                             baseWeightsSHA: nil,
@@ -3265,36 +3339,36 @@ extension LoomProject {
                     return (update, lastLoss, history.count, baseWeightsSHA, baseCoreMLSHA)
                 }.value
             } onCancel: { token.cancel() }
+
+            try token.check()
+            let currentPlan = try discoverPlan()
+            guard currentPlan.samples == trainingSamples,
+                  stamps.allSatisfy({ FileStamp.stat($0.key.path)?.sameContent(as: $0.value) == true }) else {
+                throw LoomError("Diffuse generator membership changed during training. Refresh and train again.")
+            }
+            let samplerID = DiffuseFlowV2.samplerIdentifier(for: finalArch)
+            let run = DiffuseGeneratorRun(id: runID, projectID: document.id, datasetID: datasetID, category: category,
+                settings: settings, createdAt: runMetadata.createdAt, materialCount: plan.materialCount,
+                sourceImageCount: plan.sourceImageCount, updates: result.updates + inherited.updates, loss: result.loss,
+                weightsSHA256: try NativeFileHash.sha256(weights), coreMLSHA256: try NativeFileHash.sha256(coreML),
+                architecture: finalArch.identifier, product: finalArch.mapKind, sampler: samplerID,
+                requestedSeed: requestedSeed, label: cleanLabel, lineage: preparedLineage,
+                epochsCompleted: result.epochs, priorEpochs: inherited.epochs, priorUpdates: inherited.updates,
+                baseWeightsSHA256: result.baseWeightsSHA, baseCoreMLSHA256: result.baseCoreMLSHA,
+                baseArchitecture: refinerArch != nil ? primaryArch.identifier : nil,
+                baseProduct: refinerArch != nil ? primaryArch.mapKind : nil,
+                architectureMode: settings.architectureMode, targetMode: settings.targetMode)
+            try Task.checkCancellation()
+            try encoder.encode(run).write(to: folder.appendingPathComponent("generator.json"), options: .atomic)
+            runMetadata.status = "completed"
+            try? ExperimentalRunFiles.writeRunMetadata(runMetadata, to: folder)
+            progress(.init(type: "summary", message: "Saved \(category) \(settings.architectureMode.shortName) generator · \(run.updates) updates", progress: 1))
+            return run
         } catch {
             runMetadata.status = error is TrainingSavedStop ? "saved_stopped" : error is CancellationError ? "cancelled" : "failed"
             try? ExperimentalRunFiles.writeRunMetadata(runMetadata, to: folder)
             throw error
         }
-
-        try token.check()
-        let currentPlan = try discoverPlan()
-        guard currentPlan.samples == trainingSamples,
-              stamps.allSatisfy({ FileStamp.stat($0.key.path)?.sameContent(as: $0.value) == true }) else {
-            throw LoomError("Diffuse generator membership changed during training. Refresh and train again.")
-        }
-        runMetadata.status = "completed"
-        try? ExperimentalRunFiles.writeRunMetadata(runMetadata, to: folder)
-        let samplerID = DiffuseFlowV2.samplerIdentifier(for: finalArch)
-        let run = DiffuseGeneratorRun(id: runID, projectID: document.id, datasetID: datasetID, category: category,
-            settings: settings, createdAt: runMetadata.createdAt, materialCount: plan.materialCount,
-            sourceImageCount: plan.sourceImageCount, updates: result.updates + inherited.updates, loss: result.loss,
-            weightsSHA256: try NativeFileHash.sha256(weights), coreMLSHA256: try NativeFileHash.sha256(coreML),
-            architecture: finalArch.identifier, product: finalArch.mapKind, sampler: samplerID,
-            requestedSeed: requestedSeed, label: cleanLabel, lineage: preparedLineage,
-            epochsCompleted: result.epochs, priorEpochs: inherited.epochs, priorUpdates: inherited.updates,
-            baseWeightsSHA256: result.baseWeightsSHA, baseCoreMLSHA256: result.baseCoreMLSHA,
-            baseArchitecture: refinerArch != nil ? primaryArch.identifier : nil,
-            baseProduct: refinerArch != nil ? primaryArch.mapKind : nil,
-            architectureMode: settings.architectureMode, targetMode: settings.targetMode)
-        try Task.checkCancellation()
-        try encoder.encode(run).write(to: folder.appendingPathComponent("generator.json"), options: .atomic)
-        progress(.init(type: "summary", message: "Saved \(category) \(settings.architectureMode.shortName) generator · \(run.updates) updates", progress: 1))
-        return run
     }
 
     public func generateDiffuse(runID: String, source: TrainingWeightSource = .model,

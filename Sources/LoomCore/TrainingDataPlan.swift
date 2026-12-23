@@ -165,7 +165,13 @@ public struct TrainingDataPlan: Sendable {
         ignoredSourceImageCount = uniqueSources.filter(\.ignored).count
         eligiblePairCount = eligible.count
         eligibleMaterialCount = Set(eligible.map { $0.input.url.deletingLastPathComponent().standardizedFileURL }).count
-        let split = TrainingSelectionMath.splitByMaterialFolder(items: pairs, sourceFolder: sourceFolder,
+        // Apply exposure exclusions after the resolution ceiling (so skipping the
+        // lowest tier cannot move it), but before choosing held-out folders.
+        let active = pairs.filter {
+            Self.visitsPerEpoch(for: $0, imageSize: settings.imageSize,
+                highResMultiplier: settings.cropsPerHighResImage, visitsPerResolution: settings.visitsPerResolution) > 0
+        }
+        let split = TrainingSelectionMath.splitByMaterialFolder(items: active, sourceFolder: sourceFolder,
             validationFraction: settings.validationFraction, validationSeed: settings.validationSeed,
             folder: { $0.input.url.deletingLastPathComponent() })
         validation = split.validation
@@ -176,7 +182,10 @@ public struct TrainingDataPlan: Sendable {
             $0 + Self.visitsPerEpoch(for: $1, imageSize: settings.imageSize,
                 highResMultiplier: settings.cropsPerHighResImage, visitsPerResolution: settings.visitsPerResolution)
         }
-        let valVisits = validation.reduce(0) { $0 + Self.visitsPerEpoch(for: $1, imageSize: settings.imageSize, highResMultiplier: settings.validationCropsPerImage) }
+        let valVisits = validation.reduce(0) {
+            $0 + factoryValidationCrops(width: $1.input.width, height: $1.input.height,
+                size: settings.imageSize, count: settings.validationCropsPerImage, spreadSingleAxis: true).count
+        }
         epochTrainingVisits = trainVisits
         epochValidationVisits = valVisits
         batchesPerEpoch = settings.batchesPerEpoch(pairCount: trainVisits)

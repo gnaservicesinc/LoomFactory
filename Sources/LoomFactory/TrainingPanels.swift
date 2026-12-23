@@ -696,7 +696,7 @@ struct TrainingSourceSummary: View {
                 }
             }
             if plan.excludedPairCount > 0 {
-                Text("\(plan.excludedPairCount.formatted()) usable pairs excluded by the resolution-level setting.")
+                Text("Resolution and exposure settings exclude \(plan.excludedPairCount.formatted()) usable pairs.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             if plan.unavailableMaterialCount > 0 {

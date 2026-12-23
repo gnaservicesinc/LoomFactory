@@ -8,6 +8,89 @@ import XCTest
 @testable import LoomCore
 
 final class TrainingAuditAndFeaturesTests: XCTestCase {
+    func testWideAndTallValidationCropsCoverTheAvailableRange() {
+        let expected = Array(stride(from: 0, through: 1024, by: 128))
+        let wide = factoryValidationCrops(width: 2048, height: 1024, size: 1024, count: 9, spreadSingleAxis: true)
+        let tall = factoryValidationCrops(width: 1024, height: 2048, size: 1024, count: 9, spreadSingleAxis: true)
+        XCTAssertEqual(wide.map(\.x), expected)
+        XCTAssertEqual(tall.map(\.y), expected)
+        XCTAssertTrue(wide.allSatisfy { $0.y == 0 })
+        XCTAssertTrue(tall.allSatisfy { $0.x == 0 })
+        XCTAssertEqual(factoryValidationCrops(width: 65, height: 64, size: 64, count: 9, spreadSingleAxis: true).map(\.x), [0, 1])
+    }
+
+    func testContinuedNoiseAndShuffleStreamsDoNotReplayTheFirstRun() {
+        var first = FactoryRandom(seed: 0)
+        let original = Set((0..<32).map { _ in first.next() })
+        var continuation = FactoryRandom(seed: 0, priorEpochs: 4)
+        var repeated = FactoryRandom(seed: 0, priorEpochs: 4)
+        for _ in 0..<32 {
+            let next = continuation.next()
+            XCTAssertFalse(original.contains(next))
+            XCTAssertEqual(next, repeated.next())
+        }
+    }
+
+    func testCompact21SkippedResolutionDoesNotChooseBestWeightsOrBlockResume() async throws {
+        let root = try makeMaterialDataset(resolutions: [64, 128], includeValidation: true, fixedHeight: 64)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let project = try LoomProject(sourceFolder: root)
+        let category = ImageMetadataStore.categoryID("Bricks")
+        let settings = TrainingSettings(imageSize: 64, sourceResolutionLevels: 0, epochs: 2, seed: 77,
+            modelWidth: 8, modelBlocks: 1, validationFraction: 0.5, exportBestWeights: true,
+            modelArchitecture: NativeArchitecture.compactV2SharedIdentifier, useEMA: true,
+            visitsPerResolution: ["64x64": 0, "128x64": 2], validationCropsPerImage: 4)
+        let snapshot = try await project.snapshot()
+        let plan = try XCTUnwrap(snapshot.trainingPlan(datasetID: category, map: .depth, settings: settings))
+        XCTAssertEqual(plan.validation.map(\.input.width), [128])
+        XCTAssertEqual(plan.epochValidationVisits, 4)
+        let trained = try await project.trainMap(datasetID: category, map: .depth, settings: settings) { _ in }
+        let request = try NativeFactoryTraining.json(trained.directory.appendingPathComponent("request.json"))
+        XCTAssertEqual((request["samples"] as? [[String: Any]])?.count, 2)
+        XCTAssertEqual(request["validation_crop_grid"] as? String, "single-axis-v2")
+        let checkpoints = try CheckpointArchive.descriptors(in: trained.directory)
+            .map { try NativeFactoryTraining.json($0) }
+        let epochSave = try XCTUnwrap(checkpoints.first {
+            $0["status"] as? String == "training" && $0["epochs_completed"] as? Int == 1
+        })
+        XCTAssertNotNil(epochSave["resume_cursor"])
+        let latest = trained.directory.appendingPathComponent("checkpoint.json")
+        let completed = try NativeFactoryTraining.json(latest)
+        let best = try XCTUnwrap(completed["best_weights_path"] as? String)
+        let exported = try NativeWeights.read(from: trained.directory.appendingPathComponent("model.safetensors"))
+        XCTAssertTrue(try NativeWeights.read(from: trained.directory.appendingPathComponent(best)) == exported)
+        try ExperimentalRunFiles.writeJSON(epochSave, to: latest)
+        let resumed = try await project.trainMap(datasetID: category, map: .depth, settings: settings,
+            start: .checkpoint(runID: trained.id)) { _ in }
+        let replay = try NativeFactoryTraining.json(resumed.directory.appendingPathComponent("checkpoint.json"))
+        XCTAssertEqual(replay["updates"] as? Int, 4)
+        XCTAssertEqual(replay["optimizer_updates"] as? Int, 4)
+        for key in ["weights_sha256", "optimizer_sha256", "ema_weights_sha256", "best_weights_sha256"] {
+            XCTAssertEqual(try XCTUnwrap(replay[key] as? String), try XCTUnwrap(completed[key] as? String), key)
+        }
+        var damaged = epochSave
+        damaged.removeValue(forKey: "best_weights_path")
+        try ExperimentalRunFiles.writeJSON(damaged, to: latest)
+        do {
+            _ = try await project.trainMap(datasetID: category, map: .depth, settings: settings,
+                start: .checkpoint(runID: trained.id)) { _ in }
+            XCTFail("A saved best score requires its matching weights")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("best validation"), error.localizedDescription)
+        }
+    }
+
+    func testCompact21ValidationChangesCannotReuseIncomparableBestEpoch() {
+        var settings = TrainingSettings(validationFraction: 0.5, modelArchitecture: NativeArchitecture.compactV2SharedIdentifier,
+                                        useEMA: true, exportEMAWeights: true, validationCropsPerImage: 4)
+        let saved = NativeFactoryTraining.settingsJSON(settings)
+        settings.exportEMAWeights = false
+        XCTAssertFalse(TrainingCheckpointCursor.compatibleSettings(saved, current: NativeFactoryTraining.settingsJSON(settings)))
+        settings.exportEMAWeights = true
+        settings.validationCropsPerImage = 1
+        XCTAssertFalse(TrainingCheckpointCursor.compatibleSettings(saved, current: NativeFactoryTraining.settingsJSON(settings)))
+    }
+
     func testNativePreparationPipelineCloseCancelsWorkerWithoutCancellingRunToken() throws {
         let sharedCancellation = NativeCancellation()
         let pipeline = NativePreparationPipeline<Int>(cancellation: sharedCancellation, capacity: 1)
@@ -328,17 +411,18 @@ final class TrainingAuditAndFeaturesTests: XCTestCase {
         XCTAssertEqual(TrainingNetwork.residual.defaultObjective(for: .roughness), .logitCrossEntropyV2)
     }
 
-    private func makeMaterialDataset(resolutions: [Int], includeValidation: Bool) throws -> URL {
+    private func makeMaterialDataset(resolutions: [Int], includeValidation: Bool, fixedHeight: Int? = nil) throws -> URL {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("loom-audit-" + UUID().uuidString)
         let materials = includeValidation ? ["brick_a", "brick_b"] : ["brick_a"]
         for material in materials {
             let folder = root.appendingPathComponent(material, isDirectory: true)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             for size in resolutions {
+                let height = fixedHeight ?? size
                 for (suffix, role, ch) in [("diff", MapRole.diffuse, 3), ("disp", MapRole.depth, 1)] {
                     let url = folder.appendingPathComponent("\(material)_\(suffix)_\(size).png")
-                    let pixels = (0..<(size * size * ch)).map { Float(($0 * 13 + 7) % 241) / 240 }
-                    try ModelTestImage.writePNG(pixels, channels: ch, width: size, height: size, to: url)
+                    let pixels = (0..<(size * height * ch)).map { Float(($0 * 13 + 7) % 241) / 240 }
+                    try ModelTestImage.writePNG(pixels, channels: ch, width: size, height: height, to: url)
                     var metadata = ImageMetadata(pairingKey: "\(material)_\(size)", role: role, category: "Bricks")
                     metadata.roleWasManuallySelected = true; metadata.pairingWasManuallySelected = true
                     try ImageMetadataStore.write(metadata, to: url)

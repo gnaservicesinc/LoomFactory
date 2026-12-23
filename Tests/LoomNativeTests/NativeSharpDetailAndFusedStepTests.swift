@@ -124,6 +124,8 @@ final class NativeSharpDetailAndFusedStepTests: XCTestCase {
     }
 
     func testLearningRateSchedulesAndOverflowSafeGradientNorm() throws {
+        XCTAssertEqual(NativeTrainingOptions.learningRate(base: 0.001, step: 0, totalSteps: 1, stepsPerEpoch: 1,
+            warmupEpochs: 0, schedule: "wsd", minimumRatio: 0), 0.001)
         try available()
         // WSD: 20 updates warmup, hold until 75% of post-warmup (80 steps -> hold 60, cooldown 20)
         XCTAssertEqual(NativeTrainingOptions.learningRate(base: 1.0, step: 9, totalSteps: 100, stepsPerEpoch: 10, warmupEpochs: 0, schedule: "wsd", minimumRatio: 0.1, warmupUpdates: 20), 0.5, accuracy: 1e-9)

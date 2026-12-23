@@ -127,6 +127,8 @@ public struct NativeTrainingOptions: Sendable, Equatable {
             let fraction = decaySteps > 1 ? min(1.0, max(0.0, Double(postWarmup) / Double(decaySteps - 1))) : 0.0
             return base * (minimumRatio + (1 - minimumRatio) * (1 + cos(.pi * fraction)) / 2)
         case "wsd":
+            // A single update must reach the base rate before any cooldown.
+            guard decaySteps > 1 else { return base }
             let cooldownSteps = max(1, Int((Double(decaySteps) * 0.25).rounded()))
             let holdSteps = max(0, decaySteps - cooldownSteps)
             if postWarmup < holdSteps { return base }

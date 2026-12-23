@@ -499,7 +499,7 @@ final class FactoryModel {
            effectiveTrainingSettings.earlyStoppingPatience > 0, plan.validationPairCount == 0 {
             return "Early stopping needs held-out pairs from another material folder. Disable early stopping or add another tagged material folder."
         }
-        if let plan = trainingPlan, plan.trainingPairCount > 0, plan.epochTrainingVisits == 0 {
+        if let plan = trainingPlan, plan.eligiblePairCount > 0, plan.epochTrainingVisits == 0 {
             return "At least one training resolution must have 1 or more visits per epoch."
         }
         if let issue = currentTrainingPlan().issue { return issue }
@@ -1544,7 +1544,7 @@ final class FactoryModel {
         if let issue = effectiveGeneratorSettings.validationIssue { return issue }
         if !generatorCategory.isEmpty {
             let plan = generatorPlan(for: generatorCategory)
-            if plan.trainingCount > 0 && plan.epochTrainingVisits == 0 {
+            if plan.eligibleCount > 0 && plan.epochTrainingVisits == 0 {
                 return "At least one training resolution must have 1 or more visits per epoch."
             }
         }

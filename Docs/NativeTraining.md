@@ -93,11 +93,22 @@ New training settings use seed `-1`, resolved once from
 `SystemRandomNumberGenerator` before the run is recorded. Requests, run metadata,
 checkpoints and model descriptors contain the resolved nonnegative seed. An
 explicit seed remains reproducible; missing legacy seeds retain their seed-zero
-interpretation. Continuing with `-1` inherits the saved seed. The validation seed
+interpretation. Continuing with `-1` draws a new seed and starts a fresh
+optimizer and epoch schedule. Use the recorded fixed seed and matching settings
+to resume an unfinished checkpoint with a saved position. The validation seed
 remains explicit so architecture comparisons can keep a common material split.
 
-Every new run takes one exact native crop per selected material resolution and
-paired diffuse variant per epoch. A seeded permutation covers all integer origins
+Per-resolution exposures override the default training crop counts. Zero skips
+that resolution in source recovery, training, validation and source checks.
+Factory applies the resolution limit before skipping tiers, then splits the
+remaining material folders. A change in validation crop count or the choice
+between live and EMA validation weights starts a new schedule and resets the
+best score and early-stopping counter. Compatible optimizer state can carry over.
+When one side of a held-out image matches the crop size, four or more validation
+crops spread across the longer side. For example, nine 1K crops on a 2K × 1K
+image start 128 pixels apart. Older scores from a different grid stay in history.
+
+Each visit uses an exact native crop. A seeded permutation covers all integer origins
 over `0...(width-size)` and `0...(height-size)`, including both edges, without
 replacement. An origin repeats only after that source's finite set is exhausted.
 At a 1K training grid, a 1K original has one origin, 2K has 1,050,625, 8K has

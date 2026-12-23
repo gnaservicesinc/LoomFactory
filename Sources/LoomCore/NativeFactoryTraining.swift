@@ -28,9 +28,15 @@ enum NativeFactoryTraining {
         guard !epochTemplate.isEmpty else {
             throw LoomError("At least one training resolution must have 1 or more visits per epoch.")
         }
+        var serializedSettings = settingsJSON(settings)
+        let spreadSingleAxis = settings.validationCropsPerImage > 3 && plan.validation.contains {
+            min($0.input.width, $0.input.height) == settings.imageSize &&
+            max($0.input.width, $0.input.height) > settings.imageSize
+        }
+        if spreadSingleAxis { serializedSettings["validation_crop_grid"] = "single-axis-v2" }
         let validationVisits: [FactoryValidationVisit] = plan.validation.flatMap { pair in
             factoryValidationCrops(width: pair.input.width, height: pair.input.height,
-                size: settings.imageSize, count: settings.validationCropsPerImage).map {
+                size: settings.imageSize, count: settings.validationCropsPerImage, spreadSingleAxis: spreadSingleAxis).map {
                 FactoryValidationVisit(pair: pair, crop: $0)
             }
         }
@@ -103,7 +109,7 @@ enum NativeFactoryTraining {
                 }
             }
         }
-        var request = settingsJSON(settings)
+        var request = serializedSettings
         request.merge(versionJSON) { _, new in new }
         request.merge(["schema": "loom-factory-training-v1", "backend": "swift-mpsgraph-metal", "source_root": root.path,
                        "output_directory": output.path, "project_id": projectID, "dataset_id": dataset.id,
@@ -169,7 +175,7 @@ enum NativeFactoryTraining {
                 let saved = descriptor["settings"] as? [String: Any] ?? [:]
                 let optimizerKeys = ["optimizer", "weight_decay", "exclude_norm_and_bias_from_weight_decay", "beta1", "beta2", "momentum", "scalar_loss", "seed", "exaggerate_features", "image_size"]
                 if settings.requestedSeed != -1, let path = descriptor["optimizer_path"] as? String,
-                   TrainingCheckpointCursor.compatibleSettings(saved, current: settingsJSON(settings), keys: optimizerKeys) {
+                   TrainingCheckpointCursor.compatibleSettings(saved, current: serializedSettings, keys: optimizerKeys) {
                     let file = try TrainingRunFiles.containedFile(path, directory: folder)
                     guard descriptor["optimizer_sha256"] as? String == (try sha(file)),
                           let count = descriptor["optimizer_updates"] as? Int, count >= 0 else {
@@ -185,7 +191,7 @@ enum NativeFactoryTraining {
                     }
                     if descriptor["status"] as? String != "completed",
                        let object = descriptor["resume_cursor"],
-                       TrainingCheckpointCursor.compatibleSettings(saved, current: settingsJSON(settings)) {
+                       TrainingCheckpointCursor.compatibleSettings(saved, current: serializedSettings) {
                         let cursor = try JSONDecoder().decode(TrainingCheckpointCursor.self,
                             from: JSONSerialization.data(withJSONObject: object))
                         guard try cursor.sourceFingerprint == sourceFingerprint() else {
@@ -207,14 +213,22 @@ enum NativeFactoryTraining {
                               completed == cursor.epoch * stepsPerEpoch + cursor.epochUpdates else {
                             throw LoomError("This checkpoint's saved update count or epoch history is inconsistent. Choose another saved version.")
                         }
-                        restoredCursor = cursor; restoredDescriptor = descriptor
-                        if let path = descriptor["best_weights_path"] as? String {
+                        if let epoch = cursor.bestEpoch {
+                            guard epoch > 0, epoch <= rows.count,
+                                  let score = cursor.bestLoss, score.isFinite,
+                                  rows[epoch - 1]["validation_loss"] as? Double == score,
+                                  let path = descriptor["best_weights_path"] as? String else {
+                                throw LoomError("This checkpoint's best validation epoch, score or weights are missing or inconsistent. Choose another saved version.")
+                            }
                             let file = try TrainingRunFiles.containedFile(path, directory: folder)
                             guard descriptor["best_weights_sha256"] as? String == (try sha(file)) else {
                                 throw LoomError("The saved best-validation weights checksum changed.")
                             }
                             restoredBestWeights = try NativeWeights.read(from: file)
+                        } else if cursor.bestLoss != nil || descriptor["best_weights_path"] != nil {
+                            throw LoomError("This checkpoint has no matching best validation epoch. Choose another saved version.")
                         }
+                        restoredCursor = cursor; restoredDescriptor = descriptor
                     }
                 }
             }
@@ -252,11 +266,7 @@ enum NativeFactoryTraining {
         if restoredCursor == nil && inherited.epochs > 0 {
             augmentation.setContinuationEpochOffset(inherited.epochs)
         }
-        var rng = FactoryRandom(seed: UInt64(settings.seed))
-        if restoredCursor == nil && inherited.epochs > 0 {
-            rng.state ^= UInt64(inherited.epochs) &* 0x9e3779b97f4a7c15
-            _ = rng.next()
-        }
+        var rng = FactoryRandom(seed: UInt64(settings.seed), priorEpochs: inherited.epochs)
         var recordedTrainingLayout = false
         if let state = restoredCursor?.randomState { rng.state = state }
         var cursor = restoredCursor
@@ -305,7 +315,7 @@ enum NativeFactoryTraining {
                 var descriptor: [String: Any] = ["schema": "loom-factory-checkpoint-v1", "status": status, "project_id": projectID,
                     "dataset_id": dataset.id, "dataset_name": dataset.name, "kind": "map", "map": map.rawValue,
                     "architecture": architecture.identifier, "architecture_config": architectureJSON(architecture),
-                    "settings": settingsJSON(settings), "epochs_completed": history.count, "updates": update, "history": history,
+                    "settings": serializedSettings, "epochs_completed": history.count, "updates": update, "history": history,
                     "optimizer_updates": session.updateCount, "backend": "swift-mpsgraph-metal",
                     "continuation": fingerprint == nil ? "weights and optimizer; new epoch schedule until source proofs are complete"
                         : "weights, optimizer state and completed-update epoch position",
@@ -673,7 +683,11 @@ enum NativeFactoryTraining {
             try serviceCheckpointRequest()
             try cancellation.check()
             let exportEpoch = settings.exportBestWeights ? (bestEpoch ?? history.count) : history.count
-            var training = settingsJSON(settings)
+            guard exportEpoch > 0, exportEpoch <= history.count,
+                  let finalLoss = history[exportEpoch - 1]["loss"] as? Double, finalLoss.isFinite else {
+                throw LoomError("The selected export epoch has no valid training loss. Choose another saved checkpoint.")
+            }
+            var training = serializedSettings
             training.merge(["epochs": history.count, "requested_epochs": settings.epochs, "updates": update, "history": history,
                 "stopped_early": stoppedEarly,
                 "training_sample_count": plan.training.count, "validation_sample_count": plan.validation.count,
@@ -688,7 +702,6 @@ enum NativeFactoryTraining {
             training["total_epochs"] = inherited.epochs + history.count
             training["total_updates"] = inherited.updates + update
             training["total_duration_seconds"] = measured.elapsedSeconds
-            let finalLoss = history[exportEpoch - 1]["loss"] as! Double
             var descriptor: [String: Any] = ["schema": "loom-factory-model-v1", "status": "completed", "kind": "map",
                 "project_id": projectID, "dataset_id": dataset.id, "dataset_name": dataset.name, "map": map.rawValue,
                 "architecture": architecture.identifier, "architecture_config": architectureJSON(architecture), "final_loss": finalLoss,
@@ -805,7 +818,8 @@ private struct FactoryValidationVisit {
     let crop: NativeCropTransform
 }
 
-func factoryValidationCrops(width: Int, height: Int, size: Int, count: Int) -> [NativeCropTransform] {
+func factoryValidationCrops(width: Int, height: Int, size: Int, count: Int,
+                            spreadSingleAxis: Bool = false) -> [NativeCropTransform] {
     let centerX = (width - size) / 2
     let centerY = (height - size) / 2
     guard count > 1, width > size || height > size else {
@@ -814,6 +828,21 @@ func factoryValidationCrops(width: Int, height: Int, size: Int, count: Int) -> [
     var coords: [(Int, Int)] = [(centerX, centerY)]
     let maxX = max(0, width - size)
     let maxY = max(0, height - size)
+    if spreadSingleAxis && count > 3 && (maxX == 0 || maxY == 0) {
+        // On a strip, the 2D grid collapses to three positions. Subdivide
+        // the widest remaining gap instead of walking one pixel at a time.
+        let span = max(maxX, maxY)
+        var offsets = [0, span]
+        while offsets.count < count {
+            guard let i = offsets.indices.dropFirst().max(by: {
+                offsets[$0] - offsets[$0 - 1] < offsets[$1] - offsets[$1 - 1]
+            }) else { break }
+            let gap = offsets[i] - offsets[i - 1]
+            guard gap > 1 else { break }
+            offsets.insert(offsets[i - 1] + gap / 2, at: i)
+        }
+        return offsets.map { NativeCropTransform(x: maxX == 0 ? 0 : $0, y: maxY == 0 ? 0 : $0, size: size) }
+    }
     let gridSide = count <= 4 ? 2 : 3
     for gy in 0..<gridSide {
         let y = gridSide > 1 ? (maxY * gy) / (gridSide - 1) : centerY
@@ -846,7 +875,16 @@ func factoryValidationCrops(width: Int, height: Int, size: Int, count: Int) -> [
 
 struct FactoryRandom: RandomNumberGenerator {
     var state: UInt64
-    init(seed: UInt64) { state = seed }
+    init(seed: UInt64, priorEpochs: Int = 0) {
+        state = seed
+        if priorEpochs > 0 {
+            // Use the mixed output as a new seed. Merely advancing the counter
+            // by the epoch count replays earlier samples when seed is zero.
+            state ^= UInt64(priorEpochs) &* 0x9e3779b97f4a7c15
+            let mixed = next()
+            state = mixed
+        }
+    }
     mutating func next() -> UInt64 {
         state &+= 0x9e3779b97f4a7c15; var v = state
         v = (v ^ (v >> 30)) &* 0xbf58476d1ce4e5b9; v = (v ^ (v >> 27)) &* 0x94d049bb133111eb; return v ^ (v >> 31)

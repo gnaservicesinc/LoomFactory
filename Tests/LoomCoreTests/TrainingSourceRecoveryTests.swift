@@ -30,6 +30,29 @@ final class TrainingSourceRecoveryTests: XCTestCase {
         var ignored = image(1); ignored.ignored = true
         XCTAssertTrue(TrainingSourceRecovery.materials(images: [ignored], category: "Tiles", settings: settings).isEmpty)
     }
+    func testSkippedTiersAndExcludedFoldersAreNotFetchedForTraining() {
+        var excluded = image(1, folder: "Other")
+        excluded.excludedTrainers = [.pbr]
+        let images = [image(1), excluded]
+        let settings = TrainingSettings(sourceResolutionLevels: 3, visitsPerResolution: ["1024x1024": 0, "2048x2048": 0])
+        XCTAssertEqual(TrainingSourceRecovery.materials(images: images, category: "Tiles", settings: settings).map(\.tiers), [[4]])
+        let diffuse = TrainingSourceRecovery.materials(images: images, category: "Tiles", imageSize: 1024,
+            sourceResolutionLevels: 3, visitsPerResolution: settings.visitsPerResolution, trainer: .diffuseGenerator)
+        XCTAssertEqual(diffuse.map(\.tiers), [[4], [4]])
+        XCTAssertEqual(diffuse.first { $0.folder.lastPathComponent == "Other" }?.excludedTrainers, [.pbr])
+    }
+
+    func testColorVariantsDownloadSharedPBRTargetsOnlyOnce() {
+        let variants = ["col01", "col02"].map {
+            TrainingSourceRecovery.Material(asset: "stone", folder: root, category: "Tiles",
+                                             tiers: [4], diffuseSuffix: $0)
+        }
+        let pending = TrainingSourceRecovery.plannedDownloads(materials: variants,
+            roles: [.diffuse, .depth, .roughness, .normal], images: [])
+        let roles = pending.flatMap { $0.missing.map { $0.1 } }
+        XCTAssertEqual(roles, [.diffuse, .depth, .roughness, .normal, .diffuse])
+    }
+
     func testAutomaticCategoryMatchingNeverRequests16KEvenWhenSomeLocalSourcesAre16K() {
         let images = [image(1), image(4), image(16, folder: "Other")]
         let materials = TrainingSourceRecovery.materials(images: images, category: "Tiles", settings: .init(sourceResolutionLevels: 0))

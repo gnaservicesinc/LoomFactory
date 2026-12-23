@@ -8,6 +8,32 @@ import XCTest
 @testable import LoomCore
 
 final class RequestedFeaturesTests: XCTestCase {
+    func testJointPBRRechecksThePreparedMapsButAllowsReviewEdits() async throws {
+        let root = try makeMultiCategoryCorpus()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let project = try LoomProject(sourceFolder: root)
+        let snapshot = try await project.snapshot()
+        let plan = DiffuseGeneratorPlan.plan(images: snapshot.images, datasetID: ImageMetadataStore.categoryID("Bricks"),
+            settings: makeDiffuseSettings(size: 64, targetMode: .jointPBR))
+        let sample = try XCTUnwrap(plan.samples.first)
+        let normal = try XCTUnwrap(sample.normalFile)
+        var tag = try XCTUnwrap(ImageMetadataStore.read(normal))
+        tag.verified.toggle()
+        tag.note = "Reviewed during training"
+        try ImageMetadataStore.write(tag, to: normal)
+        try sample.verifyTrainingTags(jointPBR: true)
+        for change in ["pair", "convention", "identity"] {
+            var changed = tag
+            switch change {
+            case "pair": changed.pairingKey = "different material"
+            case "convention": changed.normalConvention = "DirectX"
+            default: changed.id = UUID().uuidString
+            }
+            try ImageMetadataStore.write(changed, to: normal)
+            XCTAssertThrowsError(try sample.verifyTrainingTags(jointPBR: true), change)
+        }
+    }
+
     func testExclusionsDefaultOffPropagateAcrossMaterialAndCategoryAndFilterAllFourTrainers() async throws {
         let root = try makeMultiCategoryCorpus()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -100,7 +126,8 @@ final class RequestedFeaturesTests: XCTestCase {
             validationFraction: 0, visitsPerResolution: ["64x64": 3, "128x128": 0]
         )
         let pbrPlan = try XCTUnwrap(snapshot.trainingPlan(datasetID: bricksID, map: .depth, settings: pbrSettings))
-        XCTAssertEqual(pbrPlan.trainingPairCount, 4)
+        XCTAssertEqual(pbrPlan.eligiblePairCount, 4)
+        XCTAssertEqual(pbrPlan.trainingPairCount, 2)
         XCTAssertEqual(pbrPlan.epochTrainingVisits, 6)
         XCTAssertEqual(pbrPlan.trainingSampleVisits, 12)
         XCTAssertEqual(pbrPlan.resolutions.first { $0.width == 64 }?.visitsPerEpoch, 6)
@@ -110,6 +137,8 @@ final class RequestedFeaturesTests: XCTestCase {
         var diffSettings = makeDiffuseSettings(size: 64)
         diffSettings.visitsPerResolution = ["64x64": 0, "128x128": 4]
         let diffPlan = DiffuseGeneratorPlan.plan(images: snapshot.images, datasetID: bricksID, settings: diffSettings)
+        XCTAssertEqual(diffPlan.eligibleCount, 4)
+        XCTAssertEqual(diffPlan.training.map(\.width), [128, 128])
         XCTAssertEqual(diffPlan.epochTrainingVisits, 8)
         XCTAssertEqual(diffPlan.resolutions.first { $0.width == 64 }?.visitsPerEpoch, 0)
         XCTAssertEqual(diffPlan.resolutions.first { $0.width == 128 }?.visitsPerEpoch, 8)

@@ -79,6 +79,9 @@ extension LoomProject {
               let plan = try current.trainingPlan(datasetID: datasetID, map: map, settings: settings) else {
             throw LoomError("This dataset no longer has images in the source folder. Choose a current dataset.")
         }
+        if plan.eligiblePairCount > 0 && plan.epochTrainingVisits == 0 {
+            throw LoomError("At least one training resolution must have 1 or more visits per epoch.")
+        }
         guard !plan.training.isEmpty else {
             throw LoomError("\(dataset.name) has no matching diffuse/\(map.displayName.lowercased()) pairs at \(settings.imageSize) × \(settings.imageSize). Check the dataset and map types, or choose a crop size that fits.")
         }

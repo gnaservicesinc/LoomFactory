@@ -11,6 +11,7 @@ enum TrainingSourceRecovery {
         let category: String
         let tiers: [Int]
         var diffuseSuffix = "diff"
+        var excludedTrainers: Set<TrainingModelType> = []
     }
     struct PublishedFile: Decodable, Sendable {
         let url: URL
@@ -19,21 +20,28 @@ enum TrainingSourceRecovery {
     }
     static func materials(images: [SourceImage], category: String, settings: TrainingSettings) -> [Material] {
         materials(images: images, category: category,
-                  imageSize: settings.imageSize, sourceResolutionLevels: settings.sourceResolutionLevels)
+                  imageSize: settings.imageSize, sourceResolutionLevels: settings.sourceResolutionLevels,
+                  visitsPerResolution: settings.visitsPerResolution, trainer: .pbr)
     }
 
     static func materials(images: [SourceImage], category: String,
-                          imageSize: Int, sourceResolutionLevels: Int) -> [Material] {
-        let inputs = images.filter { $0.category == category && !$0.ignored && $0.role == .diffuse }
+                          imageSize: Int, sourceResolutionLevels: Int, visitsPerResolution: [String: Int] = [:],
+                          trainer: TrainingModelType = .pbr) -> [Material] {
+        let enabled = images.filter { $0.category == category && !$0.ignored && !$0.excludedTrainers.contains(trainer) }
+        let inputs = enabled.filter { $0.role == .diffuse }
         // Match the category's existing tiers, with an automatic ceiling of 8K.
         // 16K originals are requested only with an explicit resolution setting.
-        let categoryMaximum = min(8, images.filter {
-            $0.category == category && !$0.ignored && $0.width == $0.height &&
+        let categoryMaximum = min(8, enabled.filter {
+            $0.width == $0.height &&
             [1024, 2048, 4096, 8192, 16384].contains($0.width)
         }.map { $0.width / 1024 }.max() ?? 1)
         let folders = Dictionary(grouping: inputs) { $0.url.deletingLastPathComponent().standardizedFileURL }
         return folders.keys.sorted(by: { $0.path < $1.path }).flatMap { folder -> [Material] in
-            let named = folders[folder]!.compactMap { image -> (String, Int, String)? in
+            let inputs = folders[folder]!
+            let exclusions = inputs.dropFirst().reduce(inputs[0].excludedTrainers) {
+                $0.intersection($1.excludedTrainers)
+            }
+            let named = inputs.compactMap { image -> (String, Int, String)? in
                 let name = image.url.deletingPathExtension().lastPathComponent
                 guard let range = name.range(of: #"_(diff|coll?[0-9]+)_(1|2|4|8|16)k$"#, options: .regularExpression),
                       ["png", "jpg", "exr"].contains(image.url.pathExtension.lowercased()) else { return nil }
@@ -50,8 +58,12 @@ enum TrainingSourceRecovery {
                 let base = max(cropTier, present.min() ?? cropTier)
                 let maximum = sourceResolutionLevels == 0 ? min(8, max(base, categoryMaximum))
                     : min(16, base * (1 << (sourceResolutionLevels - 1)))
-                let tiers = [1, 2, 4, 8, 16].filter { $0 >= base && $0 <= maximum }
-                return Material(asset: asset, folder: folder, category: category, tiers: tiers, diffuseSuffix: suffix)
+                let tiers = [1, 2, 4, 8, 16].filter { tier in
+                    let side = tier * 1024
+                    return tier >= base && tier <= maximum && visitsPerResolution["\(side)x\(side)"] != 0
+                }
+                return Material(asset: asset, folder: folder, category: category, tiers: tiers,
+                                diffuseSuffix: suffix, excludedTrainers: exclusions)
             }
         }
     }
@@ -84,34 +96,33 @@ enum TrainingSourceRecovery {
         try await recover(images: images, sourceRoot: sourceRoot, category: category,
                           roles: [.diffuse, map], imageSize: settings.imageSize,
                           sourceResolutionLevels: settings.sourceResolutionLevels,
+                          visitsPerResolution: settings.visitsPerResolution, trainer: .pbr,
                           explicit: explicit, progress: progress)
     }
 
-    static func recover(images: [SourceImage], sourceRoot: URL, category: String, roles: [MapRole],
-                        imageSize: Int, sourceResolutionLevels: Int,
-                        explicit: Bool = true,
-                        progress: @escaping @Sendable (TrainingEvent) -> Void) async throws -> Int {
-        let materials = materials(images: images, category: category, imageSize: imageSize,
-                                  sourceResolutionLevels: sourceResolutionLevels)
-        func counterpartRoles(for role: MapRole) -> [MapRole] {
-            let others = roles.filter { $0 != role }
-            return others.isEmpty ? [.diffuse] : others
+    private static func counterpartImages(for material: Material, tier: Int, role: MapRole,
+                                          roles: [MapRole], images: [SourceImage]) -> [SourceImage] {
+        let others = roles.filter { $0 != role }
+        let otherRoles: [MapRole] = others.isEmpty ? [.diffuse] : others
+        let stems = Set(otherRoles.map {
+            URL(fileURLWithPath: filename(asset: material.asset, role: $0, tier: tier,
+                                          diffuseSuffix: material.diffuseSuffix))
+                .deletingPathExtension().lastPathComponent
+        })
+        return images.filter {
+            $0.category == material.category && otherRoles.contains($0.role) &&
+            $0.width == tier * 1024 && $0.height == tier * 1024 &&
+            $0.url.deletingLastPathComponent().standardizedFileURL == material.folder &&
+            stems.contains($0.url.deletingPathExtension().lastPathComponent)
         }
-        func counterpartImages(for material: Material, tier: Int, role: MapRole) -> [SourceImage] {
-            let otherRoles = counterpartRoles(for: role)
-            let stems = Set(otherRoles.map {
-                URL(fileURLWithPath: filename(asset: material.asset, role: $0, tier: tier,
-                                              diffuseSuffix: material.diffuseSuffix))
-                    .deletingPathExtension().lastPathComponent
-            })
-            return images.filter {
-                $0.category == category && otherRoles.contains($0.role) &&
-                $0.width == tier * 1024 && $0.height == tier * 1024 &&
-                $0.url.deletingLastPathComponent().standardizedFileURL == material.folder &&
-                stems.contains($0.url.deletingPathExtension().lastPathComponent)
-            }
-        }
-        let pending: [(material: Material, missing: [(Int, MapRole)])] = materials.compactMap { material in
+    }
+
+    static func plannedDownloads(materials: [Material], roles: [MapRole], images: [SourceImage])
+        -> [(material: Material, missing: [(Int, MapRole)])] {
+        // Multiple diffuse color variants share the same height, roughness and
+        // normal files. Plan each physical download once across all variants.
+        var destinations = Set<URL>()
+        return materials.compactMap { material in
             // Existing ignored or deliberately retagged files are not replaced.
             let missing = material.tiers.flatMap { tier in roles.compactMap { role -> (Int, MapRole)? in
                 let file = material.folder.appendingPathComponent(filename(asset: material.asset, role: role, tier: tier, diffuseSuffix: material.diffuseSuffix))
@@ -120,9 +131,9 @@ enum TrainingSourceRecovery {
                 }
                 let alreadyPaired: Bool
                 if roles.count > 1 {
-                    let counterparts = counterpartImages(for: material, tier: tier, role: role)
+                    let counterparts = counterpartImages(for: material, tier: tier, role: role, roles: roles, images: images)
                     alreadyPaired = images.contains { image in
-                        image.category == category && image.role == role && image.width == tier * 1024 && image.height == tier * 1024 &&
+                        image.category == material.category && image.role == role && image.width == tier * 1024 && image.height == tier * 1024 &&
                         (image.role != .normal || image.normalConvention?.lowercased() != "directx") &&
                         image.url.deletingLastPathComponent().standardizedFileURL == material.folder &&
                         counterparts.contains { $0.pairingKey == image.pairingKey }
@@ -130,10 +141,23 @@ enum TrainingSourceRecovery {
                 } else {
                     alreadyPaired = false
                 }
-                return existing || alreadyPaired || FileManager.default.fileExists(atPath: file.path) ? nil : (tier, role)
+                guard !existing, !alreadyPaired, !FileManager.default.fileExists(atPath: file.path),
+                      destinations.insert(file.standardizedFileURL).inserted else { return nil }
+                return (tier, role)
             } }
             return missing.isEmpty ? nil : (material, missing)
         }
+    }
+
+    static func recover(images: [SourceImage], sourceRoot: URL, category: String, roles: [MapRole],
+                        imageSize: Int, sourceResolutionLevels: Int,
+                        visitsPerResolution: [String: Int] = [:], trainer: TrainingModelType = .pbr,
+                        explicit: Bool = true,
+                        progress: @escaping @Sendable (TrainingEvent) -> Void) async throws -> Int {
+        let materials = materials(images: images, category: category, imageSize: imageSize,
+                                  sourceResolutionLevels: sourceResolutionLevels,
+                                  visitsPerResolution: visitsPerResolution, trainer: trainer)
+        let pending = plannedDownloads(materials: materials, roles: roles, images: images)
         guard explicit || !pending.isEmpty else { return 0 }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 60
@@ -141,7 +165,7 @@ enum TrainingSourceRecovery {
         let session = URLSession(configuration: configuration)
         defer { session.invalidateAndCancel() }
         let recognizedFolders = Set(materials.map(\.folder))
-        let otherFolders = Set(images.filter { $0.category == category && !$0.ignored && $0.role == .diffuse }
+        let otherFolders = Set(images.filter { $0.category == category && !$0.ignored && $0.role == .diffuse && !$0.excludedTrainers.contains(trainer) }
             .map { $0.url.deletingLastPathComponent().standardizedFileURL }).subtracting(recognizedFolders)
         progress(.init(type: "source_recovery", message: "Checking source resolution levels for \(category)…"))
         if !otherFolders.isEmpty {
@@ -182,10 +206,13 @@ enum TrainingSourceRecovery {
                 var tag = ImageMetadataStore.initialMetadata(file: destination, sourceRoot: sourceRoot,
                     width: tier * 1024, height: tier * 1024)
                 // Preserve deliberate pairing of a surviving counterpart.
-                if let counterpart = counterpartImages(for: material, tier: tier, role: role).first {
+                if let counterpart = counterpartImages(for: material, tier: tier, role: role, roles: roles, images: images).first {
                     tag.pairingKey = counterpart.pairingKey
                 }
                 tag.category = material.category; tag.role = role
+                if !material.excludedTrainers.isEmpty {
+                    tag.excludedTrainers = material.excludedTrainers.sorted { $0.rawValue < $1.rawValue }
+                }
                 if role == .normal { tag.normalConvention = "opengl" }
                 try ImageMetadataStore.write(tag, to: temporary)
                 // moveItem refuses to overwrite a file created during download.
@@ -264,7 +291,8 @@ extension LoomProject {
         defer { operationActive = false }
         let roles: [MapRole] = settings.targetMode == .jointPBR ? [.diffuse, .normal, .roughness, .depth] : [.diffuse]
         return try await recoverSources(datasetID: datasetID, roles: roles,
-            imageSize: settings.imageSize, sourceResolutionLevels: settings.sourceResolutionLevels, progress: progress)
+            imageSize: settings.imageSize, sourceResolutionLevels: settings.sourceResolutionLevels,
+            visitsPerResolution: settings.visitsPerResolution, trainer: .diffuseGenerator, progress: progress)
     }
 
     @discardableResult public func prepareMissingMapsSources(datasetID: String, settings: MissingMapsSettings,
@@ -277,7 +305,8 @@ extension LoomProject {
         operationActive = true
         defer { operationActive = false }
         return try await recoverSources(datasetID: datasetID, roles: [.diffuse, .normal, .roughness, .depth],
-            imageSize: settings.imageSize, sourceResolutionLevels: settings.sourceResolutionLevels, progress: progress)
+            imageSize: settings.imageSize, sourceResolutionLevels: settings.sourceResolutionLevels,
+            visitsPerResolution: settings.visitsPerResolution, trainer: .missingMaps, progress: progress)
     }
 
     func recoverTrainingSources(datasetID: String, map: MapRole, settings: TrainingSettings,
@@ -285,10 +314,12 @@ extension LoomProject {
         progress: @escaping @Sendable (TrainingEvent) -> Void) async throws -> Int {
         try await recoverSources(datasetID: datasetID, roles: [.diffuse, map],
             imageSize: settings.imageSize, sourceResolutionLevels: settings.sourceResolutionLevels,
+            visitsPerResolution: settings.visitsPerResolution, trainer: .pbr,
             explicit: explicit, progress: progress)
     }
 
     private func recoverSources(datasetID: String, roles: [MapRole], imageSize: Int, sourceResolutionLevels: Int,
+        visitsPerResolution: [String: Int] = [:], trainer: TrainingModelType,
         explicit: Bool = true,
         progress: @escaping @Sendable (TrainingEvent) -> Void) async throws -> Int {
         let current = try snapshot()
@@ -303,7 +334,8 @@ extension LoomProject {
         do {
             return try await TrainingSourceRecovery.recover(images: current.images, sourceRoot: sourceFolder,
                 category: dataset.name, roles: roles, imageSize: imageSize,
-                sourceResolutionLevels: sourceResolutionLevels, explicit: explicit, progress: report)
+                sourceResolutionLevels: sourceResolutionLevels, visitsPerResolution: visitsPerResolution,
+                trainer: trainer, explicit: explicit, progress: report)
         } catch {
             report(.init(type: "source_recovery", message: "Source preparation stopped: \(error.localizedDescription)"))
             throw error

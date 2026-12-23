@@ -144,7 +144,7 @@ struct SourceResolutionBreakdownView: View {
                 }
             }
             if excludedCount > 0 {
-                Text("\(excludedCount.formatted()) usable \(excludedCount == 1 ? itemSingular : itemPlural) excluded by the resolution-level setting.")
+                Text("Resolution and exposure settings exclude \(excludedCount.formatted()) usable \(excludedCount == 1 ? itemSingular : itemPlural).")
                     .font(.caption).foregroundStyle(.secondary)
             }
             if unavailableMaterialCount > 0 {

@@ -8,6 +8,82 @@ import XCTest
 
 @MainActor
 final class DiffuseGeneratorTests: XCTestCase {
+    func testFlow24CompletedCheckpointRestartsCosineWithoutResettingAdam() async throws {
+        try await checkFlow24Continuation(cascaded: false)
+    }
+
+    func testFlow24RefinerCheckpointRestoresStateOnlyToRefiner() async throws {
+        try await checkFlow24Continuation(cascaded: true)
+    }
+
+    private func checkFlow24Continuation(cascaded: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent("Stone")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let source = folder.appendingPathComponent("stone.png")
+        let side = cascaded ? 128 : 64
+        let rgb = (0..<(3 * side * side)).map { Float($0 % 59) / 59 }
+        try ModelTestImage.writePNG(rgb, channels: 3, width: side, height: side, to: source)
+        try ImageMetadataStore.write(.init(pairingKey: "stone", role: .diffuse, category: "Stone"), to: source)
+        let project = try LoomProject(sourceFolder: root)
+        let category = ImageMetadataStore.categoryID("Stone")
+        var settings = DiffuseGeneratorSettings()
+        settings.architectureMode = cascaded ? .cascaded : .singleStep
+        settings.flowVersion = .v24
+        settings.imageSize = side
+        settings.width = 8
+        settings.refinerWidth = 8
+        settings.epochs = 2
+        settings.refinerEpochs = 2
+        settings.gradientAccumulationSteps = 1
+        settings.learningRateSchedule = .cosine
+        settings.minimumLearningRateRatio = 0
+        settings.warmupUpdates = 0
+        settings.useEMA = true
+        settings.exportEMAWeights = false
+        settings.seed = 91
+        let first = try await project.trainDiffuseGenerator(datasetID: category, settings: settings) { _ in }
+        let second = try await project.trainDiffuseGenerator(datasetID: category, settings: settings,
+            start: .checkpoint(runID: first.id)) { _ in }
+        let runs = project.projectFolder.appendingPathComponent("diffuse-generators")
+        let dir = runs.appendingPathComponent(second.id)
+        let saved = try NativeFactoryTraining.json(dir.appendingPathComponent("checkpoint.json"))
+        let rows = try XCTUnwrap(saved["history"] as? [[String: Any]])
+        XCTAssertEqual(rows.compactMap { $0["learning_rate"] as? Double },
+                       cascaded ? [settings.learningRate, 0, settings.learningRate, 0] : [settings.learningRate, 0])
+        XCTAssertEqual(saved["optimizer_updates"] as? Int, 4)
+        let before = try NativeWeights.read(from: runs.appendingPathComponent(first.id + "/weights.safetensors"))
+        let after = try NativeWeights.read(from: dir.appendingPathComponent("weights.safetensors"))
+        XCTAssertNotEqual(before["output.bias"], after["output.bias"])
+        if cascaded {
+            // Reopen at a real base save from the second run. Its refiner already
+            // had two updates before this run, even though the base started at zero.
+            let baseSave = try XCTUnwrap(try CheckpointArchive.descriptors(in: dir)
+                .map { try NativeFactoryTraining.json($0) }
+                .first { $0["stage"] as? String == "base" && $0["epochs_completed"] as? Int == 1 })
+            XCTAssertEqual(baseSave["optimizer_updates"] as? Int, 1)
+            XCTAssertNotNil(baseSave["pending_refiner"])
+            try ExperimentalRunFiles.writeJSON(baseSave, to: dir.appendingPathComponent("checkpoint.json"))
+            let resumed = try await project.trainDiffuseGenerator(datasetID: category, settings: settings,
+                start: .checkpoint(runID: second.id)) { _ in }
+            let replay = runs.appendingPathComponent(resumed.id)
+            let replaySave = try NativeFactoryTraining.json(replay.appendingPathComponent("checkpoint.json"))
+            XCTAssertEqual(replaySave["optimizer_updates"] as? Int, 4)
+            for key in ["weights_sha256", "optimizer_sha256", "ema_weights_sha256", "base_weights_sha256"] {
+                XCTAssertEqual(try XCTUnwrap(replaySave[key] as? String), try XCTUnwrap(saved[key] as? String), key)
+            }
+            try Data("damaged".utf8).write(to: dir.appendingPathComponent("initial-refiner-weights.safetensors"))
+            do {
+                _ = try await project.trainDiffuseGenerator(datasetID: category, settings: settings,
+                    start: .checkpoint(runID: second.id)) { _ in }
+                XCTFail("A damaged pending refiner cannot be replaced with random weights")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains("Stage 2 refiner"), error.localizedDescription)
+            }
+        }
+    }
+
     func testCategoryTrainingRandomDrawsReloadAndIdentity() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
