@@ -5,14 +5,15 @@ import MetalPerformanceShadersGraph
 /// Stored IDs describe the actual encoder, including older read-only models.
 public enum ClassifierNetwork: String, Codable, Sendable {
     case textureCNN = "loom-factory-texture-cnn-v2"
+    case texturePatch = "loom-factory-texture-patch-v4"
     case textureStatistics = "loom-factory-texture-statistics-v3"
     case textureV1 = "loom-factory-texture-cnn-v1"
     case legacy = "loom-factory-vision-mlp-v1"
-    public var trainable: Bool { self == .textureCNN || self == .textureStatistics }
+    public var usesFixedFeatures: Bool { self == .textureStatistics || self == .texturePatch }
+    public var trainable: Bool { self == .textureCNN || usesFixedFeatures }
 }
 
-/// Both encoders classify the whole RGB field. V2 fits dilated filters on
-/// native tiles. V3 pools fixed directional responses across eight scales.
+/// V2 fits a CNN, V3 measures directional bands and V4 pools pretrained patch responses.
 public struct NativeClassifier: Sendable {
     public let network: ClassifierNetwork
     public var identifier: String { network.rawValue }
@@ -22,9 +23,16 @@ public struct NativeClassifier: Sendable {
     public let width: Int
     public let labels: [String]
     public static let dilations = [1, 1, 2, 4, 8]
+    let patchEncoder: TexturePatchEncoder?
+    public let featureCount: Int
     let shapes: [String: [Int]]
 
-    public init(size: Int, width: Int, labels: [String], network: ClassifierNetwork = .textureCNN) throws {
+    public init(size: Int, width: Int, labels: [String], network: ClassifierNetwork = .textureCNN,
+                patchEncoder: TexturePatchEncoder? = nil) throws {
+        guard (network == .texturePatch) == (patchEncoder != nil) else {
+            throw NativeTrainingError.invalid("V4 requires the verified DINOv2 Small encoder.")
+        }
+        self.patchEncoder = patchEncoder
         guard network.trainable, [1024, 2048].contains(size), [8, 16, 32].contains(width),
               labels.count >= 2, Set(labels).count == labels.count, !labels.contains("") else {
             throw NativeTrainingError.invalid("Choose a 1K or 2K minimum, a supported width and at least two distinct categories.")
@@ -33,9 +41,10 @@ public struct NativeClassifier: Sendable {
         self.size = size
         self.width = width
         self.labels = labels
-        if network == .textureStatistics {
-            shapes = ["center": [Self.statisticsCount], "scale": [Self.statisticsCount],
-                      "head.weight": [labels.count, Self.statisticsCount, 1, 1], "head.bias": [labels.count]]
+        if network.usesFixedFeatures {
+            featureCount = network == .texturePatch ? TexturePatchEncoder.featureCount : Self.statisticsCount
+            shapes = ["center": [featureCount], "scale": [featureCount],
+                      "head.weight": [labels.count, featureCount, 1, 1], "head.bias": [labels.count]]
             return
         }
         var shapes = [String: [Int]]()
@@ -43,7 +52,7 @@ public struct NativeClassifier: Sendable {
             shapes["stage\(i).weight"] = [width, i == 0 ? 3 : width, 3, 3]
             shapes["stage\(i).bias"] = [width]
         }
-        let featureCount = 6 + width * Self.dilations.count * 2
+        featureCount = 6 + width * Self.dilations.count * 2
         shapes["head.weight"] = [labels.count, featureCount, 1, 1]
         shapes["head.bias"] = [labels.count]
         self.shapes = shapes

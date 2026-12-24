@@ -75,7 +75,7 @@ In **Package**, **Push Approved Models to HF** publishes a selective download ma
 
 Each model push checks for older local diffuse checkpoints. You can also choose **Review Published Checkpoints** for an existing release. Pick one named run to see the space estimate and confirm permanent removal. Factory verifies the published export and the latest local recovery files again before deleting older revisions. The latest resumable checkpoint, inference exports, history, samples and source images stay local. The Hub cannot restore discarded optimizer states.
 
-See [training a material classifier](Docs/Classifier.md) for the V3 multiscale texture option and the V2 convolutional model.
+See [training a material classifier](Docs/Classifier.md) for V4 texture patches, V3 multiscale statistics, the V2 convolutional model and a reproducible V3/V4 comparison. V4 downloads a verified 88 MB DINOv2 Small encoder on first use and trains locally.
 
 A separate [map-type export utility](Scripts/README.md) creates one image per type per material folder for Create ML, using saved map-type tags. It does not train or integrate a map-type classifier.
 

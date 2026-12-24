@@ -16,6 +16,48 @@ The validation percentage sets a single rounded budget across all eligible mater
 
 Factory hashes same-length files at run start. Byte-identical copies stay together in training to prevent validation leakage. This can reduce the validation count when unique materials are scarce. Conflicting labels on identical inputs stop the run. The start message and saved report show the actual split. Check for near-duplicates and re-encoded copies separately.
 
+## V4 · Texture patches
+
+Choose **V4 · Texture patches** and click **Apply V4 training settings**. The preset keeps the current minimum side, validation percentage and seed. Set all three explicitly when comparing against V3.
+
+V4 uses [Meta DINOv2 Small](https://huggingface.co/facebook/dinov2-small) as a frozen feature extractor. The first run downloads an 88 MB checkpoint from Hugging Face, verifies its SHA-256 and stores it in the user's Loom Factory encoder cache. Training runs locally. Further runs reuse the verified cache until it is cleared. Each saved Core ML model includes its own copy of the encoder and the Apache 2.0 license. It works offline. The separate `weights.safetensors` contains the fitted normalization and classifier head. The `model.json` file identifies the required encoder revision and checksum.
+
+The model averages neighboring pixels, resamples the whole field to 336 × 336 and analyzes 576 patches of 14 × 14 pixels. It combines the whole-image feature with the mean and mean absolute deviation of the patch features. This gives the classifier information about both common patterns and how much they vary across the surface. No object boxes or crop labels are needed. The reduction can hide very fine grain and can stretch rectangular patterns.
+
+Factory fits the center and scale of these 1,152 measurements on the training materials alone. It uses the same bounded normalization, linear softmax head and optimizer as V3. Only the head learns category weights. The pretrained encoder brings knowledge from other images, so comparing V3 and V4 measures the complete models with different pretraining histories.
+
+### Reproduce a paired comparison
+
+From the Loom Factory repository, set `source` to the project and write to a separate, empty output directory. This opt-in evaluation bypasses the active classifier registry and leaves the selected model alone.
+
+```sh
+source=/opt/ipde/sources_mats
+output="$(mktemp -d)"
+for network in V3 V4; do
+    LOOM_TEXTURE_EVALUATION_SOURCE="$source" \
+    LOOM_TEXTURE_EVALUATION_OUTPUT="$output/$network" \
+    LOOM_TEXTURE_EVALUATION_NETWORK="$network" \
+    LOOM_TEXTURE_EVALUATION_SEED=536277435 \
+    swift test -c release --filter ClassifierTrainingTests/testTextureStatisticsRealMaterialComparisonWhenConfigured
+done
+```
+
+Compare the two `SPLIT` lines first. Both training and validation digests must match. They cover the category and file contents for each material in order. The test uses 1K minimum, 50% validation, one unmodified view, balancing, 50 epochs and no early stopping. Compare the `HELDOUT` counts for epoch 50 as well as the validation-selected epochs. The latter use validation results to choose the best checkpoint. Repeating seeds on the same collection measures sensitivity to the split. It cannot establish accuracy on an independent collection.
+
+### Initial V4 evaluation
+
+On 23 December 2026, `sources_mats` supplied 176 qualifying materials in 16 categories. Each row uses 88 training and 88 held-out materials. All paired digests matched. Numbers count first-choice hits from the compiled Core ML exports.
+
+| Split seed | V3 epoch 50 | V4 epoch 50 | V3 best (epoch) | V4 best (epoch) |
+|---|---:|---:|---:|---:|
+| 536277435 | 28 | 61 | 32 (25) | 63 (4) |
+| 42 | 31 | 63 | 32 (27) | 63 (14) |
+| 20261223 | 27 | 56 | 28 (24) | 58 (3) |
+
+At epoch 50, mean accuracy increased from 32.6% to 68.2%. Mean recall with equal weight for each category increased from 30.9% to 59.0%. The initial feature experiment used the first split. The third split was reserved until the design was fixed. The data overlap across seeds. On the first split, the selected V4 correctly identified one of four Drywall and one of three Medium Particles materials. More examples and fresh evaluation are needed before relying on automatic category selection.
+
+Run the Core ML reference and package tests with `LOOM_TEST_PATCH_ENCODER=1 swift test -c release --filter ClassifierTrainingTests`. Add `LOOM_TEST_PATCH_DOWNLOAD=1` to exercise cancellation and recovery of a corrupted cache with an isolated live download.
+
 ## V3 · Multiscale texture statistics
 
 Choose **V3 · Multiscale texture statistics** to learn from grain, seams and repeated surface patterns. The model uses no bounding boxes or object locations. It measures color moments and five directional luminance contrasts at each of eight scales spanning 2 to 256 pixels. Mean absolute contrast, squared energy and soft edge occupancy help distinguish a few strong edges from widespread grain. All 126 measurements describe one material.
@@ -42,6 +84,6 @@ With validation, Factory chooses the epoch with the most correct predictions, br
 
 Saved validation results come from running the compiled Core ML export on the reserved materials. Training accuracy counts predictions made during updates. Validation helps select the epoch, so check additional unseen materials before approving a model. **Models** records approval separately.
 
-Completed models live under `.loom-factory/runs`. Both `loom-factory-texture-cnn-v2` and `loom-factory-texture-statistics-v3` take a Float32 `native_rgb` tensor shaped [1, 3, height, width] and return `category` and `probabilities`. Older models retain their original interfaces and reports. V2 remains the default. Classifier weights cannot serve as a material LoRA base.
+Completed models live under `.loom-factory/runs`. The `loom-factory-texture-cnn-v2`, `loom-factory-texture-statistics-v3` and `loom-factory-texture-patch-v4` models take a Float32 `native_rgb` tensor shaped [1, 3, height, width] with RGB values in 0…1 and return `category` and `probabilities`. Older models retain their original interfaces and reports. V2 remains the default. Classifier weights cannot serve as a material LoRA base.
 
 In Texture Studio use **Import Diffuse** for a finished square map. A manual category choice bypasses classification, including when the source is below the classifier's minimum. The choice is saved with the recipe.

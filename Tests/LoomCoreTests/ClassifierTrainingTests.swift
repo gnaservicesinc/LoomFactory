@@ -1,4 +1,5 @@
 import CoreML
+import CryptoKit
 import Foundation
 import ImageIO
 @testable import LoomNative
@@ -8,6 +9,73 @@ import XCTest
 
 @MainActor
 final class ClassifierTrainingTests: XCTestCase {
+    func testPatchEncoderRequiresVerifiedWeights() throws {
+        XCTAssertThrowsError(try NativeClassifier(size: 1024, width: 16, labels: ["A", "B"], network: .texturePatch))
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data("truncated".utf8).write(to: url)
+        XCTAssertThrowsError(try TexturePatchEncoder(checkpoint: url)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("checksum"))
+        }
+        XCTAssertThrowsError(try TexturePatchEncoder(checkpoint: url, checkCancellation: { throw CancellationError() })) {
+            XCTAssertTrue($0 is CancellationError)
+        }
+    }
+
+    func testPatchDownloadRecoversInvalidCacheWhenConfigured() async throws {
+        guard ProcessInfo.processInfo.environment["LOOM_TEST_PATCH_DOWNLOAD"] == "1" else {
+            throw XCTSkip("Set LOOM_TEST_PATCH_DOWNLOAD=1 for the live encoder download.")
+        }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let cached = folder.appendingPathComponent("dinov2-small-\(TexturePatchEncoder.sha256).safetensors")
+        let invalid = Data("incomplete".utf8)
+        try invalid.write(to: cached)
+        let stop = NativeCancellation()
+        do {
+            _ = try await PatchEncoderStore.load(cacheDirectory: folder, cancellation: stop) { event in
+                if event.message.contains("Fetching") { stop.cancel() }
+            }
+            XCTFail("Stop did not cancel the download.")
+        } catch is CancellationError {}
+        XCTAssertEqual(try Data(contentsOf: cached), invalid)
+        _ = try await PatchEncoderStore.load(cacheDirectory: folder, cancellation: NativeCancellation()) { _ in }
+        XCTAssertEqual(try NativeFileHash.sha256(cached), TexturePatchEncoder.sha256)
+        _ = try await PatchEncoderStore.load(cacheDirectory: folder, cancellation: NativeCancellation()) { event in
+            XCTAssertFalse(event.message.contains("Fetching"))
+        }
+    }
+
+    func testPatchFeaturesMatchReferenceWhenConfigured() async throws {
+        guard ProcessInfo.processInfo.environment["LOOM_TEST_PATCH_ENCODER"] == "1" else {
+            throw XCTSkip("Enable the 88 MB DINOv2 Small fixture with LOOM_TEST_PATCH_ENCODER=1")
+        }
+        let encoder = try await PatchEncoderStore.load(cancellation: NativeCancellation(), progress: { _ in })
+        let model = try NativeClassifier(size: 1024, width: 16, labels: ["A", "B"], network: .texturePatch, patchEncoder: encoder)
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mlmodel")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try model.exportStatistics(to: file)
+        let compiled = try await MLModel.compileModel(at: file)
+        defer { try? FileManager.default.removeItem(at: compiled) }
+        let config = MLModelConfiguration()
+        config.computeUnits = .cpuOnly
+        let native = try MLModel(contentsOf: compiled, configuration: config)
+        let grid = try MLMultiArray(shape: [1, 3, 1024, 1024], dataType: .float32)
+        let p = grid.dataPointer.assumingMemoryBound(to: Float.self)
+        for i in 0..<grid.count { p[i] = Float((i * 23 + i / 1024 * 35) % 256) / 255 }
+        let input = try MLDictionaryFeatureProvider(dictionary: ["native_rgb": MLFeatureValue(multiArray: grid)])
+        let prediction = try await native.prediction(from: input)
+        let values = try XCTUnwrap(prediction.featureValue(for: "features")?.multiArrayValue)
+        XCTAssertEqual(values.count, 1152)
+        // Independent Float32 PyTorch implementation, including Core ML's
+        // ROI_ALIGN_MODE grid, bilinear positions and layer-scale residuals.
+        for (index, target) in [(0, -0.7402), (1, 2.2248), (3, -6.2249), (384, 0.34926),
+                                (767, 1.73025), (1147, 2.9627), (1151, 1.2630)] {
+            XCTAssertEqual(values[index].doubleValue, target, accuracy: 0.01)
+        }
+    }
+
     func testTextureFeaturesSeparateGrainScaleAndDirectionAtIdenticalColorHistogram() throws {
         let encoder = try NativeClassifier(size: 1024, width: 8, labels: ["A", "B"], network: .textureStatistics)
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mlmodel")
@@ -69,21 +137,43 @@ final class ClassifierTrainingTests: XCTestCase {
         let root = URL(fileURLWithPath: output).appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         var settings = ClassifierSettings()
-        settings.network = .textureStatistics
+        switch env["LOOM_TEXTURE_EVALUATION_NETWORK"] ?? "V3" {
+        case "V3": settings.network = .textureStatistics
+        case "V4": settings.network = .texturePatch
+        default: return XCTFail("Choose V3 or V4.")
+        }
         settings.seed = Int(env["LOOM_TEXTURE_EVALUATION_SEED"] ?? "") ?? 536277435
         settings.validationPercent = 50
         settings.epochs = 50
         settings.patience = 0
         settings.transform = false
-        let trainer = try ClassifierTraining(source: ClassifierSources(images: images, minimumSize: settings.imageSize),
+        let token = NativeCancellation()
+        let encoder = settings.network == .texturePatch
+            ? try await PatchEncoderStore.load(cancellation: token, progress: { print($0.message) }) : nil
+        let inputs = ClassifierSources(images: images, minimumSize: settings.imageSize)
+        let trainer = try ClassifierTraining(source: inputs,
             settings: settings, requestedSeed: settings.seed, projectID: UUID().uuidString,
             runID: UUID().uuidString.lowercased(), stage: root, checkpoints: root.appendingPathComponent("checkpoints"),
-            runs: root, cancellation: NativeCancellation(), progress: { _ in })
+            runs: root, cancellation: token, patchEncoder: encoder, progress: { _ in })
+        // Compare labels and bytes without publishing a file inventory.
+        func digest(_ samples: [ClassifierSample]) throws -> String {
+            var hash = SHA256()
+            for sample in samples {
+                let checksum = try NativeFileHash.sha256(sample.file)
+                hash.update(data: Data((sample.categoryID + ":" + checksum).utf8))
+            }
+            return hash.finalize().map { String(format: "%02x", $0) }.joined()
+        }
+        print("SPLIT", settings.seed, "train", try digest(trainer.plan.training),
+              "validation", try digest(trainer.plan.validation))
         let results = try trainer.run()
         for result in results {
             let report = try XCTUnwrap(result.classifierReport)
-            print("HELDOUT V3 seed \(settings.seed) epoch \(report.savedEpoch) correct \(report.correctByCategory.values.reduce(0,+))/\(trainer.plan.validation.count) loss \(report.validationLoss ?? -1) run \(result.id)")
+            print("HELDOUT \(settings.network.rawValue) seed \(settings.seed) epoch \(report.savedEpoch) correct \(report.correctByCategory.values.reduce(0,+))/\(trainer.plan.validation.count) loss \(report.validationLoss ?? -1) run \(result.id)")
         }
+        try ClassifierTraining.verify(trainer.stamps)
+        let current = ClassifierSources(images: try await project.scanImages(), minimumSize: settings.imageSize)
+        XCTAssertTrue(current.samples == inputs.samples, "Classifier sources changed during evaluation.")
         if let baseline = env["LOOM_TEXTURE_EVALUATION_BASELINE"] {
             let v2 = try trainer.evaluateExport(at: URL(fileURLWithPath: baseline))
             print("HELDOUT baseline correct \(v2.correct.values.reduce(0,+))/\(trainer.plan.validation.count) loss \(v2.loss ?? -1)")
@@ -314,6 +404,13 @@ final class ClassifierTrainingTests: XCTestCase {
         try await checkTrainingAndPackage(.textureStatistics)
     }
 
+    func testTrainTexturePatchRestoreChoiceCategorizeAndPackage() async throws {
+        guard ProcessInfo.processInfo.environment["LOOM_TEST_PATCH_ENCODER"] == "1" else {
+            throw XCTSkip("Enable the 88 MB DINOv2 Small fixture with LOOM_TEST_PATCH_ENCODER=1")
+        }
+        try await checkTrainingAndPackage(.texturePatch)
+    }
+
     private func checkTrainingAndPackage(_ network: ClassifierNetwork) async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
@@ -332,6 +429,10 @@ final class ClassifierTrainingTests: XCTestCase {
         XCTAssertTrue((1...settings.epochs).contains(report.savedEpoch))
         let weights = try NativeWeights.read(from: trained.directory.appendingPathComponent("weights.safetensors"))
         if network == .textureCNN { XCTAssertEqual(weights["stage0.weight"]?.shape, [8, 3, 3, 3]) }
+        if network == .texturePatch {
+            XCTAssertEqual(weights["head.weight"]?.shape, [2, 1152, 1, 1])
+            XCTAssertEqual(weights.count, 4)
+        }
         try await project.selectClassifierVersion(runID: trained.id)
         settings.validationPercent = 0
         let second = try await project.trainClassifier(settings: settings) { _ in }
@@ -383,7 +484,7 @@ final class ClassifierTrainingTests: XCTestCase {
         let packaged = destination.appendingPathComponent(try XCTUnwrap(classifier["weightsPath"] as? String))
         XCTAssertEqual(try NativeWeights.read(from: packaged), weights)
         if let folder = ProcessInfo.processInfo.environment["LOOM_FACTORY_CLASSIFIER_TEST_OUTPUT"] {
-            let output = URL(fileURLWithPath: folder).appendingPathComponent(archive.lastPathComponent)
+            let output = URL(fileURLWithPath: folder).appendingPathComponent(network.rawValue + ".textureloom")
             try FileManager.default.copyItem(at: archive, to: output)
         }
         try Data("changed".utf8).write(to: trained.directory.appendingPathComponent("weights.safetensors"))

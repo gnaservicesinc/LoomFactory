@@ -2,7 +2,7 @@ import CoreML
 import Foundation
 import LoomNative
 
-/// The V3 filter bank is fixed. Retain only its small response vector per
+/// The V3 and V4 encoders are fixed. Retain only one response vector per
 /// orientation. Fit the normalization exclusively on the training partition.
 final class TextureStatisticsTraining {
     struct Key: Hashable {
@@ -22,12 +22,13 @@ final class TextureStatisticsTraining {
     private var second: [Float]
     private var pending = 0
     private(set) var updates = 0
-    private let count = NativeClassifier.statisticsCount
+    private let count: Int
     private var bias: Int { count * model.labels.count }
 
     init(model: NativeClassifier, weightDecay: Double, training: [ClassifierSample],
          cancellation: NativeCancellation, progress: @Sendable (TrainingEvent) -> Void) throws {
         self.model = model
+        count = model.featureCount
         decay = Float(weightDecay)
         let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mlmodel")
         defer { try? FileManager.default.removeItem(at: temporary) }
@@ -46,7 +47,7 @@ final class TextureStatisticsTraining {
 
         for (index, sample) in training.enumerated() {
             try cancellation.check()
-            progress(.init(type: "status", message: "Measuring texture scales on training material \(index + 1) of \(training.count)"))
+            progress(.init(type: "status", message: "Measuring texture features on training material \(index + 1) of \(training.count)"))
             let row = try autoreleasepool {
                 let field = try ClassifierField(file: sample.file, minimum: model.size, cancellation: cancellation)
                 return try features(Key(file: sample.file, orientation: 0), field)

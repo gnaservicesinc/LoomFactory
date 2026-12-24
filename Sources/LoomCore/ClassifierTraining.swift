@@ -40,9 +40,11 @@ extension LoomProject {
         let result = try await withTaskCancellationHandler {
             try Task.checkCancellation()
             return try await Task.detached(priority: .userInitiated) {
+                let encoder = settings.network == .texturePatch
+                    ? try await PatchEncoderStore.load(cancellation: cancellation, progress: progress) : nil
                 let trainer = try ClassifierTraining(source: source, settings: settings, requestedSeed: requested.seed,
                     projectID: projectID, runID: runID, stage: stage, checkpoints: checkpoints, runs: runs,
-                    cancellation: cancellation, control: control, progress: progress)
+                    cancellation: cancellation, control: control, patchEncoder: encoder, progress: progress)
                 let artifacts = try trainer.run()
                 return (artifacts, trainer.stamps)
             }.value
@@ -97,7 +99,7 @@ struct ClassifierTraining {
 
     init(source: ClassifierSources, settings: ClassifierSettings, requestedSeed: Int, projectID: String,
          runID: String, stage: URL, checkpoints: URL, runs: URL, cancellation: NativeCancellation,
-         control: TrainingRunControl? = nil,
+         control: TrainingRunControl? = nil, patchEncoder: TexturePatchEncoder? = nil,
          progress: @escaping @Sendable (TrainingEvent) -> Void) throws {
         self.settings = settings
         self.requestedSeed = requestedSeed
@@ -138,7 +140,7 @@ struct ClassifierTraining {
             throw LoomError("Tag qualifying diffuse images in separate material folders with at least two different categories.")
         }
         model = try NativeClassifier(size: settings.imageSize, width: settings.width, labels: plan.categories.map(\.id),
-                                     network: settings.network)
+                                     network: settings.network, patchEncoder: patchEncoder)
     }
 
     static func verify(_ stamps: [URL: FileStamp]) throws {
@@ -161,7 +163,7 @@ struct ClassifierTraining {
     func run() throws -> [ModelArtifact] {
         try cancellation.check()
         let session: ClassifierFit
-        if settings.network == .textureStatistics {
+        if settings.network.usesFixedFeatures {
             session = .statistics(try TextureStatisticsTraining(model: model, weightDecay: settings.weightDecay,
                 training: plan.training, cancellation: cancellation, progress: progress))
         } else {
@@ -293,13 +295,29 @@ struct ClassifierTraining {
             architecture: model.identifier, classifierReport: report)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let config: [String: Any] = model.network == .textureStatistics
-            ? ["id": model.identifier, "image_size": model.size, "scales": NativeClassifier.scales,
-               "features": NativeClassifier.statisticsCount, "pooling": "directional-haar-mean-energy-occupancy",
-               "normalization": "training-only-tanh", "head": "linear-softmax"]
-            : ["id": model.identifier, "width": model.width, "image_size": model.size,
-               "dilations": NativeClassifier.dilations, "stride": 1,
-               "activation": "tanh", "pooling": "rgb-moments-stage-mean-abs-v2"]
+        var config: [String: Any] = ["id": model.identifier, "image_size": model.size]
+        if model.network.usesFixedFeatures {
+            config["features"] = model.featureCount
+            config["normalization"] = "training-only-tanh"
+            config["head"] = "linear-softmax"
+            if model.network == .texturePatch {
+                config["encoder"] = "facebook/dinov2-small"
+                config["encoder_revision"] = TexturePatchEncoder.revision
+                config["encoder_sha256"] = TexturePatchEncoder.sha256
+                config["encoder_license"] = "Apache-2.0"
+                config["grid"] = TexturePatchEncoder.grid
+                config["pooling"] = "global-patch-mean-mad"
+            } else {
+                config["scales"] = NativeClassifier.scales
+                config["pooling"] = "directional-haar-mean-energy-occupancy"
+            }
+        } else {
+            config["width"] = model.width
+            config["dilations"] = NativeClassifier.dilations
+            config["stride"] = 1
+            config["activation"] = "tanh"
+            config["pooling"] = "rgb-moments-stage-mean-abs-v2"
+        }
         let descriptor: [String: Any] = [
             "schema": "loom-factory-model-v1", "kind": "classifier", "status": "completed",
             "project_id": projectID, "origin": "loom-factory", "created_at": ISO8601DateFormatter().string(from: artifact.createdAt),

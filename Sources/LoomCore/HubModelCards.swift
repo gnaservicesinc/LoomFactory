@@ -242,6 +242,9 @@ enum HubModelCards {
                 let percent = String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), 100 * Double(correct) / Double(total))
                 details += " The published export correctly classified **\(correct) of \(total) held-out materials (\(percent)%)**. This is a validation result from model development. It measures category prediction only."
             }
+            if name(e, "architecture") == "loom-factory-texture-patch-v4" {
+                details += "\n\nV4 combines whole-image context with the mean and mean absolute deviation of 576 patch features from [Meta DINOv2 Small](https://huggingface.co/facebook/dinov2-small) (Apache 2.0). The Core ML file includes the encoder and runs offline. The weights file contains the fitted normalization and category head. See `model.json` for the encoder revision and checksum."
+            }
             root += "\n## Automatic category selection\n\n" + details + "\n"
             if name(e, "architecture") == "loom-factory-texture-cnn-v2" {
                 root += "\nA separate V3 experiment measures directional texture statistics at eight scales across the image. V2 remains the classifier in this manifest. Manual category choice is recommended while automatic routing is being evaluated.\n"

@@ -12,7 +12,7 @@ let package = Package(
         .executable(name: "LoomFactory", targets: ["LoomFactory"])
     ],
     targets: [
-        .target(name: "LoomNative"),
+        .target(name: "LoomNative", resources: [.copy("Resources/DINOv2_LICENSE")]),
         .executableTarget(name: "LoomNativeProbe", dependencies: ["LoomNative"]),
         .executableTarget(name: "LoomTrainingQueue", dependencies: ["LoomCore", "LoomNative"]),
         .target(name: "LoomCore", dependencies: ["LoomNative"], resources: [.copy("Resources/BlenderExport.py"), .copy("Resources/HubExample.swift.txt")]),

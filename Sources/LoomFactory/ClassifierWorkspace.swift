@@ -29,6 +29,19 @@ private struct ClassifierTrainingPanel: View {
     @Bindable var model: FactoryModel
     @Binding var settings: ClassifierSettings
 
+    private var networkDescription: String {
+        switch settings.network {
+        case .texturePatch:
+            "V4 learns from patterns across 576 patches and the whole surface. It downloads Meta’s DINOv2 Small encoder once (88 MB) from Hugging Face and trains locally. Each saved Core ML model includes the encoder."
+        case .textureStatistics:
+            "V3 measures grain, edge direction and contrast across the whole material at eight scales from 2 to 256 pixels. It learns category scores from these measurements. Start with a learning rate of 0.005."
+        case .textureCNN:
+            "V2 learns five convolution layers at 3–31 pixel scales and averages their responses over the full image."
+        case .textureV1, .legacy:
+            "Choose a trainable classifier to start a new run."
+        }
+    }
+
     var body: some View {
         let plan = model.classifierPlan
         FactoryPanel("Loom Classifier", subtitle: "Learn surface detail from native diffuse maps in this source folder.") {
@@ -41,17 +54,16 @@ private struct ClassifierTrainingPanel: View {
             }
             Divider()
             Picker("Classifier", selection: $settings.network) {
+                Text("V4 · Texture patches").tag(ClassifierNetwork.texturePatch)
                 Text("V3 · Multiscale texture statistics").tag(ClassifierNetwork.textureStatistics)
                 Text("V2 · Texture CNN").tag(ClassifierNetwork.textureCNN)
             }.disabled(model.busy)
-            Text(settings.network == .textureStatistics
-                 ? "V3 measures grain, edge direction and contrast across the whole material at eight scales from 2 to 256 pixels. It learns category scores from these measurements. Start with a learning rate of 0.005."
-                 : "V2 learns five convolution layers at 3–31 pixel scales and averages their responses over the full image.")
+            Text(networkDescription)
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            if settings.network == .textureStatistics {
-                Button("Apply V3 training settings") {
+            if settings.network.usesFixedFeatures {
+                Button(settings.network == .texturePatch ? "Apply V4 training settings" : "Apply V3 training settings") {
                     var preset = ClassifierSettings()
-                    preset.network = .textureStatistics
+                    preset.network = settings.network
                     preset.imageSize = settings.imageSize
                     preset.validationPercent = settings.validationPercent
                     preset.seed = settings.seed
@@ -261,6 +273,7 @@ struct ClassifierModelPanel: View {
         let score = artifact.classifierReport?.validationAccuracy.map { " · \($0.formatted(.percent.precision(.fractionLength(1))))" } ?? ""
         let name = artifact.classifierReport.map { report in
             switch report.settings.network {
+            case .texturePatch: "V4 · " + (report.savedEpoch == report.completedEpochs ? "Final" : "Best")
             case .textureStatistics: "V3 · " + (report.savedEpoch == report.completedEpochs ? "Final" : "Best")
             case .textureCNN: "V2 · " + (report.savedEpoch == report.completedEpochs ? "Final" : "Best")
             case .textureV1: "Texture CNN V1"
@@ -274,7 +287,8 @@ struct ClassifierModelPanel: View {
         let total = report.categories.reduce(0) { $0 + $1.validation }
         let correct = report.correctByCategory.values.reduce(0, +)
         let size = report.settings.imageSize
-        let details = report.settings.network == .textureStatistics ? "\(size) px min · 8 texture scales"
+        let details = report.settings.network == .texturePatch ? "\(size) px min · 24 × 24 texture patches"
+            : report.settings.network == .textureStatistics ? "\(size) px min · 8 texture scales"
             : report.settings.network == .textureCNN ? "\(size) px min · \(report.settings.width) channels" : "Legacy model"
         VStack(alignment: .leading, spacing: 8) {
             Text("\(details) · epoch \(report.savedEpoch) of \(report.completedEpochs)")

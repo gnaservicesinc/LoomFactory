@@ -40,6 +40,18 @@ final class NativeHubPublisherTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(try XCTUnwrap(cards["diffuse/test/README.md"]).contains("one source material"))
     }
 
+    func testPatchClassifierCardExplainsEncoderAndOfflineExport() throws {
+        let classifier = ["pathPrefix": "classifier/abc", "runID": "abc",
+                          "architecture": "loom-factory-texture-patch-v4"]
+        let cards = HubModelCards.render(manifest: ["repository": "fixture/texture", "classifier": classifier],
+                                         descriptors: ["abc": ["input_name": "native_rgb"]])
+        let card = try XCTUnwrap(cards["classifier/abc/README.md"])
+        XCTAssertTrue(card.contains("facebook/dinov2-small"))
+        XCTAssertTrue(card.contains("runs offline"))
+        XCTAssertTrue(card.contains("native_rgb"))
+        XCTAssertFalse(card.contains("held-out materials ("))
+    }
+
     func testNativeRegularCommitStreamsArchiveAndModelCardTogether() async throws {
         let package = try fixture(Data((0..<3_145_735).map { UInt8($0 % 251) }))
         defer { try? FileManager.default.removeItem(at: package) }

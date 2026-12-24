@@ -3,7 +3,7 @@ import Foundation
 extension NativeClassifier {
     /// The trainer and the published classifier use the same feature graph.
     public func exportStatistics(to url: URL) throws {
-        guard network == .textureStatistics else { throw NativeIOError.invalid("Expected a V3 classifier.") }
+        guard network.usesFixedFeatures else { throw NativeIOError.invalid("Choose a V3 or V4 classifier.") }
         try writeGraph(weights: [:], featuresOnly: true, to: url)
     }
 
@@ -20,16 +20,7 @@ extension NativeClassifier {
         network.integer(5, 1)
         network.integer(6, 1)
         func layer(_ name: String, _ sources: [String], _ field: Int, _ params: CoreMLWire) {
-            var node = CoreMLWire()
-            node.string(1, name)
-            for source in sources { node.string(2, source) }
-            node.string(3, name)
-            var rank = CoreMLWire()
-            rank.integer(1, 4)
-            for _ in sources { node.message(4, rank) }
-            node.message(5, rank)
-            node.message(field, params)
-            network.message(1, node)
+            network.classifierLayer(name, sources, [name], field, params)
         }
         func operation(_ name: String, _ sources: [String], _ field: Int, _ params: CoreMLWire = CoreMLWire()) -> String {
             layer(name, sources, field, params)
@@ -81,72 +72,81 @@ extension NativeClassifier {
             layer(name, [input], 100, params)
         }
 
-        var linear = CoreMLWire()
-        linear.float(1, 2)
-        linear.float(2, -1)
-        var scaling = CoreMLWire()
-        scaling.message(5, linear)
-        var source = "centered"
-        layer(source, ["native_rgb"], 130, scaling)
-        let rgbMean = mean("rgb.mean", source, axes: [2, 3])
-        let rgbSqPixels = operation("rgb.sq_pixels", [source, source], 900)
-        let rgbSq = mean("rgb.sq", rgbSqPixels, axes: [2, 3])
-        var pooled = [rgbMean, rgbSq]
-        if self.network == .textureStatistics {
-            convolution("luma", source, fixed: NativeTensor(shape: [1, 3, 1, 1], values: [0.299, 0.587, 0.114]))
-            source = "luma"
-            // Haar detail bands and the two diagonal differences. A second
-            // moment and soft edge occupancy distinguish isolated seams from
-            // dense grain even when their mean contrast is identical.
-            let filters = NativeTensor(shape: [5, 1, 2, 2], values: [
-                -1, 1, -1, 1, -1, -1, 1, 1, 1, -1, -1, 1, -2, 0, 0, 2, 0, -2, 2, 0
-            ].map { Float($0) * 0.25 })
-            for i in 0..<Self.scales {
-                let name = "detail\(i)"
-                convolution(name, source, fixed: filters, stride: 2)
-                var abs = CoreMLWire()
-                abs.integer(1, 6)
-                let magnitudes = operation(name + ".abs", [name], 220, abs)
-                let energy = operation(name + ".square", [name, name], 900)
-                var scale = CoreMLWire(), activation = CoreMLWire(), bounded = CoreMLWire()
-                scale.float(1, 16)
-                activation.message(5, scale)
-                bounded.message(30, CoreMLWire())
-                let strong = operation(name + ".strong", [magnitudes], 130, activation)
-                let occupancy = operation(name + ".occupancy", [strong], 130, bounded)
-                for band in [magnitudes, energy, occupancy] {
-                    pooled.append(mean(band + ".mean", band, axes: [2, 3]))
+        func localFeatures() -> String {
+            var linear = CoreMLWire()
+            linear.float(1, 2)
+            linear.float(2, -1)
+            var scaling = CoreMLWire()
+            scaling.message(5, linear)
+            var source = "centered"
+            layer(source, ["native_rgb"], 130, scaling)
+            let rgbMean = mean("rgb.mean", source, axes: [2, 3])
+            let rgbSqPixels = operation("rgb.sq_pixels", [source, source], 900)
+            let rgbSq = mean("rgb.sq", rgbSqPixels, axes: [2, 3])
+            var pooled = [rgbMean, rgbSq]
+            if self.network == .textureStatistics {
+                convolution("luma", source, fixed: NativeTensor(shape: [1, 3, 1, 1], values: [0.299, 0.587, 0.114]))
+                source = "luma"
+                // Haar detail bands and the two diagonal differences. A second
+                // moment and soft edge occupancy distinguish isolated seams from
+                // dense grain even when their mean contrast is identical.
+                let filters = NativeTensor(shape: [5, 1, 2, 2], values: [
+                    -1, 1, -1, 1, -1, -1, 1, 1, 1, -1, -1, 1, -2, 0, 0, 2, 0, -2, 2, 0
+                ].map { Float($0) * 0.25 })
+                for i in 0..<Self.scales {
+                    let name = "detail\(i)"
+                    convolution(name, source, fixed: filters, stride: 2)
+                    var abs = CoreMLWire()
+                    abs.integer(1, 6)
+                    let magnitudes = operation(name + ".abs", [name], 220, abs)
+                    let energy = operation(name + ".square", [name, name], 900)
+                    var scale = CoreMLWire(), activation = CoreMLWire(), bounded = CoreMLWire()
+                    scale.float(1, 16)
+                    activation.message(5, scale)
+                    bounded.message(30, CoreMLWire())
+                    let strong = operation(name + ".strong", [magnitudes], 130, activation)
+                    let occupancy = operation(name + ".occupancy", [strong], 130, bounded)
+                    for band in [magnitudes, energy, occupancy] {
+                        pooled.append(mean(band + ".mean", band, axes: [2, 3]))
+                    }
+                    if i + 1 < Self.scales {
+                        var pool = CoreMLWire()
+                        pool.integer(1, 1)
+                        pool.integers(10, [2, 2])
+                        pool.integers(20, [2, 2])
+                        pool.message(31, CoreMLWire()) // SAME, including odd edge pixels
+                        pool.integer(50, 1)
+                        source = operation("average\(i)", [source], 120, pool)
+                    }
                 }
-                if i + 1 < Self.scales {
-                    var pool = CoreMLWire()
-                    pool.integer(1, 1)
-                    pool.integers(10, [2, 2])
-                    pool.integers(20, [2, 2])
-                    pool.message(31, CoreMLWire()) // SAME, including odd edge pixels
-                    pool.integer(50, 1)
-                    source = operation("average\(i)", [source], 120, pool)
+            } else {
+                for (i, d) in Self.dilations.enumerated() {
+                    let name = "stage\(i)"
+                    convolution(name, source, dilation: d)
+                    var tanhActivation = CoreMLWire()
+                    tanhActivation.message(30, CoreMLWire())
+                    let activated = name + ".activated"
+                    layer(activated, [name], 130, tanhActivation)
+                    source = activated
+                    pooled.append(mean(name + ".mean", activated, axes: [2, 3]))
+                    var absParams = CoreMLWire()
+                    absParams.integer(1, 6)
+                    let absPixels = operation(name + ".abs", [activated], 220, absParams)
+                    pooled.append(mean(name + ".abs_mean", absPixels, axes: [2, 3]))
                 }
             }
-        } else {
-            for (i, d) in Self.dilations.enumerated() {
-                let name = "stage\(i)"
-                convolution(name, source, dilation: d)
-                var tanhActivation = CoreMLWire()
-                tanhActivation.message(30, CoreMLWire())
-                let activated = name + ".activated"
-                layer(activated, [name], 130, tanhActivation)
-                source = activated
-                pooled.append(mean(name + ".mean", activated, axes: [2, 3]))
-                var absParams = CoreMLWire()
-                absParams.integer(1, 6)
-                let absPixels = operation(name + ".abs", [activated], 220, absParams)
-                pooled.append(mean(name + ".abs_mean", absPixels, axes: [2, 3]))
-            }
+            return operation("features", pooled, 320)
         }
-        var features = operation("features", pooled, 320)
+        var features: String
+        if let patchEncoder {
+            network.data.append(patchEncoder.layers)
+            features = "features"
+        } else {
+            features = localFeatures()
+        }
         if featuresOnly {
             var array = CoreMLWire(), description = CoreMLWire(), model = CoreMLWire()
-            array.integers(1, [1, Self.statisticsCount, 1, 1])
+            array.integers(1, [1, featureCount, 1, 1])
             array.integer(2, 65568)
             description.message(1, inputImage)
             description.message(10, feature(features, 5, array))
@@ -156,8 +156,8 @@ extension NativeClassifier {
             try model.data.write(to: url, options: .atomic)
             return
         }
-        if self.network == .textureStatistics {
-            let shape = [1, Self.statisticsCount, 1, 1]
+        if self.network.usesFixedFeatures {
+            let shape = [1, featureCount, 1, 1]
             let center = constant("offset", weights["center"]!.values.map { -$0 }, shape: shape)
             let scale = constant("scale", weights["scale"]!.values, shape: shape)
             let shifted = operation("shifted", [features, center], 880)
@@ -189,6 +189,12 @@ extension NativeClassifier {
         description.message(10, feature("probabilities", 6, dictionary))
         description.string(11, "category")
         description.string(12, "probabilities")
+        if let patchEncoder {
+            var metadata = CoreMLWire()
+            metadata.string(1, "Loom V4. Adapted from Meta DINOv2 Small (facebook/dinov2-small). Converted to Core ML with full-field patch pooling and a Loom-trained material readout.")
+            metadata.string(4, patchEncoder.license)
+            description.message(100, metadata)
+        }
         return description
     }
 
@@ -214,5 +220,18 @@ extension NativeClassifier {
         }
         array.message(31, ranges)
         return feature("native_rgb", 5, array)
+    }
+}
+
+extension CoreMLWire {
+    mutating func classifierLayer(_ name: String, _ inputs: [String], _ outputs: [String],
+                                  _ field: Int, _ params: CoreMLWire) {
+        var node = CoreMLWire(), rank = CoreMLWire()
+        rank.integer(1, 4)
+        node.string(1, name)
+        for input in inputs { node.string(2, input); node.message(4, rank) }
+        for output in outputs { node.string(3, output); node.message(5, rank) }
+        node.message(field, params)
+        message(1, node)
     }
 }
