@@ -37,6 +37,11 @@ public struct ProjectSettings: Codable, Sendable, Equatable {
     public var modelName: String
     public var modelVersion: String
     public var huggingFaceRepository: String
+    private var cleanupAfterPublish: Bool?
+    public var automaticallyCleanPublishedCheckpoints: Bool {
+        get { cleanupAfterPublish ?? true }
+        set { cleanupAfterPublish = newValue }
+    }
     public var training: TrainingSettings
     // Optional storage keeps projects from before each tab readable.
     private var classifierSettings: ClassifierSettings?

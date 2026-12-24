@@ -849,6 +849,15 @@ struct PackagePanel: View {
             }
             Divider()
             labeledField("Hugging Face repository", text: $model.settings.huggingFaceRepository, prompt: NativeHubPublisher.officialRepository)
+            if !model.diffusePackageSelections.isEmpty {
+                Toggle("Remove older diffuse checkpoints after a verified push",
+                       isOn: $model.settings.automaticallyCleanPublishedCheckpoints)
+                    .disabled(model.busy)
+                Text(model.settings.automaticallyCleanPublishedCheckpoints
+                     ? "Permanently removes older training states for each verified diffuse model in this push. Keeps the latest resumable checkpoint, exports, history, samples and sources. Hugging Face cannot restore older training states."
+                     : "Keeps all training checkpoints. You can review them individually after the push.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             Button("Push Approved Models to HF", systemImage: "icloud.and.arrow.up") { model.publishApprovedModels() }
                 .frame(maxWidth: .infinity).buttonStyle(.borderedProminent).controlSize(.large)
                 .disabled(model.busy || (model.activeMapVersions.isEmpty && model.diffusePackageSelections.isEmpty && model.classifier == nil))
@@ -862,7 +871,7 @@ struct PackagePanel: View {
 
     private var publishedCleanup: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Push includes \(model.activeMapVersions.filter(\.isApproved).count) of \(model.activeMapVersions.count) active maps with approval, the selected or approved classifier and selected diffuse exports. Review older diffuse checkpoints after upload to reclaim disk space.")
+            Text("Push includes \(model.activeMapVersions.filter(\.isApproved).count) of \(model.activeMapVersions.count) active maps with approval, the selected or approved classifier and selected diffuse exports.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Button("Review Published Checkpoints", systemImage: "internaldrive") { model.reviewPublishedCheckpoints() }
                 .disabled(model.busy || model.diffusePackageSelections.isEmpty)

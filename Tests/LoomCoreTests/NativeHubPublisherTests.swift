@@ -4,6 +4,16 @@ import XCTest
 @testable import LoomCore
 
 final class NativeHubPublisherTests: XCTestCase, @unchecked Sendable {
+    func testCleanupPreferenceDefaultsOnForExistingProjectsAndRemembersOptOut() throws {
+        let old = try JSONEncoder().encode(ProjectSettings())
+        XCTAssertFalse(String(decoding: old, as: UTF8.self).contains("cleanupAfterPublish"))
+        var settings = try JSONDecoder().decode(ProjectSettings.self, from: old)
+        XCTAssertTrue(settings.automaticallyCleanPublishedCheckpoints)
+        settings.automaticallyCleanPublishedCheckpoints = false
+        let restored = try JSONDecoder().decode(ProjectSettings.self, from: JSONEncoder().encode(settings))
+        XCTAssertFalse(restored.automaticallyCleanPublishedCheckpoints)
+    }
+
     func testPublishedGeneratorMatchesLocalExportWhenConfigured() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let folder = env["LOOM_VERIFY_GENERATOR"], let repo = env["LOOM_VERIFY_REPOSITORY"] else {
@@ -200,7 +210,7 @@ final class NativeHubPublisherTests: XCTestCase, @unchecked Sendable {
             })
         ])
         let session = session(); defer { session.invalidateAndCancel() }
-        let url = try await NativeHubPublisher.publishFiles(
+        let commit = try await NativeHubPublisher.commitFiles(
             fileEntries: [(path: "maps/bricks/normal/r1/model.mlmodel", file: modelURL)],
             byteEntries: [(path: "manifest.json", data: manifest), (path: "README.md", data: readme)],
             repository: "native-test/Texture-Loom",
@@ -208,7 +218,8 @@ final class NativeHubPublisherTests: XCTestCase, @unchecked Sendable {
             commitDescription: "Unit test",
             token: "test-only-token", session: session, progress: { _ in }
         )
-        XCTAssertEqual(url.absoluteString, "https://huggingface.co/native-test/Texture-Loom")
+        XCTAssertEqual(commit.url.absoluteString, "https://huggingface.co/native-test/Texture-Loom")
+        XCTAssertEqual(commit.revision, "abc456")
         XCTAssertEqual(HubMockProtocol.script.remaining, 0)
         XCTAssertEqual(NativeHubPublisher.officialRepository, "alastandy/Texture-Loom")
     }

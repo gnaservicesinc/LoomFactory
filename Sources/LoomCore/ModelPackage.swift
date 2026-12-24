@@ -168,6 +168,13 @@ extension LoomProject {
     /// model cards and a `manifest.json` index so clients can fetch only what they need.
     public func publishApprovedModels(repository: String = NativeHubPublisher.officialRepository,
                                       progress: @escaping @Sendable (TrainingEvent) -> Void) async throws -> URL {
+        try await publishApprovedModels(repository: repository, cleanup: document.settings.automaticallyCleanPublishedCheckpoints,
+                                        progress: progress).url
+    }
+
+    public func publishApprovedModels(repository: String, cleanup: Bool,
+                                      progress: @escaping @Sendable (TrainingEvent) -> Void) async throws
+        -> (url: URL, cleanupMessage: String?) {
         guard !operationActive else { throw LoomError("Finish or stop the current project operation before publishing.") }
         operationActive = true
         defer { operationActive = false }
@@ -242,6 +249,7 @@ extension LoomProject {
         }
 
         var diffuseEntries: [[String: Any]] = []
+        var submitted: [DiffusePackageSelection] = []
         let versions = try diffuseGeneratorVersions()
         for choice in current.diffusePackageSelections {
             guard let version = versions.first(where: { $0.id == choice.runID && $0.datasetID == choice.datasetID }),
@@ -261,6 +269,7 @@ extension LoomProject {
                 optional: ["settings.json", "run-version.json"], checksums: hashes)
             let displayName = choice.name.isEmpty ? run.id : choice.name
             try recordDescriptor(version.directory.appendingPathComponent("generator.json"), id: run.id)
+            submitted.append(choice)
             diffuseEntries.append([
                 "name": displayName, "description": choice.description, "datasetID": choice.datasetID,
                 "category": catName, "runID": run.id, "architecture": run.architecture,
@@ -293,7 +302,15 @@ extension LoomProject {
         }
         byteEntries.append(("examples/loom.swift", try Data(contentsOf: example)))
         progress(.init(type: "publish", message: "Publishing \(mapEntries.count) map model(s) and \(diffuseEntries.count) diffuse model(s) to \(targetRepo)…"))
-        return try await NativeHubPublisher.publishFiles(fileEntries: fileEntries, byteEntries: byteEntries, repository: targetRepo, progress: progress)
+        let commit = try await NativeHubPublisher.commitFiles(fileEntries: fileEntries, byteEntries: byteEntries,
+            repository: targetRepo, commitSummary: "Publish approved Texture Loom models",
+            commitDescription: "Incremental approved model files, manifest, and model cards exported by Loom Factory.") { event in
+                if event.type != "completed" { progress(event) }
+            }
+        let message = await cleanupAfterPush(enabled: cleanup, submitted: submitted, repository: targetRepo,
+            revision: commit.revision, progress: progress)
+        progress(.init(type: "completed", message: message ?? "Texture Loom published", progress: 1))
+        return (commit.url, message)
     }
 }
 

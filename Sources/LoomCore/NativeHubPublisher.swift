@@ -6,6 +6,11 @@ import LoomNative
 /// Protocol references: huggingface_hub/_commit_api.py and huggingface_hub/lfs.py.
 /// No credential is written into the source project, an upload file or a log.
 public enum NativeHubPublisher {
+    struct Commit: Sendable {
+        let url: URL
+        let revision: String
+    }
+
     /// Default official Hugging Face model registry repository for Texture Loom.
     public static let officialRepository = "alastandy/Texture-Loom"
 
@@ -26,15 +31,22 @@ public enum NativeHubPublisher {
                                     commitSummary: String = "Publish approved Texture Loom models",
                                     commitDescription: String = "Incremental approved model files, manifest, and model cards exported by Loom Factory.",
                                     progress: @escaping @Sendable (TrainingEvent) -> Void) async throws -> URL {
+        try await commitFiles(fileEntries: fileEntries, byteEntries: byteEntries, repository: repository,
+                              commitSummary: commitSummary, commitDescription: commitDescription, progress: progress).url
+    }
+
+    static func commitFiles(fileEntries: [(path: String, file: URL)], byteEntries: [(path: String, data: Data)],
+                            repository: String, commitSummary: String, commitDescription: String,
+                            progress: @escaping @Sendable (TrainingEvent) -> Void) async throws -> Commit {
         let token = try authenticationToken(environment: ProcessInfo.processInfo.environment)
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 120
         configuration.timeoutIntervalForResource = 24 * 60 * 60
         let session = URLSession(configuration: configuration, delegate: HubRedirectDelegate(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
-        return try await publishFiles(fileEntries: fileEntries, byteEntries: byteEntries, repository: repository,
-                                      commitSummary: commitSummary, commitDescription: commitDescription,
-                                      token: token, session: session, progress: progress)
+        return try await commitFiles(fileEntries: fileEntries, byteEntries: byteEntries, repository: repository,
+                                     commitSummary: commitSummary, commitDescription: commitDescription,
+                                     token: token, session: session, progress: progress)
     }
 
     static func authenticationToken(environment: [String: String], home: URL = FileManager.default.homeDirectoryForCurrentUser) throws -> String {
@@ -65,14 +77,14 @@ public enum NativeHubPublisher {
             throw LoomError("Export a Texture Loom package before publishing it.")
         }
         let card = Data("# Texture Loom\n\nA complete classifier and material-model package created with Loom Factory. Download TextureLoom.textureloom for Texture Studio build integration.\n".utf8)
-        return try await publishFiles(
+        return try await commitFiles(
             fileEntries: [(path: "TextureLoom.textureloom", file: resolved)],
             byteEntries: repository.lowercased() == officialRepository.lowercased() ? [] : [(path: "README.md", data: card)],
             repository: repository,
             commitSummary: "Publish Texture Loom package",
             commitDescription: "Package and model card exported by Loom Factory.",
             token: token, session: session, progress: progress
-        )
+        ).url
     }
 
     private static func repositoryComponents(_ repository: String) throws -> [Substring] {
@@ -106,13 +118,13 @@ public enum NativeHubPublisher {
         return PublishedRegistry(info: info, manifest: manifest)
     }
 
-    static func publishFiles(fileEntries: [(path: String, file: URL)],
+    static func commitFiles(fileEntries: [(path: String, file: URL)],
                              byteEntries: [(path: String, data: Data)],
                              repository: String,
                              commitSummary: String,
                              commitDescription: String,
                              token: String, session: URLSession,
-                             progress: @escaping @Sendable (TrainingEvent) -> Void) async throws -> URL {
+                             progress: @escaping @Sendable (TrainingEvent) -> Void) async throws -> Commit {
         let components = try repositoryComponents(repository)
         guard !fileEntries.isEmpty || !byteEntries.isEmpty else {
             throw LoomError("There are no model files to publish.")
@@ -215,7 +227,7 @@ public enum NativeHubPublisher {
             throw LoomError("Hugging Face accepted the request but did not return a confirmed commit. Check the repository before retrying.")
         }
         progress(.init(type: "completed", message: "Texture Loom published", progress: 1))
-        return URL(string: "https://huggingface.co/" + repository)!
+        return Commit(url: URL(string: "https://huggingface.co/" + repository)!, revision: oid)
     }
 
     private static func writeCommit(files: [HubFile], modes: [String: String],

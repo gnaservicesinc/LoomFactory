@@ -73,7 +73,11 @@ See [checkpoint and Materials validation](Docs/Validation/checkpoint-materials-u
 
 In **Package**, **Push Approved Models to HF** publishes a selective download manifest, model cards and a Swift inference example. It includes approved active maps, an explicitly selected or approved classifier and selected diffuse exports. **Publish Exported Package** uploads a complete Texture Loom archive separately. Both use your existing Hugging Face sign-in.
 
-Each model push checks for older local diffuse checkpoints. You can also choose **Review Published Checkpoints** for an existing release. Pick one named run to see the space estimate and confirm permanent removal. Factory verifies the published export and the latest local recovery files again before deleting older revisions. The latest resumable checkpoint, inference exports, history, samples and source images stay local. The Hub cannot restore discarded optimizer states.
+**Remove older diffuse checkpoints after a verified push** is on by default. Turn it off in **Package** before pushing to keep every training state. The setting is saved with the source project. It applies only to **Push Approved Models to HF**, including repeat pushes. It never runs when you open a project, review an existing release or publish a package archive.
+
+After a successful push, Factory checks that the Hub revision matches the commit it just uploaded. It verifies the published files and local recovery state for each included diffuse run that is still selected. Older checkpoint files are permanently removed only for runs that pass. The latest resumable checkpoint, inference exports, history, samples and source images stay local. The Hub cannot restore discarded optimizer states.
+
+The Package tab reports recovered space. Open **Run details** for individual checks and reasons a run was skipped. If verification fails or another operation holds the project lock, the upload remains published. Use **Review Published Checkpoints** to verify it again, see space estimates and clean up a named run without another upload.
 
 See [training a material classifier](Docs/Classifier.md) for V4 texture patches, V3 multiscale statistics, the V2 convolutional model and a reproducible V3/V4 comparison. V4 downloads a verified 88 MB DINOv2 Small encoder on first use and trains locally.
 

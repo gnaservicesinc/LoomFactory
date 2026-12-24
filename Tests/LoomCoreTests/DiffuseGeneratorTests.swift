@@ -114,8 +114,8 @@ final class DiffuseGeneratorTests: XCTestCase {
             blobs.append(.init(rfilename: invalid.rfilename, size: invalid.size, blobId: "", lfs: .init(sha256: "mismatch")))
             let corrupt = PublishedRegistry(info: .init(sha: "fixture", siblings: blobs), manifest: manifest)
             XCTAssertThrowsError(try corrupt.verify(second, directory: dir))
-            let removed = try CheckpointCleanup.execute([plan])
-            XCTAssertEqual(removed.checkpointCount, plan.checkpointCount)
+            try await checkAutomaticCleanup(project: project, first: first, second: second,
+                registry: registry, corrupt: corrupt, plan: plan)
             XCTAssertEqual(try CheckpointCleanup.diffusePlan(run: second, directory: dir).checkpointCount, 0)
             XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appendingPathComponent("pruned-checkpoints.json").path))
             XCTAssertEqual(try Data(contentsOf: ema), bytes)
@@ -124,6 +124,62 @@ final class DiffuseGeneratorTests: XCTestCase {
                 start: .checkpoint(runID: second.id)) { _ in }
             XCTAssertEqual(third.priorUpdates, second.updates)
         }
+    }
+
+    private func checkAutomaticCleanup(project: LoomProject, first: DiffuseGeneratorRun, second: DiffuseGeneratorRun,
+                                       registry: PublishedRegistry, corrupt: PublishedRegistry,
+                                       plan: CheckpointCleanup.Plan) async throws {
+        let repo = registry.manifest.repository
+        let selected = DiffusePackageSelection(datasetID: second.datasetID, runID: second.id, name: "Stone")
+        func push(_ release: PublishedRegistry, enabled: Bool = true, revision: String = "fixture") async -> String? {
+            await project.cleanupAfterPush(enabled: enabled, submitted: [selected], repository: repo, revision: revision,
+                                           progress: { _ in }, fetch: { _ in release })
+        }
+        // A release cannot nominate a run that is no longer selected.
+        _ = await push(registry)
+        try await project.setDiffuseModelSelection(datasetID: second.datasetID, runID: second.id, selected: true,
+                                                  name: selected.name, description: "", defaultSize: selected.defaultSize)
+        let disabled = await push(registry, enabled: false)
+        XCTAssertNil(disabled)
+        let changed = await push(registry, revision: "different")
+        XCTAssertTrue(changed?.contains("does not match") == true)
+        let failed = await push(corrupt)
+        XCTAssertTrue(failed?.contains("Skipped Stone") == true)
+        do {
+            let lease = try TrainingQueueLease.requireExclusive(projectFolder: project.projectFolder)
+            defer { withExtendedLifetime(lease) {} }
+            let locked = await push(registry)
+            XCTAssertTrue(locked?.contains("Another model operation") == true)
+        }
+        let offline = await project.cleanupAfterPush(enabled: true, submitted: [selected], repository: repo,
+            revision: "fixture", progress: { _ in }, fetch: { _ in throw URLError(.notConnectedToInternet) })
+        XCTAssertTrue(offline?.hasPrefix("Published.") == true)
+        let cancelled = await Task {
+            await project.cleanupAfterPush(enabled: true, submitted: [selected], repository: repo,
+                revision: "fixture", progress: { _ in }, fetch: { _ in
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    return registry
+                })
+        }.value
+        XCTAssertTrue(cancelled?.contains("cancelled") == true)
+        XCTAssertTrue(plan.files.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
+
+        // A second selection has no matching release. Its files must survive
+        // while the verified run is cleaned, including on a duplicate push.
+        try await project.setDiffuseModelSelection(datasetID: first.datasetID, runID: first.id,
+                                                  selected: true, name: "Other")
+        let choices = try await project.selectedDiffuseModels()
+        let other = project.projectFolder.appendingPathComponent("diffuse-generators/" + first.id)
+        let before = try CheckpointArchive.descriptors(in: other)
+        XCTAssertGreaterThan(before.count, 1)
+        let message = await project.cleanupAfterPush(enabled: true, submitted: choices, repository: repo,
+            revision: "fixture", progress: { _ in }, fetch: { _ in registry })
+        XCTAssertTrue(message?.contains("Removed \(plan.checkpointCount) older") == true, message ?? "")
+        XCTAssertTrue(message?.contains("Skipped Other") == true, message ?? "")
+        XCTAssertTrue(plan.files.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
+        let repeated = await push(registry)
+        XCTAssertTrue(repeated?.contains("No older checkpoints") == true)
+        XCTAssertEqual(Set(try CheckpointArchive.descriptors(in: other)), Set(before))
     }
 
     func testCategoryTrainingRandomDrawsReloadAndIdentity() async throws {

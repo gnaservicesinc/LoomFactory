@@ -2245,15 +2245,24 @@ final class FactoryModel {
     func publishApprovedModels() {
         guard !busy, project != nil else { return }
         let repository = hubRepository
+        let value = settings
+        publishedURL = nil
         publishedReviews = []
         publishedReviewStatus = nil
         let current = generation
         let onProgress = progressHandler()
         perform("Publishing Approved Models to HF", clearEvents: true) { [weak self] project in
-            let url = try await project.publishApprovedModels(repository: repository, progress: onProgress)
+            // perform cancels the debounced save, including a toggle changed
+            // immediately before pressing Push.
+            if !value.modelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                try await project.updateSettings(value)
+            }
+            let result = try await project.publishApprovedModels(repository: repository,
+                cleanup: value.automaticallyCleanPublishedCheckpoints, progress: onProgress)
             guard let self, self.generation == current else { return }
-            self.publishedURL = url
-            guard !self.diffusePackageSelections.isEmpty else { return }
+            self.publishedURL = result.url
+            self.publishedReviewStatus = result.cleanupMessage
+            guard !value.automaticallyCleanPublishedCheckpoints, !self.diffusePackageSelections.isEmpty else { return }
             do {
                 try await self.loadPublishedReviews(project: project, repository: repository)
             } catch {
